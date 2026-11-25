@@ -9426,3 +9426,20 @@ TEST(ManeuverReferenceClientTransaction, RebasedSustainedHoverMeasuresOnOneClock
     EXPECT_NO_THROW(succeeded = hover->hasSucceeded(maneuver));
     EXPECT_FALSE(succeeded);
 }
+
+// Item 51 (SIM, 2026-11-25): a custom operation's fly-to-position followed by
+// a cable-aware fly-to-position failed the terminal-hold hand-off because the
+// cable-aware fly-to was not an accepted terminal successor.
+TEST(ManeuverReferenceClientTransaction, CableAwareFlyToAcceptsATerminalSeed) {
+    using namespace iii_drone::control::maneuver;
+    EXPECT_TRUE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION));
+    EXPECT_TRUE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_FLY_TO_POSITION));
+    EXPECT_TRUE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH));
+    EXPECT_TRUE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_FLY_TO_OBJECT));
+    EXPECT_TRUE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_HOVER));
+    // Cable and object maneuvers need their own (object or cable) start.
+    EXPECT_FALSE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_CABLE_LANDING));
+    EXPECT_FALSE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_CABLE_TAKEOFF));
+    EXPECT_FALSE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_HOVER_ON_CABLE));
+    EXPECT_FALSE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_HOVER_BY_OBJECT));
+}

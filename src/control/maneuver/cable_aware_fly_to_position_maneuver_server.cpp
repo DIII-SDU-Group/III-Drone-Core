@@ -184,7 +184,16 @@ void CableAwareFlyToPositionManeuverServer::startExecution(Maneuver & maneuver) 
         terminal_hold_.reset();
         execution_powerline_ = storedPowerlineOverview();
     }
+    {
+        std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+        terminal_seed_ = consumeTerminalStartReference(maneuver.requestIdentity());
+    }
     cda_handler->ClearTarget();
+}
+
+Reference CableAwareFlyToPositionManeuverServer::planningHoldReference(const State & state) const {
+    std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+    return terminal_seed_ ? terminal_seed_->CopyWithNewStamp(node()->now()) : Reference(state);
 }
 
 bool CableAwareFlyToPositionManeuverServer::canCancel() {
@@ -235,20 +244,26 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
             );
             first_iteration_ = false;
             waiting_for_initial_plan_ = true;
+            bool seeded = false;
+            {
+                std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+                seeded = terminal_seed_.has_value();
+            }
             RCLCPP_INFO(
                 node()->get_logger(),
-                "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request; holding current position until trajectory is available."
+                "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request; holding %s until trajectory is available.",
+                seeded ? "the predecessor's terminal rest command" : "current position"
             );
-            return Reference(state);
+            return planningHoldReference(state);
         }
 
         if (waiting_for_initial_plan_) {
             if (!trajectory_generator_client_->done()) {
                 RCLCPP_DEBUG(
                     node()->get_logger(),
-                    "CableAwareFlyToPositionManeuverServer::computeReference(): Waiting for initial cable-aware trajectory; holding current position."
+                    "CableAwareFlyToPositionManeuverServer::computeReference(): Waiting for initial cable-aware trajectory; holding."
                 );
-                return Reference(state);
+                return planningHoldReference(state);
             }
             if (!trajectory_generator_client_->lastRequestSucceeded()) {
                 throw std::runtime_error(
@@ -257,6 +272,10 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 );
             }
             waiting_for_initial_plan_ = false;
+            {
+                std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+                terminal_seed_.reset();
+            }
             RCLCPP_INFO(
                 node()->get_logger(),
                 "CableAwareFlyToPositionManeuverServer::computeReference(): Initial cable-aware trajectory ready; streaming planned references."

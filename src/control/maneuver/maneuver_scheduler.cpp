@@ -3847,11 +3847,7 @@ void ManeuverScheduler::progressScheduler() {
                 // the same maneuver server.
                 auto registered_maneuver = registered_maneuvers_.find(current_maneuver_->maneuver_type());
                 const auto finite_seed = terminal_seed ? terminal_seed : object_seed;
-                const bool terminal_successor =
-                    successor_type == MANEUVER_TYPE_FLY_TO_POSITION ||
-                    successor_type == MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH ||
-                    successor_type == MANEUVER_TYPE_FLY_TO_OBJECT ||
-                    successor_type == MANEUVER_TYPE_HOVER;
+                const bool terminal_successor = detail::AcceptsTerminalSeed(successor_type);
                 const bool object_successor =
                     successor_type == MANEUVER_TYPE_HOVER_BY_OBJECT ||
                     object_stop_successor;

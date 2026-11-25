@@ -101,6 +101,22 @@ namespace maneuver {
          * deadline (reference_stream_timeout_ms); the consumer acknowledges
          * once per setpoint update (every /control/dt, 0.2 s).
          */
+        /**
+         * @brief Whether a maneuver of this type starts from a terminal hold's
+         * finite rest command (the predecessor's stopped reference).
+         * The cable-aware fly-to was missing: custom operations that flew a
+         * fly-to-position and then a cable-aware fly-to-position failed the
+         * hand-off with "terminal successor cannot accept a finite start
+         * command" (SIM, 2026-11-25, item 51).
+         */
+        inline bool AcceptsTerminalSeed(maneuver_type_t type) {
+            return type == MANEUVER_TYPE_FLY_TO_POSITION ||
+                type == MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION ||
+                type == MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH ||
+                type == MANEUVER_TYPE_FLY_TO_OBJECT ||
+                type == MANEUVER_TYPE_HOVER;
+        }
+
         inline bool ObjectHandoffAcknowledgementExpired(
             std::chrono::steady_clock::duration age,
             bool clock_went_backwards,
