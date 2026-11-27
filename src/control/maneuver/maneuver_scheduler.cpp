@@ -1785,7 +1785,39 @@ void ManeuverScheduler::publishReferenceStream() {
             locked_binding.reference_provider_name != binding.reference_provider_name) {
             return;
         }
-        if (
+        detail::ReferenceStreamResumeEvidence resume_evidence;
+        resume_evidence.stream_valid = reference_stream_state_.valid;
+        resume_evidence.stream_paused = reference_stream_state_.paused;
+        resume_evidence.stream_prepared = reference_stream_state_.prepared;
+        resume_evidence.stream_committed_waiting_for_applied =
+            reference_stream_state_.committed_waiting_for_applied;
+        resume_evidence.stream_id = reference_stream_state_.stream_id;
+        resume_evidence.stream_provider = reference_stream_state_.provider;
+        resume_evidence.stream_request_identity = reference_stream_state_.request_identity;
+        resume_evidence.stream_execution_id = reference_stream_state_.execution_id;
+        resume_evidence.ack_seen = reference_stream_state_.ack_seen;
+        resume_evidence.last_ack_sequence = reference_stream_state_.last_ack_sequence;
+        resume_evidence.last_ack_applied = reference_stream_state_.last_consumer_status ==
+            iii_drone_interfaces::msg::ManeuverReferenceAck::STATUS_APPLIED;
+        resume_evidence.provider = provider;
+        resume_evidence.request_identity = binding.request_identity;
+        resume_evidence.execution_id = binding.execution_id;
+        if (detail::ResumesConsumerAppliedStream(resume_evidence)) {
+            // The consumer already applied this exact execution's stream and
+            // would reject a new generation; keep its id and sequence.
+            reference_stream_state_.valid = true;
+            auto event = iii_drone::diagnostics::HilTrace::event("reference_stream_generation_resumed");
+            event.text("stream_id", reference_stream_state_.stream_id);
+            event.text("provider", provider);
+            event.number("sequence", reference_stream_state_.sequence);
+            event.commit();
+            RCLCPP_INFO(
+                node_->get_logger(),
+                "Reference stream %s resumed at sequence %lu: the consumer already applied it.",
+                reference_stream_state_.stream_id.c_str(),
+                static_cast<unsigned long>(reference_stream_state_.sequence)
+            );
+        } else if (
             !reference_stream_state_.valid ||
             reference_stream_state_.execution_id != binding.execution_id
         ) {
@@ -2127,7 +2159,8 @@ void ManeuverScheduler::acknowledgeReferenceStream(
         if (message->consumer_status ==
                 iii_drone_interfaces::msg::ManeuverReferenceAck::STATUS_APPLIED &&
             acknowledged_maneuver.started() && !acknowledged_maneuver.terminated() &&
-            acknowledged_maneuver.requestIdentity() == reference_stream_state_.request_identity) {
+            acknowledged_maneuver.requestIdentity() == reference_stream_state_.request_identity &&
+            detail::AppliedAckRetiresForeignTerminalHold(acknowledged_maneuver.maneuver_type())) {
             const auto hover_entry = registered_maneuvers_.find(MANEUVER_TYPE_HOVER);
             if (hover_entry != registered_maneuvers_.end()) {
                 auto hover = std::static_pointer_cast<HoverManeuverServer>(hover_entry->second);

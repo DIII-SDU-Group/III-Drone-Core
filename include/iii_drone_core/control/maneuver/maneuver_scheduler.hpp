@@ -117,6 +117,60 @@ namespace maneuver {
                 type == MANEUVER_TYPE_HOVER;
         }
 
+        /**
+         * @brief Whether an APPLIED acknowledgement of a successor's stream
+         * retires a predecessor's terminal hold. Not for a Hover:
+         * HoverManeuverServer::startExecution adopts the hold itself, and the
+         * consumer can apply the Hover's seed sample before the server starts
+         * (run 48, 2026-11-26: 67 ms earlier). Clearing the hold then made the
+         * Hover a plain one that succeeded at once (item 55).
+         */
+        inline bool AppliedAckRetiresForeignTerminalHold(maneuver_type_t acknowledged_type) {
+            return acknowledged_type != MANEUVER_TYPE_HOVER;
+        }
+
+        /**
+         * @brief The producer's last stream and the reference callback it
+         * would publish next.
+         */
+        struct ReferenceStreamResumeEvidence {
+            bool stream_valid = false;
+            bool stream_paused = false;
+            bool stream_prepared = false;
+            bool stream_committed_waiting_for_applied = false;
+            std::string stream_id;
+            std::string stream_provider;
+            std::string stream_request_identity;
+            uint64_t stream_execution_id = 0;
+            bool ack_seen = false;
+            uint64_t last_ack_sequence = 0;
+            bool last_ack_applied = false;
+            std::string provider;
+            std::string request_identity;
+            uint64_t execution_id = 0;
+        };
+
+        /**
+         * @brief Whether a dropped stream must resume under its own stream id
+         * instead of a new generation. The consumer adopts a new generation
+         * only for a new goal; once it applied a sample of this exact request
+         * and execution it rejects any other stream id (WrongGeneration).
+         * A completion the scheduler has not yet processed can leave the
+         * callback briefly unregistered for one publish tick; the next tick
+         * then recreated the same execution's stream as a new generation and
+         * reference delivery expired (run 48, 2026-11-26, item 55).
+         */
+        inline bool ResumesConsumerAppliedStream(const ReferenceStreamResumeEvidence & e) {
+            return !e.stream_valid && !e.stream_paused && !e.stream_prepared &&
+                !e.stream_committed_waiting_for_applied &&
+                !e.stream_id.empty() &&
+                e.ack_seen && e.last_ack_sequence != 0 && e.last_ack_applied &&
+                e.execution_id != 0 && e.stream_execution_id == e.execution_id &&
+                e.stream_provider == e.provider &&
+                !e.request_identity.empty() &&
+                e.stream_request_identity == e.request_identity;
+        }
+
         inline bool ObjectHandoffAcknowledgementExpired(
             std::chrono::steady_clock::duration age,
             bool clock_went_backwards,

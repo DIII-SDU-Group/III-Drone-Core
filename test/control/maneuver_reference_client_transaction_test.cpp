@@ -9443,3 +9443,112 @@ TEST(ManeuverReferenceClientTransaction, CableAwareFlyToAcceptsATerminalSeed) {
     EXPECT_FALSE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_HOVER_ON_CABLE));
     EXPECT_FALSE(detail::AcceptsTerminalSeed(MANEUVER_TYPE_HOVER_BY_OBJECT));
 }
+
+// Run 48 (2026-11-26): the consumer applied a same-target Hover's seed sample
+// before the Hover server started; the APPLIED acknowledgement must not retire
+// the predecessor's terminal hold, which the Hover adopts when it starts.
+TEST(ManeuverSchedulerTerminalHold, AppliedHoverSeedAckKeepsThePredecessorHold) {
+    using namespace iii_drone::control::maneuver;
+    EXPECT_FALSE(detail::AppliedAckRetiresForeignTerminalHold(MANEUVER_TYPE_HOVER));
+    EXPECT_TRUE(detail::AppliedAckRetiresForeignTerminalHold(MANEUVER_TYPE_FLY_TO_POSITION));
+    EXPECT_TRUE(detail::AppliedAckRetiresForeignTerminalHold(
+        MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION));
+    EXPECT_TRUE(detail::AppliedAckRetiresForeignTerminalHold(MANEUVER_TYPE_CABLE_LANDING));
+}
+
+// Run 48 (2026-11-26, item 55): a plain Hover succeeded before the scheduler
+// processed its completion, so for one publish tick the callback was not
+// registered and the stream was dropped. The next tick must resume the
+// stream the consumer already applied, not create a new generation that the
+// consumer rejects as WrongGeneration.
+TEST(ManeuverSchedulerReferenceStream, AppliedStreamResumesAfterAnUnprocessedCompletion) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("applied_stream_resumes_after_completion");
+    fixture.hover->ClearTerminalHold();
+    fixture.scheduler.Start();
+    fixture.scheduler.maneuver_execution_timer_->cancel();
+    const Reference command = fixture.hold->lastCommand();
+
+    iii_drone::control::maneuver::Maneuver hover(
+        iii_drone::control::maneuver::MANEUVER_TYPE_HOVER, rclcpp_action::GoalUUID{});
+    hover.request_identity_ = kRequestA;
+    hover.started_ = true;
+    fixture.scheduler.current_maneuver_ = hover;
+    fixture.scheduler.beginReferenceExecution(fixture.hover->action_name(), kRequestA, command);
+    const auto execution = fixture.scheduler.current_reference_execution_id_.Load();
+    fixture.scheduler.reference_callback_struct_->set(
+        [command](const iii_drone::control::State &) { return command; },
+        fixture.hover->action_name(), execution, kRequestA);
+    fixture.scheduler.maneuver_server_get_reference_callback_still_registered_ = true;
+    fixture.scheduler.publishReferenceStream();
+    auto & stream = fixture.scheduler.reference_stream_state_;
+    ASSERT_TRUE(stream.valid);
+    const auto stream_id = stream.stream_id;
+    auto ack = std::make_shared<Ack>();
+    ack->stream_id = stream_id;
+    ack->last_applied_sequence = stream.sequence;
+    ack->consumer_status = Ack::STATUS_APPLIED;
+    fixture.scheduler.acknowledgeReferenceStream(ack);
+    const auto applied_sequence = stream.sequence;
+
+    // Completed, but not yet processed by the scheduler tick.
+    hover.Terminate(true);
+    fixture.scheduler.current_maneuver_ = hover;
+    fixture.scheduler.maneuver_server_get_reference_callback_still_registered_ = false;
+    fixture.scheduler.publishReferenceStream();
+    EXPECT_FALSE(stream.valid);
+
+    // The scheduler keeps the completed Hover's callback for its idle count.
+    fixture.scheduler.maneuver_server_get_reference_callback_still_registered_ = true;
+    fixture.scheduler.publishReferenceStream();
+    EXPECT_TRUE(stream.valid);
+    EXPECT_EQ(stream.stream_id, stream_id);
+    EXPECT_GT(stream.sequence, applied_sequence);
+
+    // A new execution still starts a new generation.
+    fixture.scheduler.beginReferenceExecution(fixture.hover->action_name(), kRequestB, command);
+    const auto next_execution = fixture.scheduler.current_reference_execution_id_.Load();
+    fixture.scheduler.reference_callback_struct_->set(
+        [command](const iii_drone::control::State &) { return command; },
+        fixture.hover->action_name(), next_execution, kRequestB);
+    fixture.scheduler.maneuver_server_get_reference_callback_still_registered_ = true;
+    fixture.scheduler.publishReferenceStream();
+    EXPECT_TRUE(stream.valid);
+    EXPECT_NE(stream.stream_id, stream_id);
+}
+
+TEST(ManeuverSchedulerReferenceStream, OnlyAConsumerAppliedExactStreamResumes) {
+    using iii_drone::control::maneuver::detail::ReferenceStreamResumeEvidence;
+    using iii_drone::control::maneuver::detail::ResumesConsumerAppliedStream;
+    ReferenceStreamResumeEvidence applied;
+    applied.stream_id = "hover:1:1109";
+    applied.stream_provider = "hover";
+    applied.stream_request_identity = kRequestA;
+    applied.stream_execution_id = 7;
+    applied.ack_seen = true;
+    applied.last_ack_sequence = 1;
+    applied.last_ack_applied = true;
+    applied.provider = "hover";
+    applied.request_identity = kRequestA;
+    applied.execution_id = 7;
+    EXPECT_TRUE(ResumesConsumerAppliedStream(applied));
+
+    auto changed = [&](auto mutate) {
+        ReferenceStreamResumeEvidence evidence = applied;
+        mutate(evidence);
+        return ResumesConsumerAppliedStream(evidence);
+    };
+    EXPECT_FALSE(changed([](auto & e) { e.stream_valid = true; }));
+    EXPECT_FALSE(changed([](auto & e) { e.stream_paused = true; }));
+    EXPECT_FALSE(changed([](auto & e) { e.stream_prepared = true; }));
+    EXPECT_FALSE(changed([](auto & e) { e.stream_committed_waiting_for_applied = true; }));
+    EXPECT_FALSE(changed([](auto & e) { e.stream_id.clear(); }));
+    EXPECT_FALSE(changed([](auto & e) { e.ack_seen = false; }));
+    EXPECT_FALSE(changed([](auto & e) { e.last_ack_sequence = 0; }));
+    EXPECT_FALSE(changed([](auto & e) { e.last_ack_applied = false; }));
+    EXPECT_FALSE(changed([](auto & e) { e.execution_id = 8; }));
+    EXPECT_FALSE(changed([](auto & e) { e.execution_id = 0; e.stream_execution_id = 0; }));
+    EXPECT_FALSE(changed([](auto & e) { e.provider = "fly_to_position"; }));
+    EXPECT_FALSE(changed([](auto & e) { e.request_identity = kRequestB; }));
+    EXPECT_FALSE(changed([](auto & e) { e.request_identity.clear(); e.stream_request_identity.clear(); }));
+}
