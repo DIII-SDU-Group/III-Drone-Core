@@ -123,7 +123,26 @@ ManeuverServer::ManeuverServer(
     action_name_(action_name),
     wait_for_execute_poll_ms_(wait_for_execute_poll_ms),
     evaluate_done_poll_ms_(evaluate_done_poll_ms),
-    server_(nullptr) { }
+    server_(nullptr) {
+    // A plain (not lifecycle) publisher: refusals are reported in every state.
+    goal_rejection_publisher_ = rclcpp::create_publisher<iii_drone_interfaces::msg::ManeuverGoalRejection>(
+        node_->get_node_topics_interface(),
+        "/control/maneuver_controller/goal_rejections",
+        rclcpp::QoS(rclcpp::KeepLast(10)).reliable()
+    );
+}
+
+void ManeuverServer::publishGoalRejection(const std::string & request_identity, const std::string & reason) const {
+    if (!goal_rejection_publisher_) {
+        return;
+    }
+    iii_drone_interfaces::msg::ManeuverGoalRejection message;
+    message.stamp = node_->now();
+    message.endpoint = action_name();
+    message.request_identity = request_identity;
+    message.reason = reason;
+    goal_rejection_publisher_->publish(message);
+}
 
 void ManeuverServer::Start(
     std::function<bool(Maneuver, bool &)> register_maneuver_function,
@@ -358,6 +377,8 @@ bool ManeuverServer::operatorNativeControl() const {
 }
 
 void ManeuverServer::logNotOffboard(const char * message) const {
+    iii_drone::control::maneuver::NoteGoalRejectionReason(
+        "the stack is not in control of the aircraft (offboard / CustomOperation mode is not active)");
     if (operatorNativeControl()) {
         RCLCPP_INFO(node_->get_logger(),
             "%s (operator selected a PX4-native mode)", message);
@@ -605,6 +626,7 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("reason", "MANEUVER_UNAVAILABLE");
         decision.commit();
         RCLCPP_ERROR(node_->get_logger(), "%s", unavailable_reason.c_str());
+        publishGoalRejection(goal->request_identity, unavailable_reason);
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -615,6 +637,7 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("decision", "REJECT");
         decision.text("reason", "SERVER_NOT_RUNNING");
         decision.commit();
+        publishGoalRejection(goal->request_identity, "the " + action_name_ + " maneuver server is not running");
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -642,6 +665,8 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
 
     bool executing_instantly;
     bool success = false;
+    // Admission notes why it refuses (goal_rejection_reason.hpp).
+    iii_drone::control::maneuver::TakeGoalRejectionReason();
     {
         // Admission keeps its rejection semantics and log levels in every
         // PX4 state; the Mission client withholds goals at a handover.
@@ -659,6 +684,11 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.commit();
 
         RCLCPP_WARN(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Could not register maneuver, rejecting goal", action_name_.c_str());
+        std::string reason = iii_drone::control::maneuver::TakeGoalRejectionReason();
+        publishGoalRejection(
+            goal->request_identity,
+            reason.empty() ? "the maneuver controller could not schedule the " + action_name_ + " maneuver" : reason
+        );
         return rclcpp_action::GoalResponse::REJECT;
     }
 

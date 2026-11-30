@@ -90,6 +90,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not flight-capable"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed and flying with a valid position");
         return false;
     }
 
@@ -940,6 +941,9 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             "FlyToPositionManeuverServer::validateManeuverParameters(): Invalid completion position tolerance %.3f m",
             static_cast<double>(maneuver_params.completion_position_tolerance_m)
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "invalid completion position tolerance %.3f m",
+            static_cast<double>(maneuver_params.completion_position_tolerance_m));
         return false;
     }
 
@@ -956,6 +960,8 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             maneuver_params.frame_id.c_str(),
             ex.what()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target frame '%s' is not available", maneuver_params.frame_id.c_str());
         return false;
     }
 
@@ -976,6 +982,10 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             cda_handler->ground_altitude_estimate(),
             configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target is %.2f m above the ground, below the minimum of %.2f m",
+            target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate(),
+            configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double());
     }
 
     return target_position_valid;

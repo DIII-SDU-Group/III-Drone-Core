@@ -98,13 +98,12 @@ TEST(PoseRelayParameters, EveryInvalidValueIsNamed) {
     parameters.orientation_variance_rad2 = -1.0;
     parameters.origin_latitude_deg = 90.5;
     parameters.origin_longitude_deg = -180.5;
-    parameters.origin_altitude_m = std::numeric_limits<double>::infinity();
     const auto errors = ValidatePoseRelayParameters(parameters);
-    EXPECT_EQ(errors.size(), 9u);
+    EXPECT_EQ(errors.size(), 8u);
     for (const std::string name : {
             "rigid_body_id must be >= 0", "lab_ros_domain_id", "output_rate_hz", "stale_timeout_s",
             "position_variance_m2", "orientation_variance_rad2", "origin_latitude_deg",
-            "origin_longitude_deg", "origin_altitude_m"}) {
+            "origin_longitude_deg"}) {
         EXPECT_TRUE(mentions(errors, "/opti_track/pose_relay/" + name)) << name;
     }
 }
@@ -130,7 +129,6 @@ TEST(PoseRelayParameters, RangeBoundaries) {
         {"position variance 1", [](PoseRelayParameters & p) { p.position_variance_m2 = 1.0; }, true},
         {"latitude -90", [](PoseRelayParameters & p) { p.origin_latitude_deg = -90.0; }, true},
         {"longitude 180", [](PoseRelayParameters & p) { p.origin_longitude_deg = 180.0; }, true},
-        {"altitude -501", [](PoseRelayParameters & p) { p.origin_altitude_m = -501.0; }, false},
         {"rigid body 0", [](PoseRelayParameters & p) { p.rigid_body_id = 0; }, true},
     };
     for (const auto & scenario : cases) {
@@ -435,7 +433,7 @@ TEST(OriginSender, SendsOnlyWhileDisarmedWithoutOriginAndFusingVision) {
         SCOPED_TRACE(scenario.name);
         OriginSender sender(true, 5'000 * kMs, 3'000 * kMs);
         sender.UpdateDisarmed(scenario.disarmed, 0);
-        sender.UpdateGlobalOrigin(scenario.xy_global, 0);
+        sender.UpdateGlobalOrigin(scenario.xy_global, scenario.xy_global, 0.0, 0);
         sender.UpdateVisionPositionFusion(scenario.cs_ev_pos, 0);
         EXPECT_EQ(sender.Due(100 * kMs), scenario.due);
     }
@@ -445,12 +443,12 @@ TEST(OriginSender, NeedsEveryInputFresh) {
     OriginSender sender(true, 5'000 * kMs, 3'000 * kMs);
     EXPECT_FALSE(sender.Due(0));
     sender.UpdateDisarmed(true, 0);
-    sender.UpdateGlobalOrigin(false, 0);
+    sender.UpdateGlobalOrigin(false, false, 0.0, 0);
     EXPECT_FALSE(sender.Due(0));  // estimator flags missing
     sender.UpdateVisionPositionFusion(true, 0);
     EXPECT_TRUE(sender.Due(3'000 * kMs));
     EXPECT_FALSE(sender.Due(3'001 * kMs));  // all inputs older than 3 s
-    sender.UpdateGlobalOrigin(false, 3'001 * kMs);
+    sender.UpdateGlobalOrigin(false, false, 0.0, 3'001 * kMs);
     sender.UpdateVisionPositionFusion(true, 3'001 * kMs);
     EXPECT_FALSE(sender.Due(3'001 * kMs));  // arming state stale: never assume disarmed
     sender.UpdateDisarmed(true, 3'001 * kMs);
@@ -461,7 +459,7 @@ TEST(OriginSender, ResendsAtMostEveryIntervalAndStopsOnceTheOriginIsSet) {
     OriginSender sender(true, 5'000 * kMs, 3'000 * kMs);
     const auto update = [&sender](int64_t t, bool xy_global) {
         sender.UpdateDisarmed(true, t);
-        sender.UpdateGlobalOrigin(xy_global, t);
+        sender.UpdateGlobalOrigin(xy_global, xy_global, 0.0, t);
         sender.UpdateVisionPositionFusion(true, t);
     };
     EXPECT_FALSE(sender.sent());
@@ -482,8 +480,27 @@ TEST(OriginSender, ResendsAtMostEveryIntervalAndStopsOnceTheOriginIsSet) {
 TEST(OriginSender, DisabledNeverSends) {
     OriginSender sender(false, 5'000 * kMs, 3'000 * kMs);
     sender.UpdateDisarmed(true, 0);
-    sender.UpdateGlobalOrigin(false, 0);
+    sender.UpdateGlobalOrigin(false, false, 0.0, 0);
     sender.UpdateVisionPositionFusion(true, 0);
     EXPECT_FALSE(sender.Due(0));
     EXPECT_FALSE(sender.sent());
+}
+
+TEST(OriginSender, CorrectsAnOriginAtAnotherAltitude) {
+    // PX4 fuses vision height as an absolute altitude: an origin at 20 m put
+    // its local z 20 m below the lab's. The relay re-sends the origin at 0 m.
+    OriginSender sender(true, 5'000 * kMs, 3'000 * kMs);
+    sender.UpdateDisarmed(true, 0);
+    sender.UpdateVisionPositionFusion(true, 0);
+    sender.UpdateGlobalOrigin(true, true, 20.0, 0);
+    EXPECT_TRUE(sender.Due(0));
+    sender.UpdateGlobalOrigin(true, true, 0.005, 0);
+    EXPECT_FALSE(sender.Due(0));  // within the tolerance
+    sender.UpdateGlobalOrigin(true, false, 20.0, 0);
+    EXPECT_FALSE(sender.Due(0));  // no valid origin altitude to judge
+    sender.UpdateGlobalOrigin(true, true, std::numeric_limits<double>::quiet_NaN(), 0);
+    EXPECT_TRUE(sender.Due(0));
+    sender.UpdateGlobalOrigin(true, true, -3.0, 0);
+    sender.UpdateDisarmed(false, 0);
+    EXPECT_FALSE(sender.Due(0));  // never while armed
 }

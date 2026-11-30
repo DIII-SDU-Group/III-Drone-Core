@@ -8,6 +8,7 @@
 // Std:
 
 #include <atomic>
+#include <future>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -24,11 +25,13 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <std_srvs/srv/trigger.hpp>
 
 /*****************************************************************************/
 // PX4:
 
 #include <px4_msgs/msg/estimator_status_flags.hpp>
+#include <px4_msgs/msg/vehicle_angular_velocity.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
@@ -38,6 +41,7 @@
 // III-Drone-Core:
 
 #include <iii_drone_core/utils/opti_track_pose_relay.hpp>
+#include <iii_drone_core/utils/opti_track_body_alignment.hpp>
 
 /*****************************************************************************/
 // Class
@@ -58,6 +62,15 @@ namespace opti_track_pose_relay_node {
 
     /** DiagnosticStatus name of the relay, also the heartbeat's frame_id. */
     constexpr const char * kHealthName = "opti_track_pose_relay";
+    /** Body-alignment calibration status (latched). */
+    constexpr const char * kCalibrationStatusTopic = "/opti_track/pose_relay/calibration";
+    constexpr const char * kCalibrationStatusName = "opti_track_body_alignment";
+    /** Starts a body-alignment calibration session (std_srvs/Trigger). */
+    constexpr const char * kCalibrationStartService = "/opti_track/pose_relay/calibration/start";
+    /** Cancels the running session (std_srvs/Trigger). */
+    constexpr const char * kCalibrationCancelService = "/opti_track/pose_relay/calibration/cancel";
+    /** The flight controller's body rates, used only while a session collects. */
+    constexpr const char * kAngularVelocityTopic = "/fmu/out/vehicle_angular_velocity";
 
     /**
      * @brief Relays the OptiTrack pose of one rigid body from the SDU lab
@@ -178,6 +191,33 @@ namespace opti_track_pose_relay_node {
 
         void stopLabSide();
 
+        // Body-alignment calibration.
+        /** Flight controller from rigid body, applied to every forwarded pose. */
+        opti_track_body_alignment::Quaternion alignment_{1.0, 0.0, 0.0, 0.0};
+        opti_track_body_alignment::BodyAlignment applied_alignment_;
+        /** VehicleOdometry reset counter: bumped when the alignment changes, so EKF2 resets to it. */
+        uint8_t reset_counter_ = 0;
+        opti_track_body_alignment::BodyAlignmentCalibrator calibrator_;
+        opti_track_body_alignment::CalibrationSession session_;
+        uint64_t sessions_started_ = 0;
+        std::future<opti_track_body_alignment::CalibrationEstimate> fit_;
+        int64_t last_pose_ns_ = 0;
+        bool armed_ = false;
+        /** Smallest arrival minus PX4 gyro sample time: maps PX4 times onto the steady clock. */
+        std::optional<int64_t> gyro_clock_offset_ns_;
+        rclcpp::Subscription<px4_msgs::msg::VehicleAngularVelocity>::SharedPtr angular_velocity_sub_;
+        rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr calibration_pub_;
+        rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr calibration_start_srv_;
+        rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr calibration_cancel_srv_;
+        rclcpp::TimerBase::SharedPtr calibration_timer_;
+
+        void setAlignment(const opti_track_body_alignment::BodyAlignment & alignment);
+        void onCalibrationStart(std_srvs::srv::Trigger::Response & response);
+        void onCalibrationCancel(std_srvs::srv::Trigger::Response & response);
+        void onCalibrationTimer();
+        void endCollecting();
+        void publishCalibrationStatus();
+
     };
 
     /**
@@ -206,7 +246,8 @@ namespace opti_track_pose_relay_node {
         const opti_track_pose_relay::NedPose & pose,
         uint64_t timestamp_us,
         double position_variance_m2,
-        double orientation_variance_rad2
+        double orientation_variance_rad2,
+        uint8_t reset_counter = 0
     );
 
     /**
@@ -232,7 +273,19 @@ namespace opti_track_pose_relay_node {
     diagnostic_msgs::msg::DiagnosticStatus MakeHealthStatus(
         const opti_track_pose_relay::HealthReport & report,
         bool origin_sent,
-        int64_t rigid_body_id
+        int64_t rigid_body_id,
+        const opti_track_body_alignment::BodyAlignment & alignment = {}
+    );
+
+    /**
+     * @brief The calibration status: level OK when idle or succeeded, WARN
+     * while collecting, ERROR when failed; values name the session, its
+     * progress and quality, its result and the applied alignment.
+     */
+    diagnostic_msgs::msg::DiagnosticStatus MakeCalibrationStatus(
+        const opti_track_body_alignment::CalibrationSession & session,
+        int64_t now_ns,
+        const opti_track_body_alignment::BodyAlignment & applied
     );
 
 } // namespace opti_track_pose_relay_node

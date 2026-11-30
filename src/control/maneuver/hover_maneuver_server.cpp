@@ -55,6 +55,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (!drone_awareness.armed()) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Drone is not armed, cannot execute");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed");
 
         return false;
 
@@ -63,6 +64,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (!drone_awareness.in_flight()) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Drone is not in flight, cannot execute");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not in flight");
 
         return false;
 
@@ -73,6 +75,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (params.duration_s <= 0.0) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Duration is not positive, cannot execute");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the hover duration must be positive");
 
         return false;
 
@@ -81,6 +84,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (params.duration_s < params.sustain_duration_s) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Duration is less than sustain duration, cannot execute");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the hover duration is shorter than the sustain duration");
 
         return false;
 

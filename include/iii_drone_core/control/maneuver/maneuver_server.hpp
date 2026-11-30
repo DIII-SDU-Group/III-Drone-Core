@@ -29,6 +29,7 @@
 // III-Drone-Interfaces:
 
 #include <iii_drone_interfaces/action/fly_to_position.hpp>
+#include <iii_drone_interfaces/msg/maneuver_goal_rejection.hpp>
 #include <iii_drone_interfaces/action/follow_waypoint_path.hpp>
 #include <iii_drone_interfaces/action/fly_to_object.hpp>
 #include <iii_drone_interfaces/action/cable_landing.hpp>
@@ -51,6 +52,7 @@
 #include <iii_drone_core/control/maneuver/maneuver.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_types.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_request_identity.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 #include <iii_drone_core/control/maneuver/reference_callback_token.hpp>
 
 #include <iii_drone_core/adapters/combined_drone_awareness_adapter.hpp>
@@ -504,6 +506,12 @@ namespace maneuver {
          * @return bool True if the maneuver was queued successfully, false otherwise
          */
         std::function<bool(Maneuver, bool &)> register_maneuver_;
+
+        /** Refused goals and their reasons, on kGoalRejectionTopic. */
+        rclcpp::Publisher<iii_drone_interfaces::msg::ManeuverGoalRejection>::SharedPtr goal_rejection_publisher_;
+
+        /** Publishes that the goal with request_identity was refused, and why. */
+        void publishGoalRejection(const std::string & request_identity, const std::string & reason) const;
 
         /**
          * @brief Function pointer for updating an already registered maneuver (with goal handle).

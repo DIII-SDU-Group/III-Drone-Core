@@ -43,10 +43,17 @@ namespace opti_track_pose_relay {
         double orientation_variance_rad2 = 0.0004;
         /** Whether to set PX4's EKF global origin while it has none. */
         bool send_origin = true;
-        /** EKF global origin sent to PX4. */
+        /** EKF global origin sent to PX4 (its altitude is kOriginAltitudeM). */
         double origin_latitude_deg = 55.3672;
         double origin_longitude_deg = 10.4310;
-        double origin_altitude_m = 20.0;
+        /**
+         * Rotation from the rigid body's axes to the flight controller's
+         * (Z-Y-X Euler angles [deg]), from the body-alignment calibration;
+         * zero when the rigid body's axes are the flight controller's.
+         */
+        double body_alignment_roll_deg = 0.0;
+        double body_alignment_pitch_deg = 0.0;
+        double body_alignment_yaw_deg = 0.0;
     };
 
     /** Prefix of the relay's ROS parameter names. */
@@ -239,13 +246,27 @@ namespace opti_track_pose_relay {
     };
 
     /**
+     * @brief Altitude [m] of the EKF global origin the relay sends. PX4 (1.16)
+     * fuses vision height as an absolute altitude (it resets the altitude to
+     * -z of the vision pose and compares the vision z with the global
+     * altitude), so its local z equals the vision z only when the origin
+     * altitude is 0; any other origin altitude offsets PX4's local frame, and
+     * so every lab height, by that altitude.
+     */
+    constexpr double kOriginAltitudeM = 0.0;
+
+    /** Largest difference [m] between PX4's origin altitude and kOriginAltitudeM. */
+    constexpr double kOriginAltitudeToleranceM = 0.01;
+
+    /**
      * @brief Decides when to send PX4 the EKF global origin
-     * (VEHICLE_CMD_SET_GPS_GLOBAL_ORIGIN): only while PX4 is disarmed, has no
-     * global origin (local position xy_global false) and EKF2 intends to fuse
-     * external vision position (estimator_status_flags.cs_ev_pos), each known
-     * from a sample no older than the input timeout, and at most once per
-     * resend interval. Sending stops while PX4 reports xy_global. Times are
-     * steady-clock nanoseconds. Not thread-safe.
+     * (VEHICLE_CMD_SET_GPS_GLOBAL_ORIGIN): only while PX4 is disarmed and EKF2
+     * intends to fuse external vision position (estimator_status_flags.cs_ev_pos),
+     * and either PX4 has no global origin (local position xy_global false) or
+     * its origin altitude (ref_alt, with z_global) is not kOriginAltitudeM, so
+     * an origin set with another altitude is corrected. Each input is known
+     * from a sample no older than the input timeout, and it sends at most once
+     * per resend interval. Times are steady-clock nanoseconds. Not thread-safe.
      */
     class OriginSender {
     public:
@@ -261,8 +282,8 @@ namespace opti_track_pose_relay {
         /** vehicle_status: arming_state is DISARMED. */
         void UpdateDisarmed(bool disarmed, int64_t now_ns);
 
-        /** vehicle_local_position: xy_global. */
-        void UpdateGlobalOrigin(bool xy_global, int64_t now_ns);
+        /** vehicle_local_position: xy_global, z_global and ref_alt [m]. */
+        void UpdateGlobalOrigin(bool xy_global, bool z_global, double ref_alt_m, int64_t now_ns);
 
         /** estimator_status_flags: cs_ev_pos. */
         void UpdateVisionPositionFusion(bool cs_ev_pos, int64_t now_ns);
@@ -289,6 +310,8 @@ namespace opti_track_pose_relay {
         int64_t input_timeout_ns_;
         std::optional<Sample> disarmed_;
         std::optional<Sample> xy_global_;
+        // Whether PX4 has an origin altitude other than kOriginAltitudeM.
+        bool origin_altitude_wrong_ = false;
         std::optional<Sample> cs_ev_pos_;
         std::optional<int64_t> last_sent_ns_;
     };

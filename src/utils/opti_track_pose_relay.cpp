@@ -22,8 +22,6 @@ constexpr double kMinOutputRateHz = 1.0;
 constexpr double kMaxOutputRateHz = 200.0;
 constexpr double kMaxStaleTimeoutS = 1.0;
 constexpr double kMaxVariance = 1.0;
-constexpr double kMinAltitudeM = -500.0;
-constexpr double kMaxAltitudeM = 9000.0;
 
 std::string number(double value) {
     std::ostringstream stream;
@@ -100,8 +98,12 @@ std::vector<std::string> iii_drone::utils::opti_track_pose_relay::ValidatePoseRe
         -90.0, 90.0, true, " deg");
     requireWithin(errors, "origin_longitude_deg", parameters.origin_longitude_deg,
         -180.0, 180.0, true, " deg");
-    requireWithin(errors, "origin_altitude_m", parameters.origin_altitude_m,
-        kMinAltitudeM, kMaxAltitudeM, true, " m");
+    requireWithin(errors, "body_alignment_roll_deg", parameters.body_alignment_roll_deg,
+        -180.0, 180.0, true, " deg");
+    requireWithin(errors, "body_alignment_pitch_deg", parameters.body_alignment_pitch_deg,
+        -90.0, 90.0, true, " deg");
+    requireWithin(errors, "body_alignment_yaw_deg", parameters.body_alignment_yaw_deg,
+        -180.0, 180.0, true, " deg");
 
     return errors;
 }
@@ -266,8 +268,10 @@ void OriginSender::UpdateDisarmed(bool disarmed, int64_t now_ns) {
     disarmed_ = Sample{disarmed, now_ns};
 }
 
-void OriginSender::UpdateGlobalOrigin(bool xy_global, int64_t now_ns) {
+void OriginSender::UpdateGlobalOrigin(bool xy_global, bool z_global, double ref_alt_m, int64_t now_ns) {
     xy_global_ = Sample{xy_global, now_ns};
+    origin_altitude_wrong_ = xy_global && z_global &&
+        !(std::abs(ref_alt_m - kOriginAltitudeM) <= kOriginAltitudeToleranceM);
 }
 
 void OriginSender::UpdateVisionPositionFusion(bool cs_ev_pos, int64_t now_ns) {
@@ -283,7 +287,7 @@ bool OriginSender::Due(int64_t now_ns) const {
         !fresh(cs_ev_pos_, now_ns)) {
         return false;
     }
-    if (!disarmed_->value || xy_global_->value || !cs_ev_pos_->value) {
+    if (!disarmed_->value || !cs_ev_pos_->value || (xy_global_->value && !origin_altitude_wrong_)) {
         return false;
     }
     return !last_sent_ns_.has_value() || now_ns - *last_sent_ns_ >= resend_interval_ns_;

@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <future>
 #include <cmath>
 #include <memory>
 #include <mutex>
@@ -12,12 +14,14 @@
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <Eigen/Dense>
 
 #include <iii_drone_core/utils/opti_track_pose_relay_node/opti_track_pose_relay_node.hpp>
 
 using namespace std::chrono_literals;
 using namespace iii_drone::utils::opti_track_pose_relay;
 using namespace iii_drone::utils::opti_track_pose_relay_node;
+using namespace iii_drone::utils::opti_track_body_alignment;
 
 namespace {
 
@@ -130,6 +134,9 @@ TEST(OptiTrackPoseRelayMessages, HealthCarriesEveryValue) {
         {"origin_sent", "true"},
         {"rigid_body_id", "7"},
         {"rejected_samples", "3"},
+        {"body_alignment_roll_deg", "0.0"},
+        {"body_alignment_pitch_deg", "0.0"},
+        {"body_alignment_yaw_deg", "0.0"},
     };
     ASSERT_EQ(status.values.size(), expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
@@ -411,11 +418,175 @@ TEST(OptiTrackPoseRelayNode, RelaysLabPosesToPx4AndSetsTheOrigin) {
     EXPECT_EQ(command.command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_GPS_GLOBAL_ORIGIN);
     EXPECT_DOUBLE_EQ(command.param5, 55.3672);
     EXPECT_DOUBLE_EQ(command.param6, 10.4310);
-    EXPECT_FLOAT_EQ(command.param7, 20.0F);
+    EXPECT_FLOAT_EQ(command.param7, 0.0F);  // the vision frame's zero: PX4 local z = lab height
     EXPECT_EQ(command.timestamp, 123'456u);
     EXPECT_EQ(command.target_system, 1);
     EXPECT_EQ(command.target_component, 1);
     EXPECT_TRUE(command.from_external);
     // At most once per 5 s.
     EXPECT_EQ(commands.size(), 1u);
+}
+
+TEST(OptiTrackPoseRelayMessages, CalibrationStatusNamesStateProgressAndAlignment) {
+    CalibrationSession session(120.0);
+    const auto idle = MakeCalibrationStatus(session, 0, BodyAlignment{0.0, 0.0, 90.0});
+    EXPECT_EQ(idle.name, "opti_track_body_alignment");
+    EXPECT_EQ(idle.level, diagnostic_msgs::msg::DiagnosticStatus::OK);
+    EXPECT_EQ(valueOf(idle, "state"), "idle");
+    EXPECT_EQ(valueOf(idle, "applied_yaw_deg"), "90.000");
+    EXPECT_EQ(valueOf(idle, "timeout_s"), "120.0");
+
+    std::string reason;
+    ASSERT_TRUE(session.Start(1'000'000'000, "calibration-1-1", reason));
+    EXPECT_FALSE(session.Start(1'000'000'000, "calibration-2-1", reason));
+    EXPECT_NE(reason.find("already running"), std::string::npos);
+    const auto collecting = MakeCalibrationStatus(session, 3'000'000'000, BodyAlignment{});
+    EXPECT_EQ(collecting.level, diagnostic_msgs::msg::DiagnosticStatus::WARN);
+    EXPECT_EQ(valueOf(collecting, "state"), "collecting");
+    EXPECT_EQ(valueOf(collecting, "session_id"), "calibration-1-1");
+    EXPECT_EQ(valueOf(collecting, "elapsed_s"), "2.0");
+
+    CalibrationEstimate estimate;
+    estimate.valid = true;
+    estimate.converged = true;
+    estimate.progress = 1.0;
+    estimate.alignment = BodyAlignment{1.0, -2.0, 89.5};
+    session.Update(4'000'000'000, estimate);
+    const auto done = MakeCalibrationStatus(session, 9'000'000'000, BodyAlignment{1.0, -2.0, 89.5});
+    EXPECT_EQ(valueOf(done, "state"), "succeeded");
+    EXPECT_EQ(valueOf(done, "progress"), "1.000");
+    EXPECT_EQ(valueOf(done, "result_yaw_deg"), "89.500");
+    EXPECT_EQ(valueOf(done, "elapsed_s"), "3.0");  // frozen at the end
+
+    CalibrationSession timed_out(5.0);
+    ASSERT_TRUE(timed_out.Start(0, "calibration-3-1", reason));
+    CalibrationEstimate partial;
+    partial.hint = "rotate about more axes: roll it left and right";
+    timed_out.Update(6'000'000'000, partial);
+    EXPECT_EQ(timed_out.state(), SessionState::FAILED);
+    EXPECT_EQ(MakeCalibrationStatus(timed_out, 6'000'000'000, BodyAlignment{}).level,
+        diagnostic_msgs::msg::DiagnosticStatus::ERROR);
+    EXPECT_NE(timed_out.message().find("roll it left and right"), std::string::npos);
+}
+
+TEST(OptiTrackPoseRelayNode, AppliesTheAlignmentAndRunsCalibrationSessions) {
+    RclcppContext context;
+    const auto domain = static_cast<int64_t>(
+        rclcpp::contexts::get_global_default_context()->get_domain_id());
+    // The nose is along the rigid body's right (-y in the lab): yaw 90.
+    auto relay = std::make_shared<OptiTrackPoseRelayNode>(
+        "pose_relay_alignment_test", "/opti_track_test", relayOptions({
+            rclcpp::Parameter("/opti_track/pose_relay/rigid_body_id", 9),
+            rclcpp::Parameter("/opti_track/pose_relay/lab_ros_domain_id", domain),
+            rclcpp::Parameter("/opti_track/pose_relay/send_origin", false),
+            rclcpp::Parameter("/opti_track/pose_relay/body_alignment_yaw_deg", 90.0),
+        }));
+    ASSERT_TRUE(relay->configuration_error().empty()) << relay->configuration_error();
+    auto peer = std::make_shared<rclcpp::Node>("pose_relay_alignment_peer");
+
+    std::mutex mutex;
+    std::vector<px4_msgs::msg::VehicleOdometry> odometry;
+    std::vector<diagnostic_msgs::msg::DiagnosticStatus> calibration;
+    auto odometry_sub = peer->create_subscription<px4_msgs::msg::VehicleOdometry>(
+        "/fmu/in/vehicle_visual_odometry", rclcpp::QoS(rclcpp::KeepLast(100)).best_effort(),
+        [&](const px4_msgs::msg::VehicleOdometry::ConstSharedPtr message) {
+            std::lock_guard<std::mutex> lock(mutex);
+            odometry.push_back(*message);
+        });
+    auto calibration_sub = peer->create_subscription<diagnostic_msgs::msg::DiagnosticStatus>(
+        kCalibrationStatusTopic, rclcpp::QoS(rclcpp::KeepLast(10)).reliable().transient_local(),
+        [&](const diagnostic_msgs::msg::DiagnosticStatus::ConstSharedPtr message) {
+            std::lock_guard<std::mutex> lock(mutex);
+            calibration.push_back(*message);
+        });
+    auto pose_pub = peer->create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/body_splitter/body_9/pose", rclcpp::QoS(rclcpp::KeepLast(1)).best_effort());
+    auto start = peer->create_client<std_srvs::srv::Trigger>(kCalibrationStartService);
+    auto cancel = peer->create_client<std_srvs::srv::Trigger>(kCalibrationCancelService);
+
+    rclcpp::executors::MultiThreadedExecutor executor;
+    executor.add_node(relay);
+    executor.add_node(peer);
+    std::thread spinner([&executor]() { executor.spin(); });
+    const auto trigger = [&](const rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr & client) {
+        EXPECT_TRUE(client->wait_for_service(5s));
+        auto future = client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+        EXPECT_EQ(future.wait_for(5s), std::future_status::ready);
+        return future.get();
+    };
+    const auto wait_until = [&](const std::function<bool()> & done) {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (done()) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(20ms);
+        }
+        return false;
+    };
+
+    // Latched idle status from the start, with the configured alignment.
+    ASSERT_TRUE(wait_until([&]() { return !calibration.empty(); }));
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        EXPECT_EQ(valueOf(calibration.back(), "state"), "idle");
+        EXPECT_EQ(valueOf(calibration.back(), "applied_yaw_deg"), "90.000");
+    }
+
+    // Without a pose there is nothing to calibrate against.
+    auto refused = trigger(start);
+    EXPECT_FALSE(refused->success);
+    EXPECT_NE(refused->message.find("no OptiTrack pose"), std::string::npos) << refused->message;
+
+    // The rigid body faces lab +x (heading 0); the nose is 90 degrees to its
+    // right, so PX4 gets heading -90 (west) after the flip and the alignment.
+    const auto discovery_deadline = std::chrono::steady_clock::now() + 10s;
+    while (pose_pub->get_subscription_count() == 0 && std::chrono::steady_clock::now() < discovery_deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    geometry_msgs::msg::PoseStamped pose;
+    pose.pose.orientation.w = 1.0;
+    std::atomic<bool> publishing{true};
+    std::thread publisher([&]() {
+        while (publishing) {
+            pose_pub->publish(pose);
+            std::this_thread::sleep_for(10ms);
+        }
+    });
+    ASSERT_TRUE(wait_until([&]() { return odometry.size() >= 5; }));
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto & q = odometry.back().q;
+        const Eigen::Quaterniond orientation(q[0], q[1], q[2], q[3]);
+        const Eigen::Vector3d nose = orientation * Eigen::Vector3d::UnitX();
+        EXPECT_NEAR(nose.x(), 0.0, 1e-5);
+        EXPECT_NEAR(nose.y(), -1.0, 1e-5);
+        EXPECT_NE(odometry.back().reset_counter, 0);
+    }
+
+    auto started = trigger(start);
+    ASSERT_TRUE(started->success) << started->message;
+    EXPECT_EQ(started->message.rfind("calibration-1-", 0), 0u) << started->message;
+    ASSERT_TRUE(wait_until([&]() { return valueOf(calibration.back(), "state") == "collecting"; }));
+    EXPECT_EQ(peer->count_publishers(kAngularVelocityTopic) + relay->count_subscribers(kAngularVelocityTopic), 1u);
+    auto again = trigger(start);
+    EXPECT_FALSE(again->success);
+
+    auto cancelled = trigger(cancel);
+    EXPECT_TRUE(cancelled->success);
+    ASSERT_TRUE(wait_until([&]() { return valueOf(calibration.back(), "state") == "cancelled"; }));
+    EXPECT_EQ(relay->count_subscribers(kAngularVelocityTopic), 0u);
+    EXPECT_FALSE(trigger(cancel)->success);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        EXPECT_EQ(valueOf(calibration.back(), "applied_yaw_deg"), "90.000");  // unchanged
+    }
+
+    publishing = false;
+    publisher.join();
+    executor.cancel();
+    spinner.join();
 }
