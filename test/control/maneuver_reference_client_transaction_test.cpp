@@ -6520,6 +6520,41 @@ TEST(ManeuverReferenceClientTransaction, PriorCompletedGenerationCannotValidateN
     }
 }
 
+TEST(ManeuverReferenceClientTransaction, CableTakeoffSuccessorRetiresAnObjectSessionOfAnyOwner) {
+    // HoverByObject followed directly by CableTakeoff (the landing was aborted
+    // or rejected): the scheduler retires the object session, whatever its
+    // owner, so a later object-stop successor does not wait for it forever.
+    RclcppContext context;
+    TerminalCompletionFixture fixture("cable_takeoff_retires_object_session");
+    auto object = std::make_shared<
+        iii_drone::control::maneuver::HoverByObjectManeuverServer>(
+            &fixture.node, fixture.awareness, "hover_by_object_retire", 1, 1,
+            false, 1.0);
+    const Reference command(point_t(0.24F, 0.0F, 1.5F), 0.0,
+        vector_t::Zero(), 0.0, vector_t::Zero(), 0.0, fixture.node.now());
+    fixture.scheduler.beginReferenceExecution(object->action_name(), kRequestB, command);
+    const uint64_t execution = fixture.scheduler.current_reference_execution_id_.Load();
+    object->object_tracking_session_ = std::make_shared<
+        iii_drone::control::maneuver::ObjectTrackingSession>(
+            [command](const Reference &, const Reference &, bool) { return command; },
+            command, kRequestB, execution, fixture.node.now(), 0.0,
+            iii_drone::control::maneuver::ObjectTrackingSession::Limits{});
+    object->object_owner_request_identity_ = kRequestB;
+    object->object_owner_execution_id_ = execution;
+    const auto object_binding = fixture.scheduler.reference_callback_struct_->snapshot();
+    EXPECT_TRUE(object->RetainsTrackedSource(object_binding));
+
+    // A later binding (the CableTakeoff) does not own it; RetireTrackedSource
+    // with that binding would leave it in place.
+    fixture.scheduler.beginReferenceExecution("cable_takeoff", kRequestC, command);
+    object->RetireTrackedSource(fixture.scheduler.reference_callback_struct_->snapshot());
+    EXPECT_TRUE(object->HasTrackedSession());
+
+    object->RetireTrackedSession();
+    EXPECT_FALSE(object->HasTrackedSession());
+    EXPECT_FALSE(object->RetainsTrackedSource(object_binding));
+}
+
 TEST(ManeuverReferenceClientTransaction, NativeHoldRetiresOnlyExactCompletedObjectOwner) {
     RclcppContext context;
     const auto prepare_completed_object = [](TerminalCompletionFixture & fixture) {

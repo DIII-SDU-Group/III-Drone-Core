@@ -3913,6 +3913,24 @@ void ManeuverScheduler::progressScheduler() {
                     std::static_pointer_cast<HoverByObjectManeuverServer>(
                         registered_maneuvers_.at(MANEUVER_TYPE_HOVER_BY_OBJECT))
                             ->RetireTrackedSource(*object_exit_binding);
+                } else if (!object_stop_successor) {
+                    // A successor that does not hand off from the object
+                    // session (CableTakeoff after an object hover whose
+                    // landing was aborted or rejected) replaces its source.
+                    // Left in place, the session no longer belongs to any
+                    // owner once this one is retired, and every later
+                    // object-stop successor (FlyToPosition, Hover, ...)
+                    // would wait for it forever.
+                    const auto object_entry =
+                        registered_maneuvers_.find(MANEUVER_TYPE_HOVER_BY_OBJECT);
+                    const auto object = object_entry == registered_maneuvers_.end() ? nullptr :
+                        std::static_pointer_cast<HoverByObjectManeuverServer>(object_entry->second);
+                    if (object && object->HasTrackedSession()) {
+                        RCLCPP_INFO(node_->get_logger(),
+                            "%s takes over from the object session; retiring the object session",
+                            registered_maneuver->second->action_name().c_str());
+                        object->RetireTrackedSession();
+                    }
                 }
                 terminal_quiesce_request_identity_.clear();
 

@@ -142,6 +142,12 @@ namespace maneuver {
         std::optional<Reference> TrackedTransitionRest(
             const ReferenceCallbackBinding & source) const;
         void RetireTrackedSource(const ReferenceCallbackBinding & source);
+        /**
+         * Drop the tracked session whatever its owner: a successor that does
+         * not hand off from it (CableTakeoff after an object hover whose
+         * landing was aborted) replaced its source.
+         */
+        void RetireTrackedSession();
         void RegisterFirstReferenceAppliedCallback(
             std::function<bool(const std::string &)> callback);
         void RegisterAppliedRestReferenceCallback(

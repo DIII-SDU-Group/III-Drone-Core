@@ -313,6 +313,13 @@ void HoverByObjectManeuverServer::RetireTrackedSource(
     object_owner_execution_id_ = 0;
 }
 
+void HoverByObjectManeuverServer::RetireTrackedSession() {
+    std::lock_guard<std::mutex> lock(object_tracking_mutex_);
+    object_tracking_session_.reset();
+    object_owner_request_identity_.clear();
+    object_owner_execution_id_ = 0;
+}
+
 bool HoverByObjectManeuverServer::Update(const iii_drone::adapters::TargetAdapter &target_adapter) {
 
     {
