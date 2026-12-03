@@ -15,6 +15,11 @@ using LifecycleConfigurator = iii_drone::configuration::Configurator<rclcpp_life
 using ParameterType = rclcpp::ParameterType;
 using ConfigurationEntry = iii_drone::configuration::configuration_entry_t;
 
+// Upper bound for on_activate() to wait for the static drone->mmWave transform
+// (published by the tf entity) before failing the activation transition.
+// Kept well below the supervisor's 30 s change_state timeout.
+constexpr std::chrono::seconds kMmwaveTransformWaitTimeout{10};
+
 void DeclareManagedParameters(LifecycleConfigurator & configurator)
 {
     const auto bool_t = ParameterType::PARAMETER_BOOL;
@@ -372,21 +377,34 @@ PowerlineMapperNode::on_activate(const rclcpp_lifecycle::State & state) {
 
     geometry_msgs::msg::TransformStamped mmw_tf;
 
+    const std::string drone_frame_id = configurator_->GetParameter("/tf/drone_frame_id").as_string();
+    const std::string mmwave_frame_id = configurator_->GetParameter("/tf/mmwave_frame_id").as_string();
+
     rclcpp::Rate tf_poll_rate(std::chrono::milliseconds(500));
+
+    const auto tf_wait_start = std::chrono::steady_clock::now();
+    const auto tf_wait_deadline = tf_wait_start + kMmwaveTransformWaitTimeout;
+
+    bool mmw_tf_found = false;
+    std::string last_tf_error = "no lookup attempted";
 
     while(rclcpp::ok()) {
 
         try {
 
             mmw_tf = tf_buffer_->lookupTransform(
-                configurator_->GetParameter("/tf/drone_frame_id").as_string(), 
-                configurator_->GetParameter("/tf/mmwave_frame_id").as_string(), 
+                drone_frame_id, 
+                mmwave_frame_id, 
                 tf2::TimePointZero
             );
+
+            mmw_tf_found = true;
 
             break;
 
         } catch(tf2::TransformException & ex) {
+
+            last_tf_error = ex.what();
 
             RCLCPP_DEBUG(
                 this->get_logger(), 
@@ -395,7 +413,62 @@ PowerlineMapperNode::on_activate(const rclcpp_lifecycle::State & state) {
 
         }
 
+        if (std::chrono::steady_clock::now() >= tf_wait_deadline) {
+            break;
+        }
+
         tf_poll_rate.sleep();
+
+    }
+
+    if (!mmw_tf_found) {
+
+        const double waited_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - tf_wait_start
+        ).count();
+
+        if (rclcpp::ok()) {
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "PowerlineMapperNode::on_activate(): Static transform '%s' -> '%s' did not appear within "
+                "%.1f s (waited %.1f s); the drone/mmWave static transform from the tf entity is missing. "
+                "Last tf2 error: %s. Failing activation.",
+                drone_frame_id.c_str(),
+                mmwave_frame_id.c_str(),
+                std::chrono::duration<double>(kMmwaveTransformWaitTimeout).count(),
+                waited_s,
+                last_tf_error.c_str()
+            );
+        } else {
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "PowerlineMapperNode::on_activate(): Shutdown requested while waiting %.1f s for static "
+                "transform '%s' -> '%s'. Failing activation.",
+                waited_s,
+                drone_frame_id.c_str(),
+                mmwave_frame_id.c_str()
+            );
+        }
+
+        // Undo what this activation created so the node returns to a clean
+        // Inactive state and a later activate retry starts from scratch.
+        // Mirrors on_deactivate(); on_cleanup() only needs the tf objects and
+        // the configurator, which on_configure() owns and are left in place.
+        pl_predict_timer_->cancel();
+        pl_predict_timer_.reset();
+
+        pl_mapper_command_srv_.reset();
+
+        pl_direction_sub_.reset();
+        mmwave_sub_.reset();
+
+        powerline_.reset();
+
+        // Deactivate the managed lifecycle publishers activated by the
+        // parent on_activate() above.
+        (void) rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
+
+        return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::FAILURE;
 
     }
 
