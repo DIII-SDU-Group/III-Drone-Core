@@ -22,6 +22,8 @@
 #include <limits>
 #include <optional>
 
+#include <eigen3/Eigen/Geometry>
+
 /*****************************************************************************/
 // III-Drone-Configuration:
 
@@ -201,6 +203,57 @@ namespace maneuver {
             iii_drone::types::vector_t lead = reference_position_world - vehicle_position_world;
             lead(2) = 0.0;
             return vehicle_cross_error - lead.dot(cross_axis_world);
+        }
+
+        /**
+         * @brief Yaw of a cable target's axis about the cable gripper's z axis,
+         * folded to [-pi/2, pi/2] (a cable axis is equivalent under a pi turn).
+         *
+         * q_gripper_target is the target orientation expressed in the cable
+         * gripper frame, (w, x, y, z), any sign or scale. The target's x axis
+         * (the conductor) is projected onto the gripper's x-y plane. Only this
+         * yaw is meaningful: TargetProvider builds a level target from the
+         * drone-to-gripper transform, so a gripper mount tilt remains in the
+         * target by design and must not reject it (a tilt changes the folded
+         * yaw only to second order). Returns NaN for a zero, non-finite or
+         * vertical target axis.
+         */
+        inline double CableTargetAxisYawInGripper(const iii_drone::types::quaternion_t & q_gripper_target) {
+            const Eigen::Vector4d q = q_gripper_target.cast<double>();
+            const double norm = q.norm();
+            if (!q.allFinite() || !(norm > 1e-6)) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            const Eigen::Quaterniond rotation(q(0) / norm, q(1) / norm, q(2) / norm, q(3) / norm);
+            const Eigen::Vector3d axis = rotation.toRotationMatrix().col(0);
+            if (std::hypot(axis(0), axis(1)) < 1e-6) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            constexpr double pi = 3.14159265358979323846;
+            double yaw = std::atan2(axis(1), axis(0));
+            if (yaw > pi / 2.0) {
+                yaw -= pi;
+            } else if (yaw < -pi / 2.0) {
+                yaw += pi;
+            }
+            return yaw;
+        }
+
+        /**
+         * @brief Whether the active cable target places the gripper along the
+         * conductor: its axis yaw in the gripper frame is finite and within
+         * tolerance_rad of the gripper's axis (modulo pi).
+         */
+        inline bool CableTargetAlignedWithGripper(
+            const iii_drone::types::quaternion_t & q_gripper_target,
+            double tolerance_rad,
+            double * axis_yaw_rad = nullptr
+        ) {
+            const double yaw = CableTargetAxisYawInGripper(q_gripper_target);
+            if (axis_yaw_rad != nullptr) {
+                *axis_yaw_rad = yaw;
+            }
+            return std::isfinite(yaw) && std::isfinite(tolerance_rad) && std::abs(yaw) <= tolerance_rad;
         }
 
     }  // namespace detail

@@ -218,9 +218,29 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
 
     quaternion_t current_target_quat_gripper_to_cable = quaternionFromQuaternionMsg(current_target_quat_gripper_to_cable_msg.quaternion);
 
-    // Check if current_target_quat_gripper_to_cable is 1,0,0,0 with a small tolerance:
-    if ((current_target_quat_gripper_to_cable - quaternion_t(1, 0, 0, 0)).norm() > 1e3) {
-        RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Target quaternion is not 1,0,0,0.");
+    // The active cable target must put the gripper along the conductor: in
+    // the gripper frame its cable axis must match the gripper's axis (modulo
+    // pi). The previous norm test against 1e3 could never fire. Only the yaw
+    // is checked (see detail::CableTargetAxisYawInGripper); the tolerance is
+    // the yaw error the landing accepts for the vehicle itself.
+    const double max_initial_yaw_error = configuration_->GetParameter(
+        "/control/maneuver_controller/cable_landing_max_initial_yaw_error"
+    ).as_double();
+    double target_axis_yaw_in_gripper = 0.0;
+    if (!detail::CableTargetAlignedWithGripper(
+            current_target_quat_gripper_to_cable,
+            max_initial_yaw_error,
+            &target_axis_yaw_in_gripper)) {
+        RCLCPP_WARN(
+            node()->get_logger(),
+            "CableLandingManeuverServer::CanExecuteManeuver(): Target cable axis is not aligned with the gripper. q_gripper_target=[w=%.4f, x=%.4f, y=%.4f, z=%.4f] axis_yaw=%.4f threshold=%.4f",
+            current_target_quat_gripper_to_cable(0),
+            current_target_quat_gripper_to_cable(1),
+            current_target_quat_gripper_to_cable(2),
+            current_target_quat_gripper_to_cable(3),
+            target_axis_yaw_in_gripper,
+            max_initial_yaw_error
+        );
         return false;
     }
 
