@@ -12,6 +12,7 @@
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
+#include "../ros_test_isolation.hpp"
 
 using namespace std::chrono_literals;
 
@@ -19,7 +20,7 @@ namespace {
 
 class RclcppFixture : public ::testing::Test {
 protected:
-    void SetUp() override { rclcpp::init(0, nullptr); }
+    void SetUp() override { iii_drone_test::IsolatedInit(); }
     void TearDown() override {
         if (rclcpp::ok()) rclcpp::shutdown();
     }

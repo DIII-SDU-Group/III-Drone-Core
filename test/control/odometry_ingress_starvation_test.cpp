@@ -15,6 +15,7 @@
 
 #include <iii_drone_configuration/configuration.hpp>
 #include <iii_drone_core/control/combined_drone_awareness_handler.hpp>
+#include "../ros_test_isolation.hpp"
 
 using namespace std::chrono_literals;
 using iii_drone::control::CombinedDroneAwarenessHandler;
@@ -43,7 +44,7 @@ rclcpp::Parameter awarenessParameter(const std::string & name) {
 // sequence while the default group is busy.
 TEST(OdometryIngress, StaysContinuousWhileTheDefaultCallbackGroupIsBlocked) {
     const bool initialized_here = !rclcpp::ok();
-    if (initialized_here) rclcpp::init(0, nullptr);
+    if (initialized_here) iii_drone_test::IsolatedInit();
     {
         auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("odometry_ingress_starvation_test");
         std::vector<iii_drone::configuration::configuration_entry_t> entries;

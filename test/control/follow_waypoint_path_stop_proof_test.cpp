@@ -8,6 +8,7 @@
 #define private public
 #include <iii_drone_core/control/maneuver/follow_waypoint_path_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/hover_maneuver_server.hpp>
+#include "../ros_test_isolation.hpp"
 #undef private
 
 using iii_drone::control::ControlledCancellationConfig;
@@ -44,7 +45,7 @@ struct PathServerFixture {
     uint64_t sample_us = 1'000'000;
 
     PathServerFixture() {
-        if (initialized_here) rclcpp::init(0, nullptr);
+        if (initialized_here) iii_drone_test::IsolatedInit();
         node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("fwp_terminal_server_test");
         config = std::make_shared<iii_drone::configuration::Configuration>(
             "fwp-terminal-server-test",

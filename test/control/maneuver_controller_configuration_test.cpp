@@ -9,6 +9,7 @@
 #include <iii_drone_core/control/maneuver/maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver_controller_node/fly_to_object_configuration.hpp>
 #include <iii_drone_core/control/maneuver_controller_node/trajectory_generator_client_configuration.hpp>
+#include "../ros_test_isolation.hpp"
 
 namespace {
 
@@ -16,7 +17,7 @@ class RclcppContext {
 public:
     RclcppContext() : initialized_here_(!rclcpp::ok()) {
         if (initialized_here_) {
-            rclcpp::init(0, nullptr);
+            iii_drone_test::IsolatedInit();
         }
     }
 

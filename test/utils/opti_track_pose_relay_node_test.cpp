@@ -17,6 +17,7 @@
 #include <Eigen/Dense>
 
 #include <iii_drone_core/utils/opti_track_pose_relay_node/opti_track_pose_relay_node.hpp>
+#include "../ros_test_isolation.hpp"
 
 using namespace std::chrono_literals;
 using namespace iii_drone::utils::opti_track_pose_relay;
@@ -29,7 +30,7 @@ class RclcppContext {
 public:
     RclcppContext() : initialized_here_(!rclcpp::ok()) {
         if (initialized_here_) {
-            rclcpp::init(0, nullptr);
+            iii_drone_test::IsolatedInit();
         }
     }
 

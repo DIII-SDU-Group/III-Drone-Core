@@ -20,6 +20,7 @@
 
 #include <iii_drone_configuration/configuration.hpp>
 #include <iii_drone_core/control/combined_drone_awareness_handler.hpp>
+#include "../ros_test_isolation.hpp"
 
 using namespace std::chrono_literals;
 using iii_drone::control::CombinedDroneAwarenessHandler;
@@ -148,7 +149,7 @@ private:
 class RclcppScope {
 public:
     RclcppScope() : initialized_here_(!rclcpp::ok()) {
-        if (initialized_here_) rclcpp::init(0, nullptr);
+        if (initialized_here_) iii_drone_test::IsolatedInit();
     }
     ~RclcppScope() {
         if (initialized_here_) rclcpp::shutdown();

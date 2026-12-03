@@ -15,6 +15,7 @@
 #define private public
 #include <iii_drone_core/control/maneuver/maneuver_scheduler.hpp>
 #include <iii_drone_core/control/maneuver/fly_to_position_maneuver_server.hpp>
+#include "../ros_test_isolation.hpp"
 #undef private
 
 using iii_drone::control::Reference;
@@ -194,7 +195,7 @@ TEST(ReferenceCallbackBinding, SameProviderSuccessorGenerationRetiresPriorCallab
 
 TEST(ManeuverSchedulerAppliedRestProof, RequiresCurrentPublishedFiniteAngularChannels) {
     const bool initialized_here = !rclcpp::ok();
-    if (initialized_here) rclcpp::init(0, nullptr);
+    if (initialized_here) iii_drone_test::IsolatedInit();
     {
         rclcpp_lifecycle::LifecycleNode node("fwp_applied_rest_proof_test");
         auto configuration = std::make_shared<iii_drone::configuration::Configuration>(
@@ -249,7 +250,7 @@ TEST(ManeuverSchedulerAppliedRestProof, RequiresCurrentPublishedFiniteAngularCha
 TEST(ManeuverSchedulerScopedQueueClear, PreservesOtherRequestAndCurrentManeuver) {
     const bool context_was_initialized = rclcpp::ok();
     if (!context_was_initialized) {
-        rclcpp::init(0, nullptr);
+        iii_drone_test::IsolatedInit();
     }
     {
         rclcpp_lifecycle::LifecycleNode node("scoped_queue_clear_test");
@@ -331,7 +332,7 @@ TEST(ManeuverSchedulerScopedQueueClear, PreservesOtherRequestAndCurrentManeuver)
 TEST(BlendedFlyToPosition, NearTargetWaitsForCurrentAppliedStreamAck) {
     const bool context_was_initialized = rclcpp::ok();
     if (!context_was_initialized) {
-        rclcpp::init(0, nullptr);
+        iii_drone_test::IsolatedInit();
     }
     {
         rclcpp_lifecycle::LifecycleNode node("blended_ftp_applied_ack_test");
@@ -445,7 +446,7 @@ TEST(BlendedFlyToPosition, NearTargetWaitsForCurrentAppliedStreamAck) {
 TEST(BlendedFlyToPosition, InitializationUsesFreshPendingAnchorWithoutConsumingIt) {
     const bool context_was_initialized = rclcpp::ok();
     if (!context_was_initialized) {
-        rclcpp::init(0, nullptr);
+        iii_drone_test::IsolatedInit();
     }
     {
         rclcpp_lifecycle::LifecycleNode node("blended_ftp_initialization_anchor_test");
@@ -639,7 +640,7 @@ TEST(ManeuverSchedulerReferenceStream, SameProviderSuccessorRetiresPausedPredece
 {
     const bool context_was_initialized = rclcpp::ok();
     if (!context_was_initialized) {
-        rclcpp::init(0, nullptr);
+        iii_drone_test::IsolatedInit();
     }
 
     {

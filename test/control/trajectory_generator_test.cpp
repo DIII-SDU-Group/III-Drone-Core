@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <iii_drone_core/control/trajectory_generator.hpp>
+#include "../ros_test_isolation.hpp"
 
 namespace {
 
@@ -22,7 +23,7 @@ class RclcppContext {
 public:
     RclcppContext() : initialized_here_(!rclcpp::ok()) {
         if (initialized_here_) {
-            rclcpp::init(0, nullptr);
+            iii_drone_test::IsolatedInit();
         }
     }
 

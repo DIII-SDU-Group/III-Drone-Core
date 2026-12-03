@@ -24,6 +24,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "../ros_test_isolation.hpp"
 
 using iii_drone::configuration::Configuration;
 using iii_drone::configuration::configuration_entry_t;
@@ -43,7 +44,7 @@ class RclcppContext {
 public:
     RclcppContext() : initialized_here_(!rclcpp::ok()) {
         if (initialized_here_) {
-            rclcpp::init(0, nullptr);
+            iii_drone_test::IsolatedInit();
         }
     }
     ~RclcppContext() {

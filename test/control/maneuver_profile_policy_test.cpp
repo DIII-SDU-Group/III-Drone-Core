@@ -20,6 +20,7 @@
 #include <iii_drone_core/control/maneuver/maneuver_profile_policy.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_server.hpp>
 #include <iii_drone_core/utils/runtime_profile.hpp>
+#include "../ros_test_isolation.hpp"
 
 using iii_drone::control::Reference;
 using iii_drone::control::State;
@@ -40,7 +41,7 @@ class RclcppContext {
 public:
     RclcppContext() : initialized_here_(!rclcpp::ok()) {
         if (initialized_here_) {
-            rclcpp::init(0, nullptr);
+            iii_drone_test::IsolatedInit();
         }
     }
 
