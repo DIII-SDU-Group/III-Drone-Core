@@ -16,6 +16,7 @@
 #include <iostream>
 #include <memory>
 #include <thread>
+#include "../ros_test_isolation.hpp"
 
 using namespace iii_drone::control;
 using namespace iii_drone::configuration;
@@ -334,7 +335,7 @@ void test() {
 }
 
 int main(int argc, char **argv) {
-    rclcpp::init(argc, argv);
+    iii_drone_test::IsolatedInit(argc, argv);
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];

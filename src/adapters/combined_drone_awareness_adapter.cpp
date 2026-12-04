@@ -34,6 +34,9 @@ CombinedDroneAwarenessAdapter::CombinedDroneAwarenessAdapter(const iii_drone_int
     ground_altitude_estimate_ = msg.ground_altitude_estimate;
     ground_altitude_estimate_amsl_ = msg.ground_altitude_estimate_amsl;
     gripper_open_ = msg.gripper_open;
+    gripper_latched_ = msg.gripper_latched;
+    gripper_status_age_s_ = msg.gripper_status_age_s;
+    measured_hover_thrust_ = msg.measured_hover_thrust;
 
 }
 
@@ -76,6 +79,9 @@ const iii_drone_interfaces::msg::CombinedDroneAwareness CombinedDroneAwarenessAd
     msg.ground_altitude_estimate = ground_altitude_estimate_;
     msg.ground_altitude_estimate_amsl = ground_altitude_estimate_amsl_;
     msg.gripper_open = gripper_open_;
+    msg.gripper_latched = gripper_latched_;
+    msg.gripper_status_age_s = gripper_status_age_s_;
+    msg.measured_hover_thrust = measured_hover_thrust_;
 
     return msg;
 
@@ -175,4 +181,28 @@ bool CombinedDroneAwarenessAdapter::gripper_open() const {
 
 bool & CombinedDroneAwarenessAdapter::gripper_open() {
     return gripper_open_;
+}
+
+bool CombinedDroneAwarenessAdapter::gripper_latched() const {
+    return gripper_latched_;
+}
+
+bool & CombinedDroneAwarenessAdapter::gripper_latched() {
+    return gripper_latched_;
+}
+
+float CombinedDroneAwarenessAdapter::gripper_status_age_s() const {
+    return gripper_status_age_s_;
+}
+
+float & CombinedDroneAwarenessAdapter::gripper_status_age_s() {
+    return gripper_status_age_s_;
+}
+
+float CombinedDroneAwarenessAdapter::measured_hover_thrust() const {
+    return measured_hover_thrust_;
+}
+
+float & CombinedDroneAwarenessAdapter::measured_hover_thrust() {
+    return measured_hover_thrust_;
 }

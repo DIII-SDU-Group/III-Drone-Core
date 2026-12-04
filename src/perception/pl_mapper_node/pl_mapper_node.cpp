@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include "iii_drone_core/perception/pl_mapper_node/pl_mapper_node.hpp"
+#include <iii_drone_core/utils/multi_threaded_executor.hpp>
 
 using namespace iii_drone::perception::pl_mapper_node;
 using namespace iii_drone::math;
@@ -13,6 +14,11 @@ namespace {
 using LifecycleConfigurator = iii_drone::configuration::Configurator<rclcpp_lifecycle::LifecycleNode>;
 using ParameterType = rclcpp::ParameterType;
 using ConfigurationEntry = iii_drone::configuration::configuration_entry_t;
+
+// Upper bound for on_activate() to wait for the static drone->mmWave transform
+// (published by the tf entity) before failing the activation transition.
+// Kept well below the supervisor's 30 s change_state timeout.
+constexpr std::chrono::seconds kMmwaveTransformWaitTimeout{10};
 
 void DeclareManagedParameters(LifecycleConfigurator & configurator)
 {
@@ -174,7 +180,7 @@ PowerlineMapperNode::PowerlineMapperNode(
                     break;
             }
 
-            state_pub_->publish(std::move(msg));
+            if (state_pub_->is_activated()) state_pub_->publish(std::move(msg));
         }
     );
 
@@ -221,6 +227,7 @@ PowerlineMapperNode::on_configure(const rclcpp_lifecycle::State & state) {
     );
 
     pl_mapper_state_ = configurator_->GetParameter("/perception/begin_running").as_bool() ? pl_mapper_state_running : pl_mapper_state_idle;
+    pl_direction_ready_ = false;
 
     // Tf:
     RCLCPP_DEBUG(
@@ -370,21 +377,34 @@ PowerlineMapperNode::on_activate(const rclcpp_lifecycle::State & state) {
 
     geometry_msgs::msg::TransformStamped mmw_tf;
 
+    const std::string drone_frame_id = configurator_->GetParameter("/tf/drone_frame_id").as_string();
+    const std::string mmwave_frame_id = configurator_->GetParameter("/tf/mmwave_frame_id").as_string();
+
     rclcpp::Rate tf_poll_rate(std::chrono::milliseconds(500));
+
+    const auto tf_wait_start = std::chrono::steady_clock::now();
+    const auto tf_wait_deadline = tf_wait_start + kMmwaveTransformWaitTimeout;
+
+    bool mmw_tf_found = false;
+    std::string last_tf_error = "no lookup attempted";
 
     while(rclcpp::ok()) {
 
         try {
 
             mmw_tf = tf_buffer_->lookupTransform(
-                configurator_->GetParameter("/tf/drone_frame_id").as_string(), 
-                configurator_->GetParameter("/tf/mmwave_frame_id").as_string(), 
+                drone_frame_id, 
+                mmwave_frame_id, 
                 tf2::TimePointZero
             );
+
+            mmw_tf_found = true;
 
             break;
 
         } catch(tf2::TransformException & ex) {
+
+            last_tf_error = ex.what();
 
             RCLCPP_DEBUG(
                 this->get_logger(), 
@@ -393,14 +413,66 @@ PowerlineMapperNode::on_activate(const rclcpp_lifecycle::State & state) {
 
         }
 
+        if (std::chrono::steady_clock::now() >= tf_wait_deadline) {
+            break;
+        }
+
         tf_poll_rate.sleep();
 
     }
 
-    quaternion_t mmw_quat = quaternionFromTransformMsg(mmw_tf.transform);
+    if (!mmw_tf_found) {
 
-    R_drone_to_mmw_ = quatToMat(mmw_quat);
-    v_drone_to_mmw_ = vectorFromTransformMsg(mmw_tf.transform);
+        const double waited_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - tf_wait_start
+        ).count();
+
+        if (rclcpp::ok()) {
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "PowerlineMapperNode::on_activate(): Static transform '%s' -> '%s' did not appear within "
+                "%.1f s (waited %.1f s); the drone/mmWave static transform from the tf entity is missing. "
+                "Last tf2 error: %s. Failing activation.",
+                drone_frame_id.c_str(),
+                mmwave_frame_id.c_str(),
+                std::chrono::duration<double>(kMmwaveTransformWaitTimeout).count(),
+                waited_s,
+                last_tf_error.c_str()
+            );
+        } else {
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "PowerlineMapperNode::on_activate(): Shutdown requested while waiting %.1f s for static "
+                "transform '%s' -> '%s'. Failing activation.",
+                waited_s,
+                drone_frame_id.c_str(),
+                mmwave_frame_id.c_str()
+            );
+        }
+
+        // Undo what this activation created so the node returns to a clean
+        // Inactive state and a later activate retry starts from scratch.
+        // Mirrors on_deactivate(); on_cleanup() only needs the tf objects and
+        // the configurator, which on_configure() owns and are left in place.
+        pl_predict_timer_->cancel();
+        pl_predict_timer_.reset();
+
+        pl_mapper_command_srv_.reset();
+
+        pl_direction_sub_.reset();
+        mmwave_sub_.reset();
+
+        powerline_.reset();
+
+        // Deactivate the managed lifecycle publishers activated by the
+        // parent on_activate() above.
+        (void) rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
+
+        return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::FAILURE;
+
+    }
+
+    tf2::fromMsg(mmw_tf.transform, drone_from_mmwave_);
 
 
     return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS;
@@ -538,6 +610,13 @@ void PowerlineMapperNode::plMapperCommandCallback(
     };
 
     pl_mapper_state_t previous_state = pl_mapper_state_;
+
+    if (request->pl_mapper_cmd.reset) {
+        // Close the ingestion gate before requesting an asynchronous reset of
+        // the direction computer.  It will reopen only on a subsequent
+        // measured-direction publication.
+        pl_direction_ready_ = false;
+    }
 
     RCLCPP_DEBUG(this->get_logger(), "PowerlineMapperNode::plMapperCommandCallback(): Received command");
 
@@ -704,6 +783,11 @@ void PowerlineMapperNode::mmWaveCallback(const sensor_msgs::msg::PointCloud2::Sh
 
     }
 
+    if (!pl_direction_ready_) {
+        RCLCPP_DEBUG(this->get_logger(), "Ignoring mmWave data until powerline direction is initialized");
+        return;
+    }
+
     // RCLCPP_INFO(this->get_logger(), "PowerlineMapperNode::mmWaveCallback(): Processing %u points", msg->width);
 
     iii_drone::adapters::PointCloudAdapter pcl_adapter(msg);
@@ -715,6 +799,25 @@ void PowerlineMapperNode::mmWaveCallback(const sensor_msgs::msg::PointCloud2::Sh
 
     int n_skipped = 0;
 
+    // Points in the radar frame (the normal case) need no TF per point: the
+    // field-of-view check is in that frame, and radar->drone is the static
+    // mount cached at activation (drone_from_mmwave_).
+    const auto powerline_configuration = configurator_->GetConfiguration("powerline");
+    if (msg->header.frame_id == configurator_->GetParameter("/tf/mmwave_frame_id").as_string()) {
+        const float min_point_dist = powerline_configuration->GetParameter("/perception/pl_mapper/min_point_dist").as_double();
+        const float max_point_dist = powerline_configuration->GetParameter("/perception/pl_mapper/max_point_dist").as_double();
+        const float view_cone_slope = powerline_configuration->GetParameter("/perception/pl_mapper/view_cone_slope").as_double();
+        for (const point_t & point : pcl_points) {
+            if (!SingleLine::IsInFOV(point, min_point_dist, max_point_dist, view_cone_slope)) {
+                n_skipped++;
+                continue;
+            }
+            const tf2::Vector3 in_drone = drone_from_mmwave_ * tf2::Vector3(point.x(), point.y(), point.z());
+            transformed_points.push_back(point_t(in_drone.x(), in_drone.y(), in_drone.z()));
+        }
+        pcl_points.clear();
+    }
+
     for (size_t i = 0; i < pcl_points.size(); i++) {
 
         auto line = SingleLine(
@@ -723,7 +826,7 @@ void PowerlineMapperNode::mmWaveCallback(const sensor_msgs::msg::PointCloud2::Sh
             pl_direction_,
             msg->header.frame_id,
             tf_buffer_,
-            configurator_->GetConfiguration("powerline")
+            powerline_configuration
         );
 
         if(!line.IsInFOV()) {
@@ -794,6 +897,7 @@ void PowerlineMapperNode::plDirectionCallback(const geometry_msgs::msg::Quaterni
     quaternion_t quat = quaternionFromQuaternionMsg(msg->quaternion);
 
     pl_direction_ = quat;
+    pl_direction_ready_ = true;
 
     powerline_->UpdateDirection(quat);
 }
@@ -829,7 +933,7 @@ int main(int argc, char *argv[]) {
     setvbuf(stdout, NULL, _IONBF, BUFSIZ);
     rclcpp::init(argc, argv);
 
-    rclcpp::executors::MultiThreadedExecutor executor;
+    iii_drone::utils::MultiThreadedExecutor executor;
 
     auto node = std::make_shared<PowerlineMapperNode>();
 
