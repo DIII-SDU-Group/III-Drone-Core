@@ -559,3 +559,162 @@ def test_every_short_command_sequence_on_a_perched_aircraft_never_writes_open():
             elif event == "bench":
                 controller.bench_open(None, t)
         assert "open" not in board.writes, sequence
+
+
+# ------------------------------------------------------ operator override (GUI)
+
+class Logs:
+    def __init__(self):
+        self.lines: list[tuple[str, str]] = []
+
+    def logger(self, level):
+        return lambda text: self.lines.append((level, text))
+
+
+def make_logged():
+    board, px4, logs = Board(), Px4State(), Logs()
+    controller = GripperController(board, px4=px4, info=logs.logger("info"), warn=logs.logger("warn"),
+                                   error=logs.logger("error"))
+    return controller, board, px4, logs
+
+
+def test_the_operator_override_opens_a_latched_gripper_on_a_disarmed_aircraft_with_a_warn():
+    controller, board, px4, logs = make_logged()
+    perched(px4, 0.0)
+    controller.link_opened(0.0)
+    controller.board_frame(CLOSED, 0.1)
+    code, message = controller.request("open", 0.2, operator_override=True)
+    assert code == RESPONSE_SUCCESS and board.writes == ["open"]
+    assert controller.command == COMMAND_OPEN and controller.command_source == "operator" and controller.open_override
+    assert message.startswith("OPEN sent as an operator override (GUI); overrode: ")
+    assert "the board reports the gripper CLOSED (latched)" in message and "PX4 reports the aircraft disarmed" in message
+    warns = [text for level, text in logs.lines if level == "warn"]
+    assert len(warns) == 1 and "OPERATOR OVERRIDE" in warns[0]
+    assert "CLOSED (latched)" in warns[0] and "PX4 reports the aircraft disarmed" in warns[0]
+    assert controller.last_refusal_reason == ""
+
+
+def test_an_overridden_open_is_never_withdrawn_and_stays_until_a_close():
+    controller, board, px4 = make()
+    perched(px4, 0.0)
+    controller.link_opened(0.0)
+    controller.board_frame(CLOSED, 0.1)
+    assert controller.request("open", 0.2, operator_override=True)[0] == RESPONSE_SUCCESS
+    # The board keeps reporting CLOSED, PX4 stays disarmed and landed, frames
+    # go stale and come back, the link drops and reopens: the operator's OPEN
+    # is resent and never turned into CLOSE.
+    t = 0.2
+    for step in range(30):
+        t += 0.5
+        perched(px4, t)
+        if not 15 <= step <= 22:  # 4 s without a frame: the board status goes stale
+            controller.board_frame(CLOSED, t)
+        if step == 12:
+            controller.link_lost("test", t)
+            controller.link_opened(t)
+        controller.tick(t)
+        assert controller.command == COMMAND_OPEN, step
+    assert "close" not in board.writes and board.writes.count("open") > 20
+    assert "withdrawn" not in controller.last_refusal_reason
+    assert controller.state(t).open_verification_failed  # the board never released: reported
+    assert "not confirmed" in controller.last_refusal_reason
+    # A refused OPEN from a gated caller (MCP, CLI, a mission) changes nothing.
+    assert controller.request("open", t)[0] == RESPONSE_REFUSED
+    assert controller.command == COMMAND_OPEN and controller.open_override
+    # Only a CLOSE ends it, and the gate applies again from then on.
+    assert controller.request("close", t + 0.1)[0] == RESPONSE_SUCCESS
+    assert controller.command == COMMAND_CLOSE and not controller.open_override
+    assert board.writes[-1] == "close"
+    assert controller.request("open", t + 0.2)[0] == RESPONSE_REFUSED and board.writes[-1] == "close"
+
+
+def test_an_overridden_open_is_kept_after_the_board_reports_open_and_closes_again():
+    controller, board, px4 = make()
+    perched(px4, 0.0)
+    controller.link_opened(0.0)
+    controller.board_frame(CLOSED, 0.1)
+    controller.request("open", 0.2, operator_override=True)
+    controller.board_frame(OPEN, 1.0)
+    controller.board_frame(CLOSED, 2.0)
+    controller.tick(2.1)
+    assert controller.command == COMMAND_OPEN and board.writes[-1] == "open"
+
+
+def test_the_operator_override_needs_the_board_link_and_records_nothing_without_it():
+    controller, board, px4 = make()
+    perched(px4, 0.0)
+    code, message = controller.request("open", 0.1, operator_override=True)
+    assert code == RESPONSE_ERROR and message.startswith("operator OPEN not sent")
+    controller.link_opened(0.2)
+    code, _ = controller.request("open", 0.3, operator_override=True)
+    assert code == RESPONSE_ERROR and controller.command == COMMAND_UNKNOWN and board.writes == []
+    # The first frame is adopted as before: no OPEN was kept for later.
+    controller.board_frame(CLOSED, 0.4)
+    controller.tick(0.5)
+    assert controller.command == COMMAND_CLOSE and board.writes == ["close"]
+
+
+def test_an_operator_open_the_gate_allows_logs_no_override():
+    controller, board, px4, logs = make_logged()
+    on_ground(px4, 0.0)
+    controller.link_opened(0.0)
+    controller.board_frame(OPEN, 0.1)
+    code, message = controller.request("open", 0.2, operator_override=True)
+    assert code == RESPONSE_SUCCESS and message.endswith("the OPEN gate holds")
+    assert not [text for level, text in logs.lines if level == "warn"]
+
+
+def test_the_operator_close_is_a_close():
+    controller, board, px4 = make()
+    perched(px4, 0.0)
+    controller.link_opened(0.0)
+    controller.board_frame(OPEN, 0.1)
+    assert controller.request("close", 0.2, operator_override=True) == (RESPONSE_SUCCESS, "")
+    assert controller.command == COMMAND_CLOSE and controller.command_source == "operator"
+    assert board.writes == ["close"]
+
+
+def test_without_the_override_a_perched_aircraft_is_still_refused():
+    # Mission trees, the MCP and the CLI send no override: unchanged gate.
+    controller, board, px4 = make()
+    perched(px4, 0.0)
+    controller.link_opened(0.0)
+    controller.board_frame(CLOSED, 0.1)
+    for now in (0.2, 0.3):
+        code, message = controller.request("open", now)
+        assert code == RESPONSE_REFUSED and message.startswith("OPEN refused:")
+    assert controller.request("open", 0.4, operator_override=False)[0] == RESPONSE_REFUSED
+    assert board.writes == [] and controller.command == COMMAND_CLOSE and not controller.open_override
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_restart_after_an_operator_open_adopts_the_board_and_writes_no_open(seed):
+    """A node restart forgets the operator's OPEN: the new process adopts the
+    board's CLOSED and never writes OPEN while perched."""
+    rng = random.Random(seed)
+    board, px4 = Board(), Px4State()
+    perched(px4, 0.0)
+    first = GripperController(board, px4=px4)
+    first.link_opened(0.0)
+    first.board_frame(CLOSED, 0.1)
+    first.request("open", 0.2, operator_override=True)
+    restart_writes = len(board.writes)
+    controller = GripperController(board, px4=px4)  # the restarted process
+    controller.link_opened(1.0)
+    now = 1.0
+    for _ in range(40):
+        now += rng.uniform(0.05, 1.0)
+        perched(px4, now)
+        action = rng.choice(["frame", "tick", "tick", "open", "lost", "reopen"])
+        if action == "frame":
+            controller.board_frame(CLOSED, now)
+        elif action == "tick":
+            controller.tick(now)
+        elif action == "open":
+            assert controller.request("open", now)[0] in (RESPONSE_REFUSED, RESPONSE_ERROR)
+        elif action == "lost":
+            controller.link_lost("test", now)
+        elif action == "reopen":
+            controller.link_opened(now)
+    assert "open" not in board.writes[restart_writes:]
+    assert not controller.open_override

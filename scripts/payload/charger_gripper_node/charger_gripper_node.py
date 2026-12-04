@@ -5,7 +5,10 @@ A perched aircraft hangs disarmed under the line, held only by the magnetic
 gripper, so this node never commands OPEN by itself and refuses OPEN unless
 the board already reports OPEN or PX4 reports the aircraft in flight with
 upward thrust (iii_drone_core.payload.gripper_safety;
-docs/charger-gripper-safety.md):
+docs/charger-gripper-safety.md). The GUI's Open and Close carry the
+operator's override (``GripperCommand.operator_override``): the gate is
+skipped with a WARN naming what it overrode, and an overridden OPEN stays
+commanded until a CLOSE.
 
 - nothing is written to the board before its first valid status frame after
   the port (re)opens; the first frame since start sets the commanded state
@@ -651,10 +654,12 @@ class ChargerGripperNode(Node):
         self.px4_.on_position_setpoint(msg.thrust[2], msg.acceleration[2], monotonic())
 
     def _setpoint_needed(self, now: float) -> bool:
-        """OPEN commanded while the board does not (yet) report OPEN."""
+        """OPEN commanded under the gate while the board does not (yet) report
+        OPEN (an operator's OPEN is not rechecked: no setpoint needed)."""
         controller = self.controller_
         return (controller is not None and controller.feedback
                 and controller.command == GripperCommandState.COMMAND_OPEN
+                and not controller.open_override
                 and controller.board_fresh_status(now) != GripperStatus.GRIPPER_STATUS_OPEN)
 
     def _update_setpoint_subscription(self, now: float, needed: bool = False) -> None:
@@ -783,14 +788,17 @@ class ChargerGripperNode(Node):
                 GripperCommand.Request.GRIPPER_COMMAND_OPEN: "open",
                 GripperCommand.Request.GRIPPER_COMMAND_CLOSE: "close",
             }.get(request.gripper_command, str(request.gripper_command))
-            self.get_logger().info(f"Received gripper command: {command}")
+            # Set only by the GUI's Open and Close (through the Runtime API).
+            operator_override = bool(getattr(request, "operator_override", False))
+            self.get_logger().info(
+                f"Received gripper command: {command}{' (operator override, GUI)' if operator_override else ''}")
             if self.controller_ is None:
                 response.gripper_command_response = RESPONSE_ERROR
                 response.message = "the charger/gripper node is not configured"
                 return response
-            if command == "open" and self.controller_.ready():
+            if command == "open" and not operator_override and self.controller_.ready():
                 self._fresh_setpoint_for_open()
-            code, message = self.controller_.request(command, monotonic())
+            code, message = self.controller_.request(command, monotonic(), operator_override=operator_override)
             self._update_setpoint_subscription(monotonic())
             if not self.controller_.link_up:
                 self._close_serial()

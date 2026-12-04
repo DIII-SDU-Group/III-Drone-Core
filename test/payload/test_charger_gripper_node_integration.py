@@ -282,9 +282,11 @@ class Harness:
         assert future.done()
         return future.result()
 
-    def gripper_command(self, command: int):
+    def gripper_command(self, command: int, *, operator_override: bool = False):
         request = GripperCommand.Request()
         request.gripper_command = command
+        if operator_override:  # the GUI's Open and Close (through the Runtime API)
+            request.operator_override = True
         return self.call(self.gripper, request)
 
     def bench_open(self, confirmation=GripperBenchOpen.Request.CONFIRMATION):
@@ -534,3 +536,77 @@ def test_serial_loss_and_reconnect(harness):
     assert OPEN_BYTE not in h.all_bytes()
     log = h.log_text()
     assert "link lost" in log and "serial port reopened" in log, log
+
+
+def test_the_guis_operator_override_opens_on_the_cable_and_is_not_withdrawn(harness):
+    h = harness
+    h.px4 = "ground"  # disarmed and landed: hanging on the cable
+    h.location = 3  # Core: on the cable
+    h.set_mission_modes(["cable_charging"])
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    time.sleep(1.0)
+
+    # Without the override (mission trees, the MCP, the CLI): refused.
+    refused = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+    assert OPEN_BYTE not in h.all_bytes()
+
+    # The GUI's Open: accepted and written, with a WARN naming what it overrode.
+    mark = time.monotonic()
+    accepted = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN, operator_override=True)
+    after = time.monotonic()
+    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
+    assert "operator override" in accepted.message and "CLOSED (latched)" in accepted.message
+    assert "disarmed" in accepted.message
+    time.sleep(0.3)
+    assert OPEN_BYTE in h.board.bytes_since(mark)
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN)
+    log = h.log_text()
+    assert "OPERATOR OVERRIDE" in log and "the board reports the gripper CLOSED (latched)" in log, log
+    # The board keeps reporting CLOSED and PX4 disarmed: the OPEN is resent, never withdrawn.
+    time.sleep(4.0)
+    assert set(h.board.bytes_since(after)) == {OPEN_BYTE}
+    assert h.commanded[-1].command == GripperCommandState.COMMAND_OPEN
+    assert "withdrawn" not in h.commanded[-1].last_refusal_reason
+    assert "withdrawn" not in h.log_text()
+    # Nothing follows PX4's thrust for it: the setpoint subscription the
+    # refused (gated) OPEN took goes away after its linger time.
+    deadline = time.monotonic() + 10.0
+    while h.node.count_subscribers("/fmu/out/vehicle_local_position_setpoint") and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert h.node.count_subscribers("/fmu/out/vehicle_local_position_setpoint") == 0
+    assert h.commanded[-1].command == GripperCommandState.COMMAND_OPEN
+
+    # A mission's (or the operator's) CLOSE ends it.
+    closed = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
+    after = time.monotonic()
+    assert closed.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+    time.sleep(1.2)
+    assert set(h.board.bytes_since(after)) == {CLOSE_BYTE}
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE)
+    assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN).gripper_command_response == \
+        GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+
+
+def test_a_restart_after_an_operator_open_adopts_the_board_and_never_writes_open(harness):
+    h = harness
+    h.px4 = "ground"
+    h.location = 3
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
+    assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN, operator_override=True) \
+        .gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+    # The board did not release (still CLOSED); the node is restarted.
+    h.kill_node(signal.SIGKILL)
+    mark = time.monotonic()
+    h.start_node()
+    activate(h)
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    time.sleep(2.0)
+    assert h.board.bytes_since(mark) and set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert "adopted the board's state as the commanded state: close" in h.log_text()

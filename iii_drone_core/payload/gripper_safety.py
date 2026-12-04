@@ -19,7 +19,12 @@ here (docs/charger-gripper-safety.md):
 - An accepted OPEN that the board still reports CLOSED is withdrawn (the
   command goes back to CLOSE) as soon as that gate stops holding, so the node
   never keeps commanding OPEN to a latched gripper on a landed or disarmed
-  aircraft.
+  aircraft by itself.
+- The operator's override (``request(..., operator_override=True)``, the
+  GUI's Open and Close only): the OPEN gate is skipped, a WARN names the
+  operator override and the state it overrode, and an overridden OPEN is
+  never withdrawn: it stays commanded until a CLOSE (from the operator or a
+  mission). A node (re)start forgets it and adopts the board's state.
 - The board must report OPEN within OPEN_CONFIRM_TIMEOUT_S of an accepted
   OPEN; otherwise the verification reports the disagreement.
 
@@ -243,6 +248,8 @@ class GripperController:
         self.bench_until: Optional[float] = None
         self.last_refusal_reason = ""
         self.cable_latch_in_flight = False
+        # The commanded OPEN is the operator's override: never withdrawn.
+        self.open_override = False
         self.dirty = True
 
     # ------------------------------------------------------------------ link
@@ -299,7 +306,7 @@ class GripperController:
                 f"{COMMAND_NAMES[self.command]} (board reports {'CLOSED' if status == GRIPPER_STATUS_CLOSED else 'OPEN'})."
             )
         if status == GRIPPER_STATUS_CLOSED:
-            if self.command == COMMAND_OPEN:
+            if self.command == COMMAND_OPEN and not self.open_override:
                 problem = self.open_gate_problem(now, include_bench=True)
                 if problem:
                     self._withdraw_open(problem, now)
@@ -346,18 +353,22 @@ class GripperController:
         return f"{self._board_description(now)} and {problem}"
 
     # ------------------------------------------------------------- commands
-    def request(self, command: str, now: float) -> tuple[int, str]:
+    def request(self, command: str, now: float, *, operator_override: bool = False) -> tuple[int, str]:
+        """A gripper command. ``operator_override``: the GUI's Open or Close
+        (the operator's decision); OPEN then skips the gate."""
         if command == "close":
-            return self._request_close(now)
+            return self._request_close(now, operator_override=operator_override)
         if command == "open":
+            if operator_override:
+                return self._request_operator_open(now)
             return self._request_open(now)
         return RESPONSE_INVALID_COMMAND, f"invalid gripper command {command!r}"
 
-    def _request_close(self, now: float) -> tuple[int, str]:
+    def _request_close(self, now: float, *, operator_override: bool = False) -> tuple[int, str]:
         self.open_requested_at = None
         self.open_verification_failed = False
         self.bench_until = None
-        self._set_command(COMMAND_CLOSE, "command", now)
+        self._set_command(COMMAND_CLOSE, "operator" if operator_override else "command", now)
         if not self.ready():
             message = ("CLOSE recorded but not sent: " + self._not_ready_reason()
                        + "; it is sent when the board reports")
@@ -365,7 +376,7 @@ class GripperController:
             return RESPONSE_ERROR, message
         if not self._send(COMMAND_CLOSE, now):
             return RESPONSE_ERROR, "CLOSE could not be written to the board (link lost)"
-        self._info("Charger/gripper: CLOSE (arm) sent.")
+        self._info(f"Charger/gripper: CLOSE (arm) sent{' (operator)' if operator_override else ''}.")
         return RESPONSE_SUCCESS, ""
 
     def _request_open(self, now: float) -> tuple[int, str]:
@@ -377,6 +388,22 @@ class GripperController:
         if problem:
             return self._refuse(f"OPEN refused: {problem}", now)
         return self._accept_open("command", now)
+
+    def _request_operator_open(self, now: float) -> tuple[int, str]:
+        """The operator's OPEN (the GUI): past the gate, kept until a CLOSE."""
+        if not self.ready():
+            message = "operator OPEN not sent: " + self._not_ready_reason()
+            self._error(f"Charger/gripper: {message}.")
+            return RESPONSE_ERROR, message
+        problem = self.open_gate_problem(now)
+        if problem:
+            message = f"OPEN sent as an operator override (GUI); overrode: {problem}"
+            self._warn(f"Charger/gripper: OPERATOR OVERRIDE: OPEN commanded from the GUI; overrode: {problem}.")
+        else:
+            message = "OPEN sent as an operator override (GUI); the OPEN gate holds"
+            self._info(f"Charger/gripper: {message}.")
+        code, failure = self._accept_open("operator", now, override=True)
+        return (code, message) if code == RESPONSE_SUCCESS else (code, failure)
 
     def bench_open(self, context_problem: Optional[str], now: float) -> tuple[int, str]:
         """The CLI's bench override: one OPEN on a disarmed, landed aircraft."""
@@ -396,9 +423,11 @@ class GripperController:
         self._error("Charger/gripper: BENCH OVERRIDE: OPEN commanded on a disarmed, landed aircraft.")
         return self._accept_open("bench", now)
 
-    def _accept_open(self, source: str, now: float) -> tuple[int, str]:
+    def _accept_open(self, source: str, now: float, *, override: bool = False) -> tuple[int, str]:
         board_open = self.board_fresh_status(now) == GRIPPER_STATUS_OPEN
         self._set_command(COMMAND_OPEN, source, now)
+        if override:
+            self.open_override = True
         self.open_requested_at = None if board_open else now
         self.open_verification_failed = False
         if not self._send(COMMAND_OPEN, now):
@@ -413,6 +442,7 @@ class GripperController:
         return RESPONSE_REFUSED, reason
 
     def _withdraw_open(self, problem: str, now: float) -> None:
+        # Never an operator override (board_frame and tick skip it).
         reason = f"OPEN withdrawn before the board reported OPEN: {problem}"
         self.last_refusal_reason = reason
         self.open_requested_at = None
@@ -430,6 +460,9 @@ class GripperController:
             self.dirty = True
         if command != self.command:
             self.last_command_time = now
+        if command != COMMAND_OPEN:
+            # Only a CLOSE ends an operator's OPEN.
+            self.open_override = False
         self.command = command
         self.command_source = source
 
@@ -447,7 +480,7 @@ class GripperController:
         if not self.ready() or self.command == COMMAND_UNKNOWN:
             return
         if self.feedback and self.command == COMMAND_OPEN and self.board_fresh_status(now) != GRIPPER_STATUS_OPEN:
-            problem = self.open_gate_problem(now, include_bench=True)
+            problem = None if self.open_override else self.open_gate_problem(now, include_bench=True)
             if problem:
                 self._withdraw_open(problem, now)
             elif (self.open_requested_at is not None and not self.open_verification_failed
@@ -459,8 +492,9 @@ class GripperController:
                 )
                 self.dirty = True
                 self._error(
-                    f"Charger/gripper: {self.last_refusal_reason}; still commanding OPEN while "
-                    "PX4 reports flight with upward thrust."
+                    f"Charger/gripper: {self.last_refusal_reason}; still commanding OPEN "
+                    + ("(operator override)." if self.open_override
+                       else "while PX4 reports flight with upward thrust.")
                 )
         if self.bench_until is not None and now > self.bench_until:
             self.bench_until = None
