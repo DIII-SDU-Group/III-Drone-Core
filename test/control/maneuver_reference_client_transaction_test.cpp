@@ -7330,6 +7330,22 @@ TEST(ManeuverReferenceClientTransaction, CableLandingRefusedWithoutAnArmedGrippe
     EXPECT_TRUE(harness.landing->CanExecuteManeuver(retry, harness.unseenTargetAwareness()));
 }
 
+// The operator sees why a maneuver is refused, not "could not schedule".
+TEST(ManeuverReferenceClientTransaction, ARefusedCableLandingNotesItsReason) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    CableLandingLockHarness harness("cable_landing_refusal_reason");
+    harness.landAndFinish(kRequestA, iii_drone::control::maneuver::ManeuverServer::MANEUVER_RESULT_TYPE_ABORT);
+
+    auto retry = harness.acceptGoal(kRequestB);
+    harness.armGripper();
+    auto disarmed = harness.unseenTargetAwareness();
+    disarmed.armed() = false;
+    (void)iii_drone::control::maneuver::TakeGoalRejectionReason();
+    EXPECT_FALSE(harness.landing->CanExecuteManeuver(retry, disarmed));
+    EXPECT_EQ(iii_drone::control::maneuver::TakeGoalRejectionReason(), "drone is not armed");
+}
+
 TEST(ManeuverReferenceClientTransaction, AbortedCableLandingLockSeedsOnlyItsRetry) {
     RclcppContext context;
     ScopedLogCapture logs;

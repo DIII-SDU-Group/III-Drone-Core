@@ -70,6 +70,7 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Maneuver type is not HoverByObject"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not HoverByObject");
         return false;
     }
 
@@ -80,11 +81,13 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Target type is not CABLE"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target type is not CABLE");
         return false;
     }
 
     if (!drone_awareness.offboard()) {
         logNotOffboard("HoverByObjectManeuverServer::CanExecuteManeuver(): Drone is not offboard");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
         return false;
     }
 
@@ -93,6 +96,7 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Drone is not armed"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not armed");
         return false;
     }
 
@@ -101,6 +105,7 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Drone is not in flight"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not in flight");
         return false;
     }
 

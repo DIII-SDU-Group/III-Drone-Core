@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/maneuver/maneuver_scheduler.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 #include <iii_drone_core/control/maneuver/fly_to_position_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/fly_to_object_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/follow_waypoint_path_maneuver_server.hpp>
@@ -681,6 +682,8 @@ bool ManeuverScheduler::CanExecute(const Maneuver & maneuver) const {
 
         RCLCPP_ERROR(node_->get_logger(), msg.c_str());
 
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the maneuver controller is not started");
+
         return false;
 
     }
@@ -984,6 +987,9 @@ bool ManeuverScheduler::maneuverCanExecute(
         std::string msg = "ManeuverScheduler::maneuverCanExecute(): maneuver type " + std::to_string(maneuver.maneuver_type()) + " not registered.";
 
         RCLCPP_ERROR(node_->get_logger(), msg.c_str());
+
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "maneuver type %d is not registered in the maneuver controller", maneuver.maneuver_type());
 
         return false;
 

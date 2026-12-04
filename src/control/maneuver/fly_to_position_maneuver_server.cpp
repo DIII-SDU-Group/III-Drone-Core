@@ -82,6 +82,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver type is not FlyToPosition"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not FlyToPosition");
         return false;
     }
 
@@ -96,6 +97,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
 
     if (!drone_awareness.offboard()) {
         logNotOffboard("FlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
         return false;
     }
 
@@ -108,6 +110,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver parameters are invalid"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver parameters are invalid");
         return false;
     }
 

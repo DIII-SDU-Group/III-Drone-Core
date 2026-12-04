@@ -111,10 +111,12 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
     const CombinedDroneAwarenessAdapter & awareness
 ) const {
     if (maneuver.maneuver_type() != MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH) {
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH");
         return false;
     }
     if (!isFlightCapable(awareness) || !awareness.offboard()) {
         RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath: drone is not ready for position flight");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed, flying with a valid position and under offboard control");
         return false;
     }
     return validateManeuverParameters(

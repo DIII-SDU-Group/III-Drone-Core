@@ -54,6 +54,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): target_z_velocity must be non-negative."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target_z_velocity must be non-negative");
         return false;
     }
 
@@ -62,6 +63,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): push_upwards_acceleration must be finite and non-negative."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("push_upwards_acceleration must be finite and non-negative");
         return false;
     }
 
@@ -70,6 +72,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): target_type must be TARGET_TYPE_CABLE."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target_type must be TARGET_TYPE_CABLE");
         return false;
     }
 
@@ -78,6 +81,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): reference_frame_id must be gripper_frame_id."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("reference_frame_id must be gripper_frame_id");
         return false;
     }
 
@@ -107,6 +111,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
                 node()->get_logger(),
                 "HoverOnCableManeuverServer::CanExecuteManeuver(): validateAwareness failed."
             );
+            iii_drone::control::maneuver::NoteGoalRejectionReason("validateAwareness failed");
             return false;
         }
     }

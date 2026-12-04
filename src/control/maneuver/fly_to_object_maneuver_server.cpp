@@ -90,6 +90,7 @@ bool FlyToObjectManeuverServer::CanExecuteManeuver(
 
     if (maneuver.maneuver_type() != MANEUVER_TYPE_FLY_TO_OBJECT) {
         RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::CanExecuteManeuver(): Maneuver type is not MANEUVER_TYPE_FLY_TO_OBJECT, returning false.");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_FLY_TO_OBJECT, returning false");
         return false;
     }
 
@@ -100,6 +101,7 @@ bool FlyToObjectManeuverServer::CanExecuteManeuver(
         params
     )) {
         RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::CanExecuteManeuver(): Awareness and parameters are not valid, returning false.");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("awareness and parameters are not valid, returning false");
         return false;
     }
 

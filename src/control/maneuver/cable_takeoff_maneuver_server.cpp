@@ -74,6 +74,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Vehicle state is incomplete; waiting for PX4 odometry."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("vehicle state is incomplete; waiting for PX4 odometry");
         return false;
     }
 
@@ -82,6 +83,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Maneuver type is not MANEUVER_TYPE_CABLE_TAKEOFF."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_CABLE_TAKEOFF");
         return false;
     }
 
@@ -90,6 +92,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone is not armed."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not armed");
         return false;
     }
 
@@ -98,6 +101,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone is not offboard."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not offboard");
         return false;
     }
 
@@ -106,6 +110,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Gripper is not open."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("gripper is not open");
         return false;
     }
 
@@ -128,6 +133,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone is neither on cable nor in flight."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is neither on cable nor in flight");
         return false;
     }
 
@@ -143,6 +149,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone does not have a target."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone does not have a target");
         return false;
     }
 
@@ -156,6 +163,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Target type is not TARGET_TYPE_CABLE."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target type is not TARGET_TYPE_CABLE");
         return false;
     }
 
@@ -175,6 +183,9 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             cable_takeoff_maneuver_params.target_cable_distance,
             configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance").as_double()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target_cable_distance %.3f is below minimum %.3f",
+            cable_takeoff_maneuver_params.target_cable_distance,
+            configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance").as_double());
         return false;
     }
 
@@ -185,6 +196,9 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             cable_takeoff_maneuver_params.target_cable_distance,
             configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance").as_double()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target_cable_distance %.3f is above maximum %.3f",
+            cable_takeoff_maneuver_params.target_cable_distance,
+            configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance").as_double());
         return false;
     }
 

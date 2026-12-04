@@ -40,6 +40,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Maneuver is not of type hover, cannot execute");
 
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver is not of type hover, cannot execute");
         return false;
 
     }
@@ -48,6 +49,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
 
         logNotOffboard("HoverManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode, cannot execute");
 
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
         return false;
 
     }

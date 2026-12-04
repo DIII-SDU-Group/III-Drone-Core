@@ -78,6 +78,7 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
 ) const {
     if (maneuver.maneuver_type() != MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION) {
         RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver type is not CableAwareFlyToPosition");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not CableAwareFlyToPosition");
         return false;
     }
     if (!isFlightCapableForPositionFlight(drone_awareness)) {
@@ -90,12 +91,14 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
     }
     if (!drone_awareness.offboard()) {
         logNotOffboard("CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
         return false;
     }
 
     fly_to_position_maneuver_params_t maneuver_params(maneuver.maneuver_params());
     if (!validateManeuverParameters(maneuver_params)) {
         RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver parameters are invalid");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver parameters are invalid");
         return false;
     }
     const auto stored_powerline = storedPowerlineOverview();
