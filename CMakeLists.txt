@@ -417,6 +417,18 @@ if (BUILD_TESTING)
     test/payload/test_charger_gripper_framing.py
   )
 
+  ament_add_pytest_test(iii_drone_core_gripper_safety_test
+    test/payload/test_gripper_safety.py
+  )
+
+  # The real node against a fake board on a pseudo-terminal: lifecycle
+  # cycles, kills and respawns, the OPEN gate and the bench override.
+  ament_add_pytest_test(iii_drone_core_charger_gripper_node_integration_test
+    test/payload/test_charger_gripper_node_integration.py
+    RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/test/ros_domain_isolated_runner.py"
+    TIMEOUT 300
+  )
+
   iii_drone_core_add_isolated_gtest(iii_drone_core_history_test
     test/utils/history_test.cpp
   )
