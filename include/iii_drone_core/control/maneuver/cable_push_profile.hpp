@@ -192,6 +192,64 @@ namespace maneuver {
         bool pushing_lost_ = false;
     };
 
+    /**
+     * @brief Bounds the vertical speed of the cable push.
+     *
+     * Pressed against the conductor the vehicle does not move, so the
+     * acceleration setpoint only sets the push force. Once the gripper has
+     * opened, or if the vehicle slips off the conductor, nothing stops it:
+     * the push's acceleration above hover would accelerate it upward without
+     * bound until CableTakeoff takes over. The guard trips when the vehicle
+     * rises faster than kMaxRiseVelocity for kRiseVelocityHold (filters
+     * estimator noise) or more than kMaxRise above where the push started;
+     * from then on the push commands a zero vertical velocity instead (a
+     * hover hold) for the rest of this push. With a 1.8 m/s^2 push above
+     * hover the vehicle trips the guard about 0.25 s after it is free, at
+     * about 0.45 m/s and 0.06 m of rise.
+     */
+    class CablePushRiseGuard {
+    public:
+        using Clock = std::chrono::steady_clock;
+
+        static constexpr double kMaxRiseVelocity = 0.3;
+        static constexpr std::chrono::milliseconds kRiseVelocityHold{100};
+        static constexpr double kMaxRise = 0.3;
+
+        /**
+         * @brief Advances the guard with the vehicle's vertical position and
+         * velocity (z up); returns whether the push must hold altitude.
+         * Non-finite samples leave it unchanged.
+         */
+        bool Update(Clock::time_point now, double z, double vz) {
+            if (tripped_) return true;
+            if (!std::isfinite(z) || !std::isfinite(vz)) return false;
+            if (!start_z_) start_z_ = z;
+            if (vz > kMaxRiseVelocity) {
+                if (!rising_since_) rising_since_ = now;
+            } else {
+                rising_since_.reset();
+            }
+            const bool rising = rising_since_ && now - *rising_since_ >= kRiseVelocityHold;
+            if (rising || z - *start_z_ > kMaxRise) {
+                tripped_ = true;
+                trip_vz_ = vz;
+                trip_rise_ = z - *start_z_;
+            }
+            return tripped_;
+        }
+
+        bool tripped() const { return tripped_; }
+        double trip_vz() const { return trip_vz_; }
+        double trip_rise() const { return trip_rise_; }
+
+    private:
+        std::optional<double> start_z_;
+        std::optional<Clock::time_point> rising_since_;
+        bool tripped_ = false;
+        double trip_vz_ = 0.0;
+        double trip_rise_ = 0.0;
+    };
+
 } // namespace maneuver
 } // namespace control
 } // namespace iii_drone

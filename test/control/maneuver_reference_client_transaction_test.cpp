@@ -7218,6 +7218,18 @@ struct CableLandingLockHarness {
         lock.orientation = iii_drone::math::eulToQuat(iii_drone::types::euler_angles_t::Zero());
     }
 
+    // R1: the gripper armed (commanded CLOSE, republished) and a fresh board
+    // frame (OPEN: not latched yet), as before every cable landing.
+    void armGripper() {
+        const auto now = std::chrono::steady_clock::now();
+        iii_drone::control::GripperEvidence evidence;
+        evidence.OnCommanded(iii_drone::control::GripperEvidence::kCommandClose, now - std::chrono::milliseconds(500));
+        evidence.OnCommanded(iii_drone::control::GripperEvidence::kCommandClose, now);
+        evidence.OnStatus(false, now);
+        std::lock_guard<std::mutex> lock(fixture.awareness->gripper_evidence_mutex_);
+        fixture.awareness->gripper_evidence_ = evidence;
+    }
+
     ~CableLandingLockHarness() {
         executor.remove_node(goal_client_node);
         executor.remove_node(goal_server_node);
@@ -7291,12 +7303,31 @@ TEST(ManeuverReferenceClientTransaction, SuccessfulCableLandingLockDoesNotSeedNe
     EXPECT_TRUE(harness.landing->line_pid_has_last_cable_pose_);
 
     auto next = harness.acceptGoal(kRequestB);
+    harness.armGripper();
     EXPECT_FALSE(harness.landing->CanExecuteManeuver(next, harness.unseenTargetAwareness()))
         << "a later cycle accepted a landing on a pose locked by a successful landing";
     harness.landing->startExecution(next);
     EXPECT_FALSE(harness.landing->line_pid_has_last_cable_pose_);
     EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "Preserving locked cable pose"), 0U);
     EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO, "Preserving locked cable pose"), 0U);
+}
+
+// R1: Core refuses a cable landing unless the charger/gripper node commands
+// CLOSE (the gripper is armed) in a fresh sample and the board is fresh.
+TEST(ManeuverReferenceClientTransaction, CableLandingRefusedWithoutAnArmedGripper) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    CableLandingLockHarness harness("cable_landing_unarmed_gripper");
+    harness.landAndFinish(kRequestA, iii_drone::control::maneuver::ManeuverServer::MANEUVER_RESULT_TYPE_ABORT);
+
+    auto retry = harness.acceptGoal(kRequestB);
+    (void)iii_drone::control::maneuver::TakeGoalRejectionReason();
+    EXPECT_FALSE(harness.landing->CanExecuteManeuver(retry, harness.unseenTargetAwareness()));
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "Cable landing refused"), 1U);
+    EXPECT_NE(iii_drone::control::maneuver::TakeGoalRejectionReason().find("cable landing refused"), std::string::npos);
+
+    harness.armGripper();
+    EXPECT_TRUE(harness.landing->CanExecuteManeuver(retry, harness.unseenTargetAwareness()));
 }
 
 TEST(ManeuverReferenceClientTransaction, AbortedCableLandingLockSeedsOnlyItsRetry) {
@@ -7306,6 +7337,7 @@ TEST(ManeuverReferenceClientTransaction, AbortedCableLandingLockSeedsOnlyItsRetr
     harness.landAndFinish(kRequestA, iii_drone::control::maneuver::ManeuverServer::MANEUVER_RESULT_TYPE_ABORT);
 
     auto retry = harness.acceptGoal(kRequestB);
+    harness.armGripper();
     EXPECT_TRUE(harness.landing->CanExecuteManeuver(retry, harness.unseenTargetAwareness()));
     harness.landing->startExecution(retry);
     EXPECT_TRUE(harness.landing->line_pid_has_last_cable_pose_);
@@ -7318,6 +7350,7 @@ TEST(ManeuverReferenceClientTransaction, AbortedCableLandingLockSeedsOnlyItsRetr
     harness.landing->publishResultAndFinalize(
         retry, iii_drone::control::maneuver::ManeuverServer::MANEUVER_RESULT_TYPE_SUCCEED);
     auto next_cycle = harness.acceptGoal(kRequestC);
+    harness.armGripper();
     EXPECT_FALSE(harness.landing->CanExecuteManeuver(
         next_cycle, harness.unseenTargetAwareness()));
     harness.landing->startExecution(next_cycle);

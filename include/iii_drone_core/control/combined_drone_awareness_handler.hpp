@@ -48,6 +48,7 @@
 
 #include <iii_drone_interfaces/msg/powerline.hpp>
 #include <iii_drone_interfaces/msg/gripper_status.hpp>
+#include <iii_drone_interfaces/msg/gripper_command_state.hpp>
 #include <iii_drone_interfaces/msg/target.hpp>
 #include <iii_drone_interfaces/msg/combined_drone_awareness.hpp>
 #include <iii_drone_interfaces/msg/state.hpp>
@@ -75,6 +76,7 @@
 #include <iii_drone_core/adapters/powerline_adapter.hpp>
 #include <iii_drone_core/adapters/single_line_adapter.hpp>
 #include <iii_drone_core/adapters/gripper_status_adapter.hpp>
+#include <iii_drone_core/control/gripper_evidence.hpp>
 #include <iii_drone_core/adapters/target_adapter.hpp>
 #include <iii_drone_core/adapters/state_adapter.hpp>
 #include <iii_drone_core/adapters/combined_drone_awareness_adapter.hpp>
@@ -418,6 +420,42 @@ namespace control {
          * @return true if the gripper is open.
          */
         bool gripper_open() const;
+
+        /**
+         * @brief The board reported CLOSED (latched on a conductor) in a frame
+         * received at most GripperEvidence::kStatusMaxAge ago. A missing or
+         * older status is unknown, never latched.
+         */
+        bool gripper_latched(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
+        /**
+         * @brief A board gripper status frame was received at most
+         * GripperEvidence::kStatusMaxAge ago.
+         */
+        bool gripper_status_fresh(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
+        /**
+         * @brief A fresh board frame reports the gripper OPEN (not latched).
+         */
+        bool gripper_fresh_open(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
+        /**
+         * @brief The charger/gripper node commands CLOSE (the gripper is
+         * armed), per a fresh gripper_commanded sample.
+         */
+        bool gripper_commanded_close(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
+        /**
+         * @brief Why a cable landing may not start now; empty when the gripper
+         * is commanded CLOSE and the board status is fresh.
+         */
+        std::string gripper_cable_landing_refusal(
+            std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
+        /**
+         * @brief A copy of the gripper evidence.
+         */
+        GripperEvidence gripper_evidence() const;
 
         /**
          * @brief PX4's land detector stages, as last received.
@@ -784,9 +822,21 @@ namespace control {
         */
         GripperStatusAdapterHistory::SharedPtr gripper_status_adapter_history_;
 
-        // Gripper status arrives at 50-100 Hz; the awareness only depends on
-        // whether the gripper is open, so it is recomputed when that changes.
+        // The board reports its gripper status at 1 Hz; the awareness depends
+        // on whether the gripper is open and whether it is latched (a fresh
+        // CLOSED frame), so it is recomputed when either changes, also when a
+        // frame goes stale (publish timer).
         std::optional<bool> last_gripper_open_;
+
+        mutable std::mutex gripper_evidence_mutex_;
+
+        GripperEvidence gripper_evidence_;
+
+        /**
+         * @brief The charger/gripper node's commanded state
+         * (/payload/charger_gripper/gripper_commanded).
+         */
+        rclcpp::Subscription<iii_drone_interfaces::msg::GripperCommandState>::SharedPtr gripper_commanded_sub_;
 
         /**
          * @brief Updates the combined drone awareness from the gripper status.

@@ -137,6 +137,10 @@ void CombinedDroneAwarenessHandler::Start() {
     powerline_adapter_history_ = std::make_shared<PowerlineAdapterHistory>(1);
     gripper_status_adapter_history_ = std::make_shared<GripperStatusAdapterHistory>(1);
     last_gripper_open_.reset();
+    {
+        std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
+        gripper_evidence_ = GripperEvidence();
+    }
     ground_tf_published_altitude_ = std::numeric_limits<double>::quiet_NaN();
     local_reference_altitude_amsl_.store(std::numeric_limits<double>::quiet_NaN());
     {
@@ -215,7 +219,24 @@ void CombinedDroneAwarenessHandler::Start() {
             // msg.ground_altitude_estimate_amsl = cda.ground_altitude_estimate_amsl;
             // msg.gripper_open = cda.gripper_open;
 
-            combined_drone_awareness_pub_->publish((*combined_drone_awareness_adapter_)->ToMsg());
+            // A gripper status frame goes stale without a new message: the
+            // board is silent. Recompute the location when latched changes.
+            const auto now = std::chrono::steady_clock::now();
+            if ((*combined_drone_awareness_adapter_)->gripper_latched() != gripper_latched(now)) {
+                updateCombinedDroneAwarenessFromGripperStatus();
+            }
+
+            CombinedDroneAwarenessAdapter published = *combined_drone_awareness_adapter_;
+            {
+                std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
+                published.gripper_status_age_s() = static_cast<float>(gripper_evidence_.StatusAgeS(now));
+            }
+            const auto hover_thrust = measured_hover_thrust();
+            published.measured_hover_thrust() = hover_thrust
+                ? static_cast<float>(hover_thrust->hover_thrust)
+                : std::numeric_limits<float>::quiet_NaN();
+
+            combined_drone_awareness_pub_->publish(published.ToMsg());
 
         }
     );
@@ -341,11 +362,30 @@ void CombinedDroneAwarenessHandler::Start() {
         [this](const iii_drone_interfaces::msg::GripperStatus::SharedPtr msg) {
             if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::gripper_status_sub_: Gripper status received");
             iii_drone::adapters::GripperStatusAdapter adapter(*msg);
+            const auto received_at = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
+                gripper_evidence_.OnStatus(
+                    msg->gripper_status == iii_drone_interfaces::msg::GripperStatus::GRIPPER_STATUS_CLOSED,
+                    received_at);
+            }
             gripper_status_adapter_history_->Store(adapter);
-            if (last_gripper_open_ != adapter.open()) {
+            if (last_gripper_open_ != adapter.open() ||
+                (*combined_drone_awareness_adapter_)->gripper_latched() != gripper_latched(received_at)) {
                 last_gripper_open_ = adapter.open();
                 updateCombinedDroneAwarenessFromGripperStatus();
             }
+        }
+    );
+
+    // The charger/gripper node's commanded state: CLOSE arms the magnetic
+    // gripper. A cable landing needs a fresh commanded CLOSE.
+    gripper_commanded_sub_ = node_->create_subscription<iii_drone_interfaces::msg::GripperCommandState>(
+        "/payload/charger_gripper/gripper_commanded",
+        rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
+        [this](const iii_drone_interfaces::msg::GripperCommandState::SharedPtr msg) {
+            std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
+            gripper_evidence_.OnCommanded(msg->command, std::chrono::steady_clock::now());
         }
     );
 
@@ -422,6 +462,8 @@ void CombinedDroneAwarenessHandler::Stop() {
     gripper_status_sub_->clear_on_new_message_callback();
     gripper_status_sub_.reset();
     gripper_status_sub_ = nullptr;
+
+    gripper_commanded_sub_.reset();
 
     vehicle_land_detected_sub_.reset();
     px4_land_state_.Store(std::nullopt);
@@ -1372,6 +1414,33 @@ bool CombinedDroneAwarenessHandler::gripper_open() const {
     return (*combined_drone_awareness_adapter_)->gripper_open();
 }
 
+GripperEvidence CombinedDroneAwarenessHandler::gripper_evidence() const {
+    std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
+    return gripper_evidence_;
+}
+
+bool CombinedDroneAwarenessHandler::gripper_latched(std::chrono::steady_clock::time_point now) const {
+    return gripper_evidence().Latched(now);
+}
+
+bool CombinedDroneAwarenessHandler::gripper_status_fresh(std::chrono::steady_clock::time_point now) const {
+    return gripper_evidence().StatusFresh(now);
+}
+
+bool CombinedDroneAwarenessHandler::gripper_fresh_open(std::chrono::steady_clock::time_point now) const {
+    return gripper_evidence().FreshOpen(now);
+}
+
+bool CombinedDroneAwarenessHandler::gripper_commanded_close(std::chrono::steady_clock::time_point now) const {
+    return gripper_evidence().CommandedClose(now);
+}
+
+std::string CombinedDroneAwarenessHandler::gripper_cable_landing_refusal(
+    std::chrono::steady_clock::time_point now
+) const {
+    return gripper_evidence().CableLandingRefusal(now);
+}
+
 std::optional<CombinedDroneAwarenessHandler::Px4LandState> CombinedDroneAwarenessHandler::px4_land_state() const {
     return px4_land_state_.Load();
 }
@@ -1572,6 +1641,9 @@ void CombinedDroneAwarenessHandler::updateCombinedDroneAwarenessFromGripperStatu
         adapter.gripper_open() = (*gripper_status_adapter_history_)[0].open();
     }
 
+    // Latched only on a fresh CLOSED frame: a silent board is unknown.
+    adapter.gripper_latched() = gripper_latched();
+
     updateDroneLocation(adapter);
 
 }
@@ -1691,10 +1763,10 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
 
     const bool use_gripper_status_condition =
         configuration_->GetParameter("/control/maneuver_controller/use_gripper_status_condition").as_bool();
-    const bool has_gripper_status =
-        gripper_status_adapter_history_ && !gripper_status_adapter_history_->empty();
+    // Only a fresh CLOSED frame (latched) puts the vehicle on the cable by
+    // the gripper status; an old or missing status is unknown.
     const bool gripper_closed =
-        use_gripper_status_condition && has_gripper_status && !adapter.gripper_open();
+        use_gripper_status_condition && adapter.gripper_latched();
     const auto mark_on_cable = [this, &adapter](int cable_id) {
         adapter.drone_location() = DRONE_LOCATION_ON_CABLE;
         adapter.on_cable_id() = cable_id;

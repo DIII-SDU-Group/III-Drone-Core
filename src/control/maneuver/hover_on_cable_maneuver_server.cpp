@@ -234,7 +234,7 @@ bool HoverOnCableManeuverServer::Update(
 
 }
 
-Reference HoverOnCableManeuverServer::GetReference(const State &) {
+Reference HoverOnCableManeuverServer::GetReference(const State & state) {
 
     // Only an executing HoverOnCable goal owns the on-cable failure check. A
     // callback retained after completion (or installed by CableLanding) has
@@ -249,10 +249,35 @@ Reference HoverOnCableManeuverServer::GetReference(const State &) {
     {
         std::lock_guard<std::mutex> lock(push_mutex_);
         if (push_) {
+            const auto now = std::chrono::steady_clock::now();
+            // Nothing holds the vehicle down once the gripper has opened (or
+            // it slipped off the conductor): a rise trips the guard and the
+            // push becomes a zero vertical velocity hold, so the vehicle never
+            // accelerates upward without bound before CableTakeoff takes over.
+            if (push_rise_guard_.Update(now, state.position()(2), state.velocity()(2))) {
+                if (!push_rise_guard_logged_) {
+                    push_rise_guard_logged_ = true;
+                    RCLCPP_ERROR(
+                        node()->get_logger(),
+                        "HoverOnCableManeuverServer::GetReference(): the vehicle rose during the cable push "
+                        "(vertical velocity %.2f m/s, %.2f m above the push start): nothing holds it at the "
+                        "conductor; holding zero vertical velocity instead of pushing.",
+                        push_rise_guard_.trip_vz(),
+                        push_rise_guard_.trip_rise()
+                    );
+                }
+                return Reference(
+                    {NAN,NAN,NAN},
+                    NAN,
+                    vector_t(0.0, 0.0, 0.0),
+                    target_yaw_rate_,
+                    {NAN,NAN,NAN},
+                    NAN
+                );
+            }
             // Against the cable a vertical velocity setpoint would wind PX4's
             // integrator up to maximum thrust; an acceleration setpoint sets
             // the push force (thrust = hover thrust * (1 + a/g)).
-            const auto now = std::chrono::steady_clock::now();
             const auto px4 = px4Push(now);
             if (px4 == CablePushProfile::Px4::kPushing && !push_calibrated_) {
                 calibratePush(now);
@@ -388,6 +413,8 @@ void HoverOnCableManeuverServer::startExecution(Maneuver &maneuver) {
         std::lock_guard<std::mutex> lock(push_mutex_);
         push_.emplace(params.push_upwards_acceleration, limits, std::chrono::steady_clock::now());
         push_calibrated_ = false;
+        push_rise_guard_ = CablePushRiseGuard();
+        push_rise_guard_logged_ = false;
         RCLCPP_INFO(
             node()->get_logger(),
             "HoverOnCableManeuverServer::startExecution(): pushing up at %.2f m/s^2 once PX4 applies thrust "
@@ -455,6 +482,14 @@ bool HoverOnCableManeuverServer::hasSucceeded(Maneuver &) {
 bool HoverOnCableManeuverServer::hasFailed(Maneuver &) {
 
     std::lock_guard<std::mutex> lock(push_mutex_);
+    if (push_ && !push_->established() && push_rise_guard_.tripped()) {
+        RCLCPP_ERROR(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::hasFailed(): push failed: the vehicle rose before the push was "
+            "established (nothing holds it at the conductor)."
+        );
+        return true;
+    }
     if (push_ && push_->failed(std::chrono::steady_clock::now())) {
         RCLCPP_ERROR(
             node()->get_logger(),

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <mutex>
 
 #include <eigen3/Eigen/Geometry>
 
@@ -43,6 +44,7 @@
 #include <iii_drone_core/control/maneuver/maneuver_types.hpp>
 
 #include <iii_drone_core/control/maneuver/hover_on_cable_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/cable_landing_latch_deadline.hpp>
 
 #include <iii_drone_core/control/trajectory_generator_client.hpp>
 
@@ -450,6 +452,11 @@ namespace maneuver {
         bool conductor_estimate_frozen_ = false;
         // Gripper-frame height of the conductor estimate when it froze.
         double conductor_freeze_z_gripper_ = std::numeric_limits<double>::quiet_NaN();
+        // Bounds the landing until the gripper reports a fresh latched CLOSED
+        // (see CableLandingLatchDeadline).
+        mutable std::mutex latch_deadline_mutex_;
+        CableLandingLatchDeadline latch_deadline_;
+        bool latch_deadline_failure_logged_ = false;
         mutable rclcpp::Time gripper_v_gate_violation_started_;
 
         /**

@@ -298,6 +298,14 @@ namespace maneuver {
         std::optional<CablePushProfile> push_;
 
         /**
+         * @brief Bounds the push's vertical speed once nothing holds the
+         * vehicle down (gripper open, slipped off); see CablePushRiseGuard.
+         */
+        CablePushRiseGuard push_rise_guard_;
+
+        bool push_rise_guard_logged_ = false;
+
+        /**
          * @brief Guards push_ between reference and evaluation threads.
          */
         mutable std::mutex push_mutex_;

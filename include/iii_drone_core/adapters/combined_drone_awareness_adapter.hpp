@@ -1,5 +1,7 @@
 #pragma once
 
+#include <limits>
+
 /*****************************************************************************/
 // Includes
 /*****************************************************************************/
@@ -143,6 +145,31 @@ namespace adapters {
 
         bool & gripper_open();
 
+        /**
+         * @brief The board reported CLOSED (latched) in a frame received at
+         * most CombinedDroneAwarenessHandler::kGripperStatusMaxAge ago; a
+         * missing or older status is never latched.
+         */
+        bool gripper_latched() const;
+
+        bool & gripper_latched();
+
+        /**
+         * @brief Age of the last board gripper status frame in seconds; -1
+         * when none was received.
+         */
+        float gripper_status_age_s() const;
+
+        float & gripper_status_age_s();
+
+        /**
+         * @brief Hover thrust measured in steady free flight; NaN when not
+         * measured.
+         */
+        float measured_hover_thrust() const;
+
+        float & measured_hover_thrust();
+
     private:
         iii_drone::control::State state_;
 
@@ -163,6 +190,12 @@ namespace adapters {
         float ground_altitude_estimate_amsl_;
 
         bool gripper_open_;
+
+        bool gripper_latched_ = false;
+
+        float gripper_status_age_s_ = -1.0F;
+
+        float measured_hover_thrust_ = std::numeric_limits<float>::quiet_NaN();
 
     };
 

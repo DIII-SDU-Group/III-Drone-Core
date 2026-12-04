@@ -79,6 +79,24 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
         return false;
     }
 
+    // R1: a cable landing starts only with the magnetic gripper armed (the
+    // charger/gripper node commands CLOSE) and a fresh board status, so the
+    // latch that ends the landing can be seen. Without it the line PID would
+    // climb into the conductor with nothing to hold it.
+    {
+        const std::string gripper_refusal = awareness_handler()->gripper_cable_landing_refusal();
+        if (!gripper_refusal.empty()) {
+            iii_drone::control::maneuver::NoteGoalRejectionReason(
+                "cable landing refused: %s", gripper_refusal.c_str());
+            RCLCPP_WARN(
+                node()->get_logger(),
+                "CableLandingManeuverServer::CanExecuteManeuver(): Cable landing refused: %s",
+                gripper_refusal.c_str()
+            );
+            return false;
+        }
+    }
+
     if (!drone_awareness.armed()) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Drone is not armed.");
         return false;
@@ -443,6 +461,12 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         );
     }
     line_pid_lock_owned_by_execution_ = true;
+
+    {
+        std::lock_guard<std::mutex> lock(latch_deadline_mutex_);
+        latch_deadline_.Start(std::chrono::steady_clock::now());
+        latch_deadline_failure_logged_ = false;
+    }
 
     cda_handler->SetTarget(target_adapter_);
 
@@ -1110,10 +1134,12 @@ bool CableLandingManeuverServer::hasSucceeded(Maneuver &) {
 
     if (configuration_->GetParameter("/control/maneuver_controller/use_gripper_status_condition").as_bool()) {
 
-        if (!cda_handler->gripper_open()) {
+        // Only a fresh CLOSED frame: a status the board stopped refreshing
+        // is unknown, never latched.
+        if (cda_handler->gripper_latched()) {
             RCLCPP_INFO(
                 node()->get_logger(),
-                "CableLandingManeuverServer::hasSucceeded(): Gripper is closed, succeeded."
+                "CableLandingManeuverServer::hasSucceeded(): Gripper reports latched (fresh CLOSED), succeeded."
             );
             return true;
         }
@@ -1145,6 +1171,52 @@ bool CableLandingManeuverServer::hasSucceeded(Maneuver &) {
 bool CableLandingManeuverServer::hasFailed(Maneuver &) {
 
     auto cda_handler = awareness_handler();
+
+    // The landing must end in a latched gripper within a bounded time: an
+    // unarmed gripper (or one that never latches) would keep the vehicle
+    // climbing into the conductor, also while the geometric on-cable test
+    // below passes.
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const bool latched = cda_handler->gripper_latched(now);
+        // Contact as Core sees it: the (frozen) conductor estimate at the
+        // gripper's capture height. The landing keeps ascending against the
+        // conductor until the latch; only then does the window start.
+        iii_drone::types::vector_t conductor_in_gripper;
+        const bool at_capture_height =
+            getTargetPointInCableGripperFrame(conductor_in_gripper) &&
+            detail::ConductorEstimateShouldFreeze(
+                conductor_in_gripper,
+                configuration_->GetParameter("/control/maneuver_controller/cable_landing_gripper_capture_z").as_double());
+        const bool near_conductor = nearLockedConductor();
+        std::lock_guard<std::mutex> lock(latch_deadline_mutex_);
+        if (const auto failure = latch_deadline_.Update(now, at_capture_height, near_conductor, latched)) {
+            if (!latch_deadline_failure_logged_) {
+                latch_deadline_failure_logged_ = true;
+                RCLCPP_ERROR(
+                    node()->get_logger(),
+                    "CableLandingManeuverServer::hasFailed(): %s (gripper commanded CLOSE: %s, board status age %.1f s).",
+                    failure->c_str(),
+                    cda_handler->gripper_commanded_close(now) ? "yes" : "no",
+                    cda_handler->gripper_evidence().StatusAgeS(now)
+                );
+            }
+            return true;
+        }
+    }
+
+    // The gripper was disarmed (commanded OPEN) during the landing: a fresh
+    // commanded state says so. A stale one is no evidence; the deadline
+    // above still bounds the landing.
+    if (cda_handler->gripper_evidence().CommandedNotClose(std::chrono::steady_clock::now()) &&
+        !cda_handler->gripper_latched()) {
+        RCLCPP_ERROR(
+            node()->get_logger(),
+            "CableLandingManeuverServer::hasFailed(): The gripper is no longer commanded CLOSE: %s",
+            cda_handler->gripper_cable_landing_refusal().c_str()
+        );
+        return true;
+    }
 
     Reference target_reference = getUpdatedTargetReference(cda_handler->GetState());
 

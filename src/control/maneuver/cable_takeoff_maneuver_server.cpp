@@ -109,6 +109,20 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
         return false;
     }
 
+    // Leaving the cable pulls the vehicle down from it: only a fresh OPEN
+    // frame from the board shows the gripper released. A status the board
+    // stopped refreshing is unknown (the gripper may have latched since).
+    if (drone_awareness.on_cable() && !awareness_handler()->gripper_fresh_open()) {
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "cable take-off refused: no fresh OPEN gripper status from the board (last frame %.1f s old)",
+            awareness_handler()->gripper_evidence().StatusAgeS(std::chrono::steady_clock::now()));
+        RCLCPP_DEBUG(
+            node()->get_logger(),
+            "CableTakeoffManeuverServer::CanExecuteManeuver(): No fresh OPEN gripper status."
+        );
+        return false;
+    }
+
     if (!drone_awareness.on_cable() && !drone_awareness.in_flight()) {
         RCLCPP_DEBUG(
             node()->get_logger(),
