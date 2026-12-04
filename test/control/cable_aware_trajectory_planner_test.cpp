@@ -8,6 +8,10 @@
 #include <iii_drone_core/utils/math.hpp>
 #include <iii_drone_core/utils/types.hpp>
 
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
+
+#include "../ros_test_isolation.hpp"
+
 namespace {
 
 iii_drone::adapters::PowerlineAdapter MakePowerlineWithDirection(
@@ -218,4 +222,113 @@ TEST(CableAwareTrajectoryPlannerTest, PiecewiseFallbackPassesConsumerContinuityF
   for (std::size_t i = 1; i < references.size(); ++i) {
     EXPECT_LE(references[i].velocity().norm(), 0.5 + 1.0e-6);
   }
+}
+
+// SIM 2026-12-04 with the real set's 2.5 m clearance: a cable-aware fly-to
+// from 2.17 m below a conductor (where a cable take-off or HoverByObject
+// leaves the aircraft) to 3.0 m outward failed: "generated trajectory
+// violates cable clearance". Geometry: the three perceived lines.
+TEST(CableAwareTrajectoryPlannerTest, EscapeFromInsideTheClearanceReachesASafeGoal)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) {
+    iii_drone_test::IsolatedInit();
+  }
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_escape_test");
+    auto config = std::make_shared<iii_drone::configuration::Configuration>(
+      "cable-aware-escape-test",
+      std::vector<iii_drone::configuration::configuration_entry_t>{
+        {"/control/trajectory_generator/cable_aware_clearance_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/trajectory_generator/cable_aware_grid_resolution_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/trajectory_generator/cable_aware_grid_margin_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+      },
+      [](const std::string & name) {
+        if (name.find("clearance") != std::string::npos) return rclcpp::Parameter(name, 2.5);
+        if (name.find("resolution") != std::string::npos) return rclcpp::Parameter(name, 0.5);
+        return rclcpp::Parameter(name, 3.0);
+      });
+    iii_drone::control::CableAwareTrajectoryPlanner planner(config, node.get());
+
+    const rclcpp::Time stamp(0, 0, RCL_ROS_TIME);
+    const auto identity = iii_drone::math::eulToQuat(iii_drone::types::euler_angles_t(0.0F, 0.0F, 0.0F));
+    const iii_drone::types::vector_t direction(0.0F, 1.0F, 0.0F);
+    std::vector<iii_drone::adapters::SingleLineAdapter> lines;
+    const std::vector<std::pair<int, iii_drone::types::point_t>> positions{
+      {3, iii_drone::types::point_t(0.0F, 0.0F, 2.169F)},
+      {1, iii_drone::types::point_t(1.523F, 0.0F, 7.076F)},
+      {2, iii_drone::types::point_t(3.132F, 0.0F, 4.068F)},
+      // The stored overview's fourth conductor, out of the camera's view.
+      {4, iii_drone::types::point_t(3.15F, 0.0F, 0.30F)},
+    };
+    for (const auto & [id, position] : positions) {
+      lines.emplace_back(stamp, "world", id, position, position, identity, true);
+    }
+    const iii_drone::adapters::PowerlineAdapter powerline(
+      stamp, lines, iii_drone::types::createPlane(positions.front().second, direction));
+
+    const iii_drone::types::point_t start(0.0F, 0.0F, 0.0F);
+    const iii_drone::types::point_t goal(-3.026F, 0.0F, 2.169F);
+    ASSERT_FALSE(planner.pointIsSafe(start, powerline));
+    ASSERT_TRUE(planner.pointIsSafe(goal, powerline));
+    const iii_drone::control::State start_state(
+      start, iii_drone::types::vector_t::Zero(), 0.0, iii_drone::types::vector_t::Zero(),
+      rclcpp::Time(100, 0, RCL_ROS_TIME));
+    const iii_drone::control::Reference goal_reference(goal, 0.0);
+
+    EXPECT_NO_THROW(planner.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true));
+
+    // Still settling after a take-off: the measured velocity seeds the
+    // trajectory, whatever its direction.
+    for (const auto & velocity : std::vector<iii_drone::types::vector_t>{
+           {0.0F, 0.0F, 0.5F}, {0.0F, 0.0F, -0.5F}, {0.5F, 0.0F, 0.0F}, {-0.5F, 0.0F, 0.0F},
+           {0.0F, 0.5F, 0.0F}, {0.3F, 0.3F, 0.3F}, {0.0F, 0.0F, 1.0F}, {1.0F, 0.0F, 0.5F}}) {
+      const iii_drone::control::State moving_start(
+        start, velocity, 0.0, iii_drone::types::vector_t::Zero(), rclcpp::Time(100, 0, RCL_ROS_TIME));
+      try {
+        planner.ComputeReferenceTrajectory(moving_start, goal_reference, powerline, true);
+      } catch (const std::exception & error) {
+        ADD_FAILURE() << "start velocity [" << velocity.transpose() << "]: " << error.what();
+      }
+    }
+
+    // An escape may not go deeper than it started.
+    const auto & line_3 = powerline.single_line_adapters().front();
+    EXPECT_TRUE(planner.pointIsAllowedByTerminalException(
+      iii_drone::types::point_t(-2.46F, 0.0F, 1.76F), start, powerline, line_3));
+    EXPECT_FALSE(planner.pointIsAllowedByTerminalException(
+      iii_drone::types::point_t(0.0F, 0.0F, 0.5F), start, powerline, line_3));
+    EXPECT_FALSE(planner.pointIsSafeForPlanning(
+      iii_drone::types::point_t(0.0F, 0.0F, 0.5F), powerline, start, goal, true, false));
+  }
+  if (initialized_here) {
+    rclcpp::shutdown();
+  }
+}
+
+TEST(CableAwareTrajectoryPlannerTest, AClearanceFailureNamesTheFirstUnsafeReference)
+{
+  iii_drone::control::CableAwareTrajectoryPlanner planner(nullptr, nullptr);
+  const auto powerline = MakeSingleConductorPowerline(
+    iii_drone::types::point_t(0.0F, 0.0F, 5.0F),
+    iii_drone::types::vector_t(1.0F, 0.0F, 0.0F));
+  const iii_drone::control::ReferenceTrajectory trajectory({
+    iii_drone::control::Reference(iii_drone::types::point_t(0.0F, 0.0F, 0.0F), 0.0),
+    iii_drone::control::Reference(iii_drone::types::point_t(0.0F, 0.0F, 4.5F), 0.0),
+  });
+  const auto description = planner.describeFirstUnsafeReference(
+    trajectory, powerline,
+    iii_drone::types::point_t(0.0F, 0.0F, 0.0F), iii_drone::types::point_t(0.0F, 0.0F, 4.5F),
+    false, false);
+  EXPECT_NE(description.find("line 1"), std::string::npos) << description;
+  EXPECT_NE(description.find("clearance 1.00 m"), std::string::npos) << description;
+
+  const iii_drone::control::ReferenceTrajectory safe({
+    iii_drone::control::Reference(iii_drone::types::point_t(0.0F, 0.0F, 0.0F), 0.0),
+    iii_drone::control::Reference(iii_drone::types::point_t(0.0F, 3.0F, 0.0F), 0.0),
+  });
+  EXPECT_EQ(planner.describeFirstUnsafeReference(
+    safe, powerline,
+    iii_drone::types::point_t(0.0F, 0.0F, 0.0F), iii_drone::types::point_t(0.0F, 3.0F, 0.0F),
+    false, false), "no unsafe reference found");
 }
