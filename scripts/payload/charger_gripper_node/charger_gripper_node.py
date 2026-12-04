@@ -19,6 +19,7 @@ docs/charger-gripper-safety.md):
 
 import rclpy
 from rclpy.lifecycle import Node, State, TransitionCallbackReturn
+from rclpy.wait_for_message import wait_for_message
 
 from rclpy.qos import (
     QoSDurabilityPolicy,
@@ -71,6 +72,10 @@ SERIAL_RECONNECT_PERIOD_S = 1.0
 # An open port without a status frame for this long is closed and reopened
 # (a wedged adapter); nothing is written until the board reports again.
 SERIAL_SILENCE_REOPEN_S = 5.0
+# An OPEN request waits at most this long for PX4's thrust setpoint when it
+# is not subscribed yet; the subscription stays this long after it is needed.
+SETPOINT_WAIT_S = 1.0
+SETPOINT_LINGER_S = 5.0
 # GripperCommandState is republished at least this often.
 COMMANDED_STATE_PERIOD_S = 1.0
 # Log the same callback error at most this often.
@@ -176,10 +181,11 @@ class ChargerGripperNode(Node):
             lambda msg: self.px4_.on_land_detected(
                 msg.landed, msg.maybe_landed, msg.ground_contact, msg.freefall, monotonic()),
             qos_profile_sensor_data)
-        self.create_subscription(
-            VehicleLocalPositionSetpoint, "/fmu/out/vehicle_local_position_setpoint",
-            lambda msg: self.px4_.on_position_setpoint(msg.thrust[2], msg.acceleration[2], monotonic()),
-            qos_profile_sensor_data)
+        # PX4's thrust setpoint arrives every control cycle (50-100 Hz): it is
+        # subscribed only while an OPEN is being decided or awaits the
+        # board's confirmation (each Python callback costs CPU on the Pi).
+        self.setpoint_sub_ = None
+        self.setpoint_needed_until_ = 0.0
         # The bench override's inputs: Core's awareness (on the cable?) and
         # the mission executor's latched status (a cable mode active?).
         self.awareness_location_ = None
@@ -520,6 +526,13 @@ class ChargerGripperNode(Node):
             except Exception as exc:
                 self.get_logger().warn(f"ChargerGripperNode: pigpio stop failed: {exc}")
             self.pi_gpio_ = None
+        if self.setpoint_sub_ is not None:
+            try:
+                self.destroy_subscription(self.setpoint_sub_)
+            except Exception as exc:
+                self.get_logger().warn(f"ChargerGripperNode: could not destroy the setpoint subscription: {exc}")
+            self.setpoint_sub_ = None
+            self.setpoint_needed_until_ = 0.0
         if self.controller_ is not None:
             self.controller_.link_closed(monotonic())
 
@@ -633,6 +646,44 @@ class ChargerGripperNode(Node):
         except Exception as exc:
             self._log_callback_error("status_timer_callback", exc)
 
+    # -------------------------------------------------- PX4 thrust setpoint
+    def _on_position_setpoint(self, msg: VehicleLocalPositionSetpoint) -> None:
+        self.px4_.on_position_setpoint(msg.thrust[2], msg.acceleration[2], monotonic())
+
+    def _setpoint_needed(self, now: float) -> bool:
+        """OPEN commanded while the board does not (yet) report OPEN."""
+        controller = self.controller_
+        return (controller is not None and controller.feedback
+                and controller.command == GripperCommandState.COMMAND_OPEN
+                and controller.board_fresh_status(now) != GripperStatus.GRIPPER_STATUS_OPEN)
+
+    def _update_setpoint_subscription(self, now: float, needed: bool = False) -> None:
+        if needed or self._setpoint_needed(now):
+            self.setpoint_needed_until_ = now + SETPOINT_LINGER_S
+        if now <= self.setpoint_needed_until_:
+            if self.setpoint_sub_ is None:
+                self.setpoint_sub_ = self.create_subscription(
+                    VehicleLocalPositionSetpoint, "/fmu/out/vehicle_local_position_setpoint",
+                    self._on_position_setpoint, qos_profile_sensor_data)
+        elif self.setpoint_sub_ is not None:
+            self.destroy_subscription(self.setpoint_sub_)
+            self.setpoint_sub_ = None
+
+    def _fresh_setpoint_for_open(self) -> None:
+        """Before deciding an OPEN the board does not allow by itself: a fresh PX4 thrust setpoint."""
+        now = monotonic()
+        if self.controller_.board_fresh_status(now) == GripperStatus.GRIPPER_STATUS_OPEN:
+            return
+        self._update_setpoint_subscription(now, needed=True)
+        if self.px4_.setpoint_time is not None and now - self.px4_.setpoint_time <= 0.2:
+            return
+        # The executor is busy with this request: take one sample directly.
+        ok, msg = wait_for_message(
+            VehicleLocalPositionSetpoint, self, "/fmu/out/vehicle_local_position_setpoint",
+            qos_profile=qos_profile_sensor_data, time_to_wait=SETPOINT_WAIT_S)
+        if ok and msg is not None:
+            self._on_position_setpoint(msg)
+
     def send_serial_gripper_cmd_callback(self):
         try:
             if self.controller_ is None:
@@ -640,6 +691,7 @@ class ChargerGripperNode(Node):
             # Writes only after a fresh frame, only the commanded state, and
             # withdraws an unconfirmed OPEN when the gate stops holding.
             self.controller_.tick(monotonic())
+            self._update_setpoint_subscription(monotonic())
             if not self.controller_.link_up and self.ser_ is not None:
                 self._close_serial()
             if self.controller_.take_dirty():
@@ -736,7 +788,10 @@ class ChargerGripperNode(Node):
                 response.gripper_command_response = RESPONSE_ERROR
                 response.message = "the charger/gripper node is not configured"
                 return response
+            if command == "open" and self.controller_.ready():
+                self._fresh_setpoint_for_open()
             code, message = self.controller_.request(command, monotonic())
+            self._update_setpoint_subscription(monotonic())
             if not self.controller_.link_up:
                 self._close_serial()
             response.gripper_command_response = code

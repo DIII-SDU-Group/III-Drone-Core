@@ -414,6 +414,10 @@ def test_open_gate_through_the_service(harness):
     h.board.gripper_status = GRIPPER_CLOSED
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
 
+    # PX4's 50-100 Hz thrust setpoint is not subscribed while nothing needs it.
+    setpoint_topic = "/fmu/out/vehicle_local_position_setpoint"
+    assert h.node.count_subscribers(setpoint_topic) == 0
+
     refused = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
     assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
     time.sleep(1.0)
@@ -427,8 +431,15 @@ def test_open_gate_through_the_service(harness):
     assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
     time.sleep(0.3)
     assert h.board.bytes_since(mark)[:1] == [OPEN_BYTE]
+    # While the board has not confirmed OPEN, the node follows PX4's thrust.
+    assert h.node.count_subscribers(setpoint_topic) >= 1
     h.board.gripper_status = GRIPPER_OPEN
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == GRIPPER_OPEN)
+    # Confirmed: the subscription goes away after its linger time.
+    deadline = time.monotonic() + 10.0
+    while h.node.count_subscribers(setpoint_topic) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert h.node.count_subscribers(setpoint_topic) == 0
 
     # CLOSE (arm) is always accepted.
     mark = time.monotonic()
