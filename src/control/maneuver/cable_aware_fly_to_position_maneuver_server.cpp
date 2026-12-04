@@ -85,6 +85,7 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not flight-capable"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed and flying with a valid position");
         return false;
     }
     if (!drone_awareness.offboard()) {
@@ -103,6 +104,7 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): No stored powerline overview available; rejecting cable-aware fly-to-position"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("no stored powerline overview to keep the clearance against");
         return false;
     }
     if (!targetSatisfiesCableClearance(maneuver_params, stored_powerline.value())) {
@@ -628,6 +630,9 @@ bool CableAwareFlyToPositionManeuverServer::targetSatisfiesCableClearance(
             minimum_distance_m,
             clearance_m
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target is %.2f m from conductor %d, inside the %.2f m cable clearance",
+            minimum_distance_m, closest_line_id, clearance_m);
         return false;
     }
 
