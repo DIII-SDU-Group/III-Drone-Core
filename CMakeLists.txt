@@ -565,6 +565,10 @@ if (BUILD_TESTING)
     test/perception/powerline_direction_test.cpp
   )
 
+  iii_drone_core_add_isolated_gtest(iii_drone_core_powerline_association_test
+    test/perception/powerline_association_test.cpp
+  )
+
   if(TARGET iii_drone_core_callback_lifetime_test)
     target_include_directories(iii_drone_core_callback_lifetime_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
   endif()
@@ -751,6 +755,11 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_powerline_direction_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_powerline_direction_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_powerline_direction_test ${dependencies})
+  endif()
+  if(TARGET iii_drone_core_powerline_association_test)
+    target_include_directories(iii_drone_core_powerline_association_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_powerline_association_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_powerline_association_test ${dependencies})
   endif()
 
   install(DIRECTORY

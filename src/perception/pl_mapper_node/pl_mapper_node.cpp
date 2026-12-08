@@ -40,6 +40,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/perception/pl_mapper/strict_max_point_dist", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/strict_view_cone_slope", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/matching_line_max_dist", double_t);
+    configurator.DeclareParameter("/perception/pl_mapper/point_cluster_radius", double_t);
+    configurator.DeclareParameter("/perception/pl_mapper/new_line_exclusion_radius", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/predict_callback_period_ms", int_t);
     configurator.DeclareParameter("/perception/pl_mapper/max_lines", int_t);
     configurator.DeclareParameter("/perception/pl_mapper/use_inter_line_positions", bool_t);
@@ -57,6 +59,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/perception/pl_mapper/alive_cnt_high_thresh", int_t),
         ConfigurationEntry("/perception/pl_mapper/alive_cnt_ceiling", int_t),
         ConfigurationEntry("/perception/pl_mapper/matching_line_max_dist", double_t),
+        ConfigurationEntry("/perception/pl_mapper/point_cluster_radius", double_t),
+        ConfigurationEntry("/perception/pl_mapper/new_line_exclusion_radius", double_t),
         ConfigurationEntry("/perception/pl_mapper/max_lines", int_t),
         ConfigurationEntry("/perception/pl_mapper/min_point_dist", double_t),
         ConfigurationEntry("/perception/pl_mapper/max_point_dist", double_t),

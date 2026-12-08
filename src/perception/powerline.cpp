@@ -154,7 +154,13 @@ point_t Powerline::UpdateLine(const point_t & point) {
 
     } else if (match_index == -1) {
 
-        registerNewLine(projected_point);
+        std::unique_lock<std::shared_mutex> unique_lines_lock(lines_mutex_);
+
+        if (!newLineExcludedLocked(projected_point)) {
+
+            registerNewLineLocked(projected_point);
+
+        }
 
     } else {
 
@@ -183,6 +189,13 @@ std::vector<point_t> Powerline::UpdateLines(const std::vector<point_t> & points)
         projected_points.push_back(projectPoint(point));
     }
 
+    // Points close to each other in one scan belong to the same cable (split
+    // detections, a thick conductor, a bundle): each group is one measurement.
+    const std::vector<point_t> measurements = clusterPoints(
+        projected_points,
+        configuration_->GetParameter("/perception/pl_mapper/point_cluster_radius").as_double()
+    );
+
     struct candidate_t {
         size_t point_index;
         size_t line_index;
@@ -197,9 +210,9 @@ std::vector<point_t> Powerline::UpdateLines(const std::vector<point_t> & points)
     {
         std::unique_lock<std::shared_mutex> lines_lock(lines_mutex_);
 
-        for (size_t point_index = 0; point_index < projected_points.size(); point_index++) {
+        for (size_t point_index = 0; point_index < measurements.size(); point_index++) {
             for (size_t line_index = 0; line_index < lines_.size(); line_index++) {
-                const vector_t difference = projected_points[point_index] - lines_[line_index].position();
+                const vector_t difference = measurements[point_index] - lines_[line_index].position();
                 const double distance = difference.norm();
                 if (distance < matching_line_max_dist) {
                     candidates.push_back(candidate_t{point_index, line_index, distance});
@@ -215,7 +228,7 @@ std::vector<point_t> Powerline::UpdateLines(const std::vector<point_t> & points)
             }
         );
 
-        std::vector<bool> point_assigned(projected_points.size(), false);
+        std::vector<bool> point_assigned(measurements.size(), false);
         std::vector<bool> line_assigned(lines_.size(), false);
 
         for (const auto & candidate : candidates) {
@@ -226,12 +239,12 @@ std::vector<point_t> Powerline::UpdateLines(const std::vector<point_t> & points)
                 continue;
             }
 
-            lines_[candidate.line_index].Update(projected_points[candidate.point_index]);
+            lines_[candidate.line_index].Update(measurements[candidate.point_index]);
             point_assigned[candidate.point_index] = true;
             line_assigned[candidate.line_index] = true;
         }
 
-        for (size_t point_index = 0; point_index < projected_points.size(); point_index++) {
+        for (size_t point_index = 0; point_index < measurements.size(); point_index++) {
             if (point_assigned[point_index]) {
                 continue;
             }
@@ -240,7 +253,12 @@ std::vector<point_t> Powerline::UpdateLines(const std::vector<point_t> & points)
                 )) {
                 continue;
             }
-            registerNewLineLocked(projected_points[point_index]);
+            // A measurement that lost its line to a closer one this scan is the
+            // same cable again: dropped, so that line keeps one update per scan.
+            if (newLineExcludedLocked(measurements[point_index])) {
+                continue;
+            }
+            registerNewLineLocked(measurements[point_index]);
         }
     }
 
@@ -694,14 +712,6 @@ int Powerline::findMatchingLine(const point_t & point) const {
 
 }
 
-void Powerline::registerNewLine(const point_t & point) {
-
-    std::unique_lock<std::shared_mutex> lines_lock(lines_mutex_);
-
-    registerNewLineLocked(point);
-
-}
-
 void Powerline::registerNewLineLocked(const point_t & point) {
 
     quaternion_t pl_quat = pl_dir_history_[0];
@@ -729,6 +739,81 @@ void Powerline::registerNewLineLocked(const point_t & point) {
 
 
     lines_.push_back(new_line);
+
+}
+
+bool Powerline::newLineExcludedLocked(const point_t & point) const {
+
+    const double exclusion_radius = configuration_->GetParameter(
+        "/perception/pl_mapper/new_line_exclusion_radius"
+    ).as_double();
+
+    for (const auto & line : lines_) {
+
+        if ((point - line.position()).norm() < exclusion_radius) {
+
+            return true;
+
+        }
+    }
+
+    return false;
+
+}
+
+std::vector<point_t> Powerline::clusterPoints(
+    const std::vector<point_t> & points,
+    double radius
+) {
+
+    if (radius <= 0.0) {
+
+        return points;
+
+    }
+
+    // Single linkage by flood fill; a scan holds a few tens of points at most.
+    std::vector<int> cluster_of(points.size(), -1);
+    std::vector<point_t> centroids;
+
+    for (size_t seed = 0; seed < points.size(); seed++) {
+
+        if (cluster_of[seed] != -1) {
+
+            continue;
+
+        }
+
+        const int cluster = static_cast<int>(centroids.size());
+        std::vector<size_t> members{seed};
+        cluster_of[seed] = cluster;
+
+        for (size_t k = 0; k < members.size(); k++) {
+
+            for (size_t other = 0; other < points.size(); other++) {
+
+                if (cluster_of[other] == -1 && (points[other] - points[members[k]]).norm() < radius) {
+
+                    cluster_of[other] = cluster;
+                    members.push_back(other);
+
+                }
+            }
+        }
+
+        point_t centroid = point_t::Zero();
+
+        for (const size_t member : members) {
+
+            centroid += points[member];
+
+        }
+
+        centroids.push_back(centroid / static_cast<float>(members.size()));
+
+    }
+
+    return centroids;
 
 }
 
