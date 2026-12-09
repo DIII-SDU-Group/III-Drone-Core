@@ -93,8 +93,8 @@ bool FlyToObjectManeuverServer::CanExecuteManeuver(
         drone_awareness,
         params
     )) {
-        RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::CanExecuteManeuver(): Awareness and parameters are not valid, returning false.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("awareness and parameters are not valid, returning false");
+        RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer::CanExecuteManeuver(): awareness and parameters are not valid");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("awareness and parameters are not valid");
         return false;
     }
 
@@ -472,7 +472,7 @@ Reference FlyToObjectManeuverServer::computeReference(const State & state) {
                             }
                             evidence << ']';
                         }
-                        RCLCPP_ERROR(node()->get_logger(),
+                        RCLCPP_ERROR(node()->get_logger(),  // log: edge first_timing_fault
                             "Object approach timing-fault evidence: %s", evidence.str().c_str());
                     } catch (...) {
                         // Diagnostic collection cannot change the failed control result.
@@ -501,7 +501,11 @@ Reference FlyToObjectManeuverServer::computeReference(const State & state) {
 
     } catch (const std::runtime_error &e) {
 
-        RCLCPP_ERROR(node()->get_logger(), "FlyToObjectManeuverServer::computeReference(): Failed to compute reference, exception: %s", e.what());
+        // Tracking continues on its failure reference: once a second.
+        RCLCPP_ERROR_THROTTLE(node()->get_logger(), *node()->get_clock(), 1000,
+            "FlyToObject: could not compute the reference: %s; %s", e.what(),
+            object_tracking_session_ ? "the object tracking session holds its failure reference"
+                                     : "the maneuver fails");
         if (object_tracking_session_) {
             ref = object_tracking_session_->FailureReference(node()->now(), e.what());
         } else {
@@ -1081,8 +1085,11 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
 
     auto cda_handler = awareness_handler();
 
+    // Each refusal notes its reason; ManeuverServer::handleGoal logs the
+    // decision once (one decision, one line). The details here are DEBUG.
     if (params.target_adapter.target_type() != TARGET_TYPE_CABLE) {
-        RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::validateAwarenessAndParameters(): Target type is not TARGET_TYPE_CABLE, returning false.");
+        RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: target type is not a cable");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the target is not a cable");
         return false;
     }
 
@@ -1092,7 +1099,8 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
     }
 
     if (!drone_awareness.armed()) {
-        RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::validateAwarenessAndParameters(): Drone is not armed, returning false.");
+        RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: the drone is not armed");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the drone is not armed");
         return false;
     }
 
@@ -1103,10 +1111,8 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
     );
 
     if (!is_in_flight_or_on_current_cable) {
-        RCLCPP_WARN(
-            node()->get_logger(), 
-            "FlyToObjectManeuverServer::validateAwarenessAndParameters(): Drone is not in flight, and not on the target cable, returning false."
-        );
+        RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: not in flight and not on the target cable");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the drone is neither in flight nor on the target cable %d", params.target_adapter.target_id());
         return false;
     }
 
@@ -1118,7 +1124,8 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
 
     } catch (const std::runtime_error &e) {
 
-        RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::validateAwarenessAndParameters(): Failed to compute target transform, returning false. Exception: %s", e.what());
+        RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: no target transform: %s", e.what());
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the target transform is unavailable: %s", e.what());
 
         return false;
 
@@ -1135,13 +1142,13 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
     bool target_position_valid = target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate() >= configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double();
 
     if (!target_position_valid) {
-        RCLCPP_WARN(
-            node()->get_logger(),
-            "FlyToObjectManeuverServer::validateAwarenessAndParameters(): Target position is not valid after minimum-altitude clamp, target_z=%.3f ground=%.3f min_altitude=%.3f, returning false.",
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target is below the minimum altitude after the clamp: target z %.3f m, ground %.3f m, minimum %.3f m",
             target_position_in_world_frame[2],
             cda_handler->ground_altitude_estimate(),
             configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double()
         );
+        RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: target below the minimum altitude");
         return false;
     }
 

@@ -1227,7 +1227,11 @@ bool ManeuverReferenceClient::advanceReferenceRecovery(
 void ManeuverReferenceClient::UpdateReference(bool force) {
 
     if (!force && isManeuverMode()) {
-        RCLCPP_WARN(logger_, "ManeuverReferenceClient::UpdateReference(): Cannot update reference while in MANEUVER mode, returning.");
+        // Reached from reference-rate caller paths: once per 2 s.
+        static rclcpp::Clock throttle_clock(RCL_STEADY_TIME);
+        RCLCPP_WARN_THROTTLE(
+            logger_, throttle_clock, 2000,
+            "ManeuverReferenceClient: cannot update the reference while in MANEUVER mode; keeping the current one");
         return;
     }
 

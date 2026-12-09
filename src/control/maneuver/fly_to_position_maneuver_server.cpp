@@ -167,7 +167,7 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
 
     std::lock_guard<std::mutex> reference_generation_lock(reference_generation_mutex_);
 
-    RCLCPP_INFO(
+    RCLCPP_DEBUG(
         node()->get_logger(),
         "FlyToPositionManeuverServer::startExecution(): Starting execution of maneuver."
     );
@@ -205,7 +205,7 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
 
     RCLCPP_INFO(
         node()->get_logger(),
-        "FlyToPositionManeuverServer::startExecution(): Target position=[%.3f, %.3f, %.3f], raw target yaw=%.3f, shortest target yaw=%.3f, current yaw=%.3f, yaw error=%.3f",
+        "fly_to_position started: target [%.3f, %.3f, %.3f] m, raw target yaw %.3f rad, shortest target yaw %.3f rad, current yaw %.3f rad, yaw error %.3f rad",
         target_position_in_world_frame[0],
         target_position_in_world_frame[1],
         target_position_in_world_frame[2],
@@ -253,7 +253,7 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
         std::lock_guard<std::mutex> lock(blend_mutex_);
         initial_blend_start_reference_ = blend_start_reference;
         latest_streamed_reference_ = blend_start_reference;
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
             node()->get_logger(),
             "FlyToPositionManeuverServer::startExecution(): Consuming pending blend start reference. position=[%.3f, %.3f, %.3f], yaw=%.3f, velocity=[%.3f, %.3f, %.3f], yaw_rate=%.3f, acceleration=[%.3f, %.3f, %.3f], yaw_acceleration=%.3f",
             blend_start_reference.position()(0),
@@ -372,7 +372,7 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
             }
         }
         if (computation_start_reference) {
-            RCLCPP_INFO(
+            RCLCPP_DEBUG(
                 node()->get_logger(),
                 "FlyToPositionManeuverServer::computeReference(): Generating blended interpolation from full start reference. acceleration=[%.3f, %.3f, %.3f], yaw_acceleration=%.3f",
                 computation_start_reference->acceleration()(0),
@@ -397,7 +397,7 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
             );
         }
     } catch (std::runtime_error & e) {
-        RCLCPP_ERROR(
+        RCLCPP_ERROR(  // log: once-per-goal (the maneuver fails)
             node()->get_logger(),
             "FlyToPositionManeuverServer::computeReference(): %s",
             e.what()
@@ -439,7 +439,7 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
         auto hover = std::static_pointer_cast<HoverManeuverServer>(
             registered_maneuvers().at(MANEUVER_TYPE_HOVER));
         hover->AdoptTerminalHold(hold, current_maneuver().Load().requestIdentity());
-        RCLCPP_INFO(node()->get_logger(),
+        RCLCPP_INFO(node()->get_logger(),  // log: once-per-goal (terminal tracking starts once)
             "FlyToPosition terminal tracking started: nominal error %.3f m, correction authority %.3f m",
             (state.position() - target_reference_->position()).norm(), limits.max_offset_m);
         return hold->GetReference();
@@ -477,7 +477,7 @@ bool FlyToPositionManeuverServer::hasSucceeded(Maneuver & maneuver) {
 
     if (vehicle_reached_target && !threshold_reached_logged_) {
         threshold_reached_logged_ = true;
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
             node()->get_logger(),
             "FlyToPositionManeuverServer::hasSucceeded(): timing: vehicle reached threshold after %.3f s. distance=%.3f threshold=%.3f yaw_error=%.3f blend_to_next=%s",
             (node()->now() - maneuver_start_time_).seconds(),
@@ -510,7 +510,7 @@ bool FlyToPositionManeuverServer::hasSucceeded(Maneuver & maneuver) {
     final_reference_streamed = interpolationFinalReferenceStreamed(final_target_reference);
     if (final_reference_streamed && !final_reference_streamed_logged_) {
         final_reference_streamed_logged_ = true;
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
             node()->get_logger(),
             "FlyToPositionManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
             (node()->now() - maneuver_start_time_).seconds(),
@@ -709,7 +709,7 @@ void FlyToPositionManeuverServer::publishResultAndFinalize(
 void FlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver & maneuver) {
 
     if (active_blend_to_next_) {
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
             node()->get_logger(),
             "FlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(): Keeping FTP reference callback active for blended successor."
         );
@@ -848,7 +848,7 @@ void FlyToPositionManeuverServer::prepareBlendCompletionReference(const State & 
     pending_blend_start_reference_ = blend_reference;
     pending_blend_start_time_ = node()->now();
 
-    RCLCPP_INFO(
+    RCLCPP_DEBUG(
         node()->get_logger(),
         "FlyToPositionManeuverServer::prepareBlendCompletionReference(): Stored blend handoff reference. position=[%.3f, %.3f, %.3f], yaw=%.3f, velocity=[%.3f, %.3f, %.3f], yaw_rate=%.3f",
         blend_reference.position()(0),

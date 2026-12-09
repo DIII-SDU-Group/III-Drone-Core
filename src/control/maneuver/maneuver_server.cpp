@@ -683,12 +683,12 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("reason", "MANEUVER_REGISTRATION_FAILED");
         decision.commit();
 
-        RCLCPP_WARN(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Could not register maneuver, rejecting goal", action_name_.c_str());
         std::string reason = iii_drone::control::maneuver::TakeGoalRejectionReason();
-        publishGoalRejection(
-            goal->request_identity,
-            reason.empty() ? "the maneuver controller could not schedule the " + action_name_ + " maneuver" : reason
-        );
+        if (reason.empty()) {
+            reason = "the maneuver controller could not schedule the " + action_name_ + " maneuver";
+        }
+        RCLCPP_WARN(node_->get_logger(), "%s goal rejected: %s", action_name_.c_str(), reason.c_str());
+        publishGoalRejection(goal->request_identity, reason);
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -698,11 +698,11 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("goal_id", goalUuidToString(uuid));
         decision.text("decision", "ACCEPT_AND_EXECUTE");
         decision.commit();
-        RCLCPP_INFO(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and executing goal", action_name_.c_str());
+        RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and executing goal", action_name_.c_str());
         return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
     }
 
-    RCLCPP_INFO(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and deferring goal", action_name_.c_str());
+    RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and deferring goal", action_name_.c_str());
 
     auto decision = iii_drone::diagnostics::HilTrace::event("maneuver_server_goal_decision");
     decision.text("endpoint", action_name_);
@@ -765,7 +765,7 @@ void ManeuverServer::handleAccepted(
         return;
     }
 
-    RCLCPP_INFO(node_->get_logger(), "ManeuverServer::handleAccepted(): %s: Starting async execution", action_name_.c_str());
+    RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::handleAccepted(): %s: Starting async execution", action_name_.c_str());
 
     {
         std::lock_guard<std::mutex> workers_lock(workers_mutex_);
@@ -802,7 +802,13 @@ void ManeuverServer::asyncExecute(
     started.text("goal_id", goal_id);
     started.commit();
 
-    RCLCPP_INFO(node_->get_logger(), "ManeuverServer::asyncExecute(): %s", action_name_.c_str());
+    RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::asyncExecute(): %s", action_name_.c_str());
+    // One outcome line per maneuver, with its duration (the start line is the
+    // maneuver server's startExecution()).
+    const auto execution_started = std::chrono::steady_clock::now();
+    const auto elapsed_s = [&execution_started]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - execution_started).count();
+    };
 
     Maneuver maneuver = Maneuver::FromGoalHandle<ActionT>(goal_handle);
 
@@ -1231,18 +1237,20 @@ void ManeuverServer::asyncExecute(
     if (canceling) {
 
         RCLCPP_INFO(
-            node_->get_logger(), 
-            "ManeuverServer::asyncExecute(): %s: Goal is canceling, cancelling maneuver",
-            action_name_.c_str()
+            node_->get_logger(),
+            "%s cancelled after %.1f s",
+            action_name_.c_str(),
+            elapsed_s()
         );
         maneuver_result_type = MANEUVER_RESULT_TYPE_CANCEL;
 
     } else if (success) {
 
         RCLCPP_INFO(
-            node_->get_logger(), 
-            "ManeuverServer::asyncExecute(): %s: Maneuver succeeded",
-            action_name_.c_str()
+            node_->get_logger(),
+            "%s succeeded after %.1f s",
+            action_name_.c_str(),
+            elapsed_s()
         );
 
         registerReferenceCallbackOnSuccess(maneuver);
@@ -1270,20 +1278,24 @@ void ManeuverServer::asyncExecute(
         if (terminal_reason == "CONSUMER_RELEASED") {
             RCLCPP_INFO(
                 node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: Maneuver ended: consumer released (Mission Exit)",
-                action_name_.c_str()
+                "%s ended after %.1f s: consumer released (Mission Exit)",
+                action_name_.c_str(),
+                elapsed_s()
             );
         } else if (terminal_reason == "MANEUVER_HAS_FAILED" && operatorNativeControl()) {
             RCLCPP_INFO(
                 node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: Maneuver ended: operator selected a PX4-native mode",
-                action_name_.c_str()
+                "%s ended after %.1f s: operator selected a PX4-native mode",
+                action_name_.c_str(),
+                elapsed_s()
             );
         } else {
             RCLCPP_WARN(
-                node_->get_logger(), 
-                "ManeuverServer::asyncExecute(): %s: Maneuver failed",
-                action_name_.c_str()
+                node_->get_logger(),
+                "%s failed after %.1f s: %s",
+                action_name_.c_str(),
+                elapsed_s(),
+                terminal_reason.c_str()
             );
         }
         maneuver_result_type = MANEUVER_RESULT_TYPE_ABORT;
@@ -1327,8 +1339,8 @@ void ManeuverServer::asyncExecute(
         action_name_.c_str()
     );
 
-    RCLCPP_INFO(
-        node_->get_logger(), 
+    RCLCPP_DEBUG(
+        node_->get_logger(),
         "ManeuverServer::asyncExecute(): %s: Finished",
         action_name_.c_str()
     );

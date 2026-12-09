@@ -600,7 +600,7 @@ void OptiTrackPoseRelayNode::onHealthTimer() {
             vehicle_component_id_
         ));
         origin_sender_->MarkSent(now_ns);
-        RCLCPP_INFO(
+        RCLCPP_INFO(  // log: throttled by origin_sender_->Due()
             get_logger(),
             "OptiTrackPoseRelayNode::onHealthTimer(): PX4 has no EKF global origin, or one at another altitude: sent %.7f deg, %.7f deg, %.1f m",
             parameters_.origin_latitude_deg,
@@ -619,7 +619,7 @@ void OptiTrackPoseRelayNode::onHealthTimer() {
         report.message += " on " + lab_topic_ + " in lab ROS domain " +
             std::to_string(parameters_.lab_ros_domain_id);
         if (++reports_without_pose_ == kNoPoseWarningReports) {
-            RCLCPP_WARN(
+            RCLCPP_WARN(  // log: once (at the Nth report without a pose)
                 get_logger(),
                 "OptiTrackPoseRelayNode::onHealthTimer(): %s (check the lab gateway, the Wi-Fi and the rigid-body ID)",
                 report.message.c_str()
@@ -627,9 +627,9 @@ void OptiTrackPoseRelayNode::onHealthTimer() {
         }
     } else if (report.stale != reported_stale_) {
         if (report.stale) {
-            RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode::onHealthTimer(): pose %s", report.message.c_str());
+            RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode::onHealthTimer(): pose %s", report.message.c_str());  // log: edge reported_stale_
         } else {
-            RCLCPP_INFO(get_logger(), "OptiTrackPoseRelayNode::onHealthTimer(): pose stream fresh");
+            RCLCPP_INFO(get_logger(), "OptiTrackPoseRelayNode::onHealthTimer(): pose stream fresh");  // log: edge reported_stale_
         }
         reported_stale_ = report.stale;
     }
@@ -830,7 +830,7 @@ void OptiTrackPoseRelayNode::onCalibrationTimer() {
     if (!collecting) {
         if (angular_velocity_sub_) {
             endCollecting();
-            RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode: calibration ended: %s", message.c_str());
+            RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode: calibration ended: %s", message.c_str());  // log: edge (the calibration ends)
             publishCalibrationStatus();
         }
         return;
@@ -855,7 +855,7 @@ void OptiTrackPoseRelayNode::onCalibrationTimer() {
         if (state == SessionState::SUCCEEDED) {
             setAlignment(result);
             endCollecting();
-            RCLCPP_INFO(
+            RCLCPP_INFO(  // log: edge (the calibration ends)
                 get_logger(),
                 "OptiTrackPoseRelayNode: body-alignment calibration complete: roll %.2f, pitch %.2f, yaw %.2f deg "
                 "(residual %.2f deg, uncertainty %.2f deg, OptiTrack delay %.0f ms); applied",
@@ -867,7 +867,7 @@ void OptiTrackPoseRelayNode::onCalibrationTimer() {
         }
         if (state != SessionState::COLLECTING) {
             endCollecting();
-            RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode: calibration ended: %s", message.c_str());
+            RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode: calibration ended: %s", message.c_str());  // log: edge (the calibration ends)
             publishCalibrationStatus();
             return;
         }

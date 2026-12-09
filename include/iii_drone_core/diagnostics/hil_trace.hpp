@@ -9,6 +9,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <unistd.h>
@@ -31,28 +32,40 @@ public:
             }
         }
 
-        Event &text(const std::string &key, const std::string &value) {
+        // A literal type builds no std::string while tracing is off (event
+        // names are longer than the small-string buffer: two allocations
+        // per setpoint in ManeuverMode::updateSetpoint otherwise).
+        explicit Event(const char *type) : enabled_(HilTrace::enabled()) {
             if (enabled_) {
-                field(key, escape(value), false);
+                type_ = type;
+            }
+        }
+
+        // Keys and values are views: a literal builds no std::string while
+        // tracing is off (most keys and values are longer than the
+        // small-string buffer, and events are built once per setpoint).
+        Event &text(std::string_view key, std::string_view value) {
+            if (enabled_) {
+                field(key, escape(std::string(value)), false);
             }
             return *this;
         }
 
-        Event &number(const std::string &key, uint64_t value) {
+        Event &number(std::string_view key, uint64_t value) {
             if (enabled_) {
                 field(key, std::to_string(value), true);
             }
             return *this;
         }
 
-        Event &signed_number(const std::string &key, int64_t value) {
+        Event &signed_number(std::string_view key, int64_t value) {
             if (enabled_) {
                 field(key, std::to_string(value), true);
             }
             return *this;
         }
 
-        Event &decimal(const std::string &key, double value) {
+        Event &decimal(std::string_view key, double value) {
             if (enabled_) {
                 std::ostringstream stream;
                 stream << std::setprecision(17) << value;
@@ -61,7 +74,7 @@ public:
             return *this;
         }
 
-        Event &boolean(const std::string &key, bool value) {
+        Event &boolean(std::string_view key, bool value) {
             if (enabled_) {
                 field(key, value ? "true" : "false", true);
             }
@@ -82,11 +95,11 @@ public:
         ~Event() { commit(); }
 
     private:
-        void field(const std::string &key, const std::string &value, bool raw) {
+        void field(std::string_view key, const std::string &value, bool raw) {
             if (!fields_.empty()) {
                 fields_ += ',';
             }
-            fields_ += '"' + escape(key) + "\":";
+            fields_ += '"' + escape(std::string(key)) + "\":";
             if (raw) {
                 fields_ += value;
             } else {
@@ -101,6 +114,7 @@ public:
     };
 
     static Event event(const std::string &type) { return Event(type); }
+    static Event event(const char *type) { return Event(type); }
 
     /** Whether III_HIL_DIAGNOSTIC_TRACE names a trace file. */
     static bool enabled() { return !trace_path().empty(); }

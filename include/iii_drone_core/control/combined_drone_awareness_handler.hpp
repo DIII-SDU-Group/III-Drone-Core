@@ -623,6 +623,26 @@ namespace control {
          */
         iii_drone::utils::Atomic<bool> has_found_initial_location_ = false;
 
+        /**
+         * @brief Logging state (edge-triggered; these paths run per odometry
+         * sample, about 100 Hz): a missing gripper or closest-line transform,
+         * an unavailable target pose, and the last logged drone location.
+         */
+        std::atomic<bool> gripper_tf_missing_{false};
+        std::atomic<bool> closest_line_tf_missing_{false};
+        std::atomic<bool> target_pose_unavailable_{false};
+        std::mutex location_log_mutex_;
+        int logged_location_ = -1;
+        int logged_on_cable_id_ = -1;
+        std::chrono::steady_clock::time_point last_location_log_{};
+        unsigned suppressed_location_changes_ = 0;
+
+        /**
+         * @brief Logs a change of the drone location (at most one line per
+         * second; flapping changes in between are counted).
+         */
+        void logDroneLocationChange(const iii_drone::adapters::CombinedDroneAwarenessAdapter & adapter);
+
 		/**
 		 * @brief PX4 vehicle status subscription
 		 */

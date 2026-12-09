@@ -581,7 +581,11 @@ ManeuverControllerNode::on_shutdown(const rclcpp_lifecycle::State & state) {
 
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
 ManeuverControllerNode::on_error(const rclcpp_lifecycle::State & state) {
-    RCLCPP_FATAL(this->get_logger(), "ManeuverControllerNode::on_error(): Lifecycle transition failed.");
+    // ERROR, not FATAL: the process lives on (FATAL is for a process end).
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "ManeuverControllerNode: lifecycle error from state %s; see the preceding error",
+        state.label().c_str());
 
     return rclcpp_lifecycle::LifecycleNode::on_error(state);
 

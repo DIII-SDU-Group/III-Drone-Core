@@ -2,6 +2,7 @@
 // Includes
 /*****************************************************************************/
 
+#include <algorithm>
 #include <iii_drone_core/perception/hough_transformer_node/hough_transformer_node.hpp>
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
 
@@ -107,6 +108,7 @@ HoughTransformerNode::HoughTransformerNode(
 				status_pub_->publish(msg);
 
 			}
+			checkCameraStall();
 		}
 	);
 
@@ -348,15 +350,17 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn HoughT
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn HoughTransformerNode::on_error(
 	const rclcpp_lifecycle::State & state
 ) {
-	RCLCPP_FATAL(
-		this->get_logger(), 
-		"HoughTransformerNode::on_error(): Lifecycle transition failed."
-	);
+	// ERROR, not FATAL: the process lives on (FATAL is for a process end).
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "HoughTransformerNode: lifecycle error from state %s; see the preceding error",
+        state.label().c_str());
 
 	return rclcpp_lifecycle::LifecycleNode::on_error(state);
 
 }
 
+// log: per-request (the system command service)
 void HoughTransformerNode::commandCallback(
 	const std::shared_ptr<iii_drone_interfaces::srv::SystemCommand::Request> request,
 	std::shared_ptr<iii_drone_interfaces::srv::SystemCommand::Response> response
@@ -434,13 +438,54 @@ void HoughTransformerNode::onCompressedCameraMsg(const sensor_msgs::msg::Compres
 	processImage(cv_ptr->image);
 }
 
+void HoughTransformerNode::checkCameraStall() {
+
+	const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
+	if (!running_) {
+		was_running_ = false;
+		camera_stall_reported_ = false;
+		detection_lost_.Reset();
+		return;
+	}
+	if (!was_running_) {
+		was_running_ = true;
+		running_since_steady_ns_ = now_ns;
+	}
+	const int64_t last_ns = std::max<int64_t>(last_frame_steady_ns_, running_since_steady_ns_);
+	const double age_s = static_cast<double>(now_ns - last_ns) * 1e-9;
+	if (age_s > 2.0 && !camera_stall_reported_) {
+		camera_stall_reported_ = true;
+		RCLCPP_WARN(  // log: edge camera_stall_reported_
+			this->get_logger(), "hough_transformer: no camera frame for %.1f s while running", age_s);
+	} else if (age_s <= 2.0 && camera_stall_reported_) {
+		camera_stall_reported_ = false;
+		RCLCPP_INFO(  // log: edge camera_stall_reported_
+			this->get_logger(), "hough_transformer: camera frames resumed");
+	}
+
+}
+
 void HoughTransformerNode::processImage(const cv::Mat & img) {
+
+	last_frame_steady_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
 
 	float angle;
 	bool success = hough_transformer_->ComputeAngle(
 		img, 
 		angle
 	);
+
+	double lost_s = 0.0;
+	const auto detection_edge = detection_lost_.Observe(!success, std::chrono::steady_clock::now(), lost_s);
+	if (detection_edge == iii_drone::utils::SustainedCondition::Edge::Began) {
+		RCLCPP_INFO(  // log: edge detection_lost_
+			this->get_logger(), "hough_transformer: no lines detected for %.1f s", lost_s);
+	} else if (detection_edge == iii_drone::utils::SustainedCondition::Edge::Ended) {
+		RCLCPP_INFO(  // log: edge detection_lost_
+			this->get_logger(), "hough_transformer: lines detected again after %.1f s", lost_s);
+	}
 
 	if (success){
 

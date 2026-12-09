@@ -63,6 +63,7 @@
 #include <iii_drone_core/utils/math.hpp>
 #include <iii_drone_core/utils/types.hpp>
 #include <iii_drone_core/utils/atomic.hpp>
+#include <iii_drone_core/utils/sustained_condition.hpp>
 
 #include <iii_drone_core/perception/powerline.hpp>
 #include <iii_drone_core/perception/body_exclusion_filter.hpp>
@@ -293,6 +294,11 @@ private:
     bool pl_direction_ready_{false};
 
     /**
+     * @brief The state timer's check for a stopped radar stream (logging only).
+     */
+    void checkMmWaveStall();
+
+    /**
      * @brief Callback for running predict step of Kalman filter when in running state,
      * or updating from inter line positions when in paused with fixed line state.
      * 
@@ -340,6 +346,16 @@ private:
 
     // Stamp of the last radar scan fused into the lines (0: none since reset).
     std::atomic<int64_t> last_measurement_ns_{0};
+
+    // Logging (edge-triggered): a missing world->drone transform that lasts,
+    // a radar stream that stops while RUNNING (checked by the state timer),
+    // and the wait for the first powerline direction.
+    iii_drone::utils::SustainedCondition tf_missing_{std::chrono::seconds(2)};
+    std::atomic<int64_t> last_mmwave_receipt_steady_ns_{0};
+    int64_t mmwave_running_since_steady_ns_{0};
+    bool mmwave_was_running_{false};
+    bool mmwave_stall_reported_{false};
+    std::atomic<bool> waiting_for_direction_reported_{false};
 
     /**
      * @brief Publishes point cloud data on a given publisher

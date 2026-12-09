@@ -136,6 +136,12 @@ class ChargerGripperNode(Node):
 
         self.simulation_ = True if os.getenv("SIMULATION", "false").lower() == "true" else False
 
+        # Logging of the status stream (10 Hz): an unknown status value is
+        # warned once per value; discarded frames once per 5 s with a count.
+        self._warned_values: set[tuple[str, int]] = set()
+        self._discarded_frames = 0
+        self._discarded_logged_at: float | None = None
+
         self.get_logger().info("Simulation: {}".format(self.simulation_))
 
         log_level = os.environ.get('CHARGER_GRIPPER_LOG_LEVEL')
@@ -247,7 +253,7 @@ class ChargerGripperNode(Node):
             ret = super().on_configure(state)
 
             if ret != TransitionCallbackReturn.SUCCESS:
-                self.get_logger().error("ChargerGripperNode.on_configure(): Base class configuration failed.")
+                self.get_logger().error(f"ChargerGripperNode.on_configure(): the lifecycle base transition returned {ret}")
                 return ret
 
             self.configurator = Configurator(
@@ -346,7 +352,7 @@ class ChargerGripperNode(Node):
         ret = super().on_cleanup(state)
 
         if ret != TransitionCallbackReturn.SUCCESS:
-            self.get_logger().error("ChargerGripperNode.on_cleanup(): Base class cleanup failed.")
+            self.get_logger().error(f"ChargerGripperNode.on_cleanup(): the lifecycle base transition returned {ret}")
             return ret
 
         # Nothing is written: the board keeps its state.
@@ -371,7 +377,7 @@ class ChargerGripperNode(Node):
             ret = super().on_activate(state)
 
             if ret != TransitionCallbackReturn.SUCCESS:
-                self.get_logger().error("ChargerGripperNode.on_activate(): Base class activation failed.")
+                self.get_logger().error(f"ChargerGripperNode.on_activate(): the lifecycle base transition returned {ret}")
                 return ret
 
             if self.uses_serial_:
@@ -426,9 +432,8 @@ class ChargerGripperNode(Node):
             self.publish_commanded_state()
 
         except Exception as e:
-            self.get_logger().error("ChargerGripperNode.on_activate(): Error occurred.")
-            self.get_logger().error("Error: " + str(e.with_traceback(None)))
-            self.get_logger().error("Error type: " + str(type(e)))
+            self.get_logger().error(
+                f"ChargerGripperNode.on_activate(): {type(e).__name__}: {e}; the payload capability is unavailable")
             self._stop_io()
             raise e
 
@@ -444,7 +449,7 @@ class ChargerGripperNode(Node):
         ret = super().on_deactivate(state)
 
         if ret != TransitionCallbackReturn.SUCCESS:
-            self.get_logger().error("ChargerGripperNode.on_deactivate(): Base class deactivation failed.")
+            self.get_logger().error(f"ChargerGripperNode.on_deactivate(): the lifecycle base transition returned {ret}")
             return ret
 
         # Stop writing; command no state change.
@@ -461,7 +466,7 @@ class ChargerGripperNode(Node):
         ret = super().on_shutdown(state)
 
         if ret != TransitionCallbackReturn.SUCCESS:
-            self.get_logger().error("ChargerGripperNode.on_shutdown(): Base class shutdown failed.")
+            self.get_logger().error(f"ChargerGripperNode.on_shutdown(): the lifecycle base transition returned {ret}")
             return ret
 
         self._stop_io()
@@ -482,12 +487,33 @@ class ChargerGripperNode(Node):
 
         return TransitionCallbackReturn.SUCCESS
 
+    def _warn_unknown_value(self, kind: str, value: int) -> None:
+        """An unknown status value: WARN once per value, DEBUG after that."""
+        key = (kind, int(value))
+        if key in self._warned_values:
+            self.get_logger().debug(f"Received unknown {kind} {value}. Publishing anyways.")
+            return
+        self._warned_values.add(key)
+        self.get_logger().warn(  # log: edge _warned_values
+            f"Received unknown {kind} {value}. Publishing anyways (warned once per value).")
+
+    def _note_discarded_frames(self, dropped: int) -> None:
+        """Frames with a wrong last byte: one WARN per 5 s with the running count."""
+        self._discarded_frames += dropped
+        now = monotonic()
+        if self._discarded_logged_at is not None and now - self._discarded_logged_at < 5.0:
+            return
+        self._discarded_logged_at = now
+        self.get_logger().warn(  # log: throttled 5 s
+            f"Received wrong status message last byte: {self._discarded_frames} frame(s) discarded so far.")
+
     def on_error(
         self,
         state: State
     ) -> TransitionCallbackReturn:
         ret = super().on_error(state)
-        self.get_logger().error("ChargerGripperNode.on_error(): Error occurred.")
+        self.get_logger().error(
+            f"ChargerGripperNode.on_error(): lifecycle error in state {state.label}; stopping the serial I/O")
         # Stop writing; command no state change.
         self._stop_io()
         exc_type, exc_value, _ = sys.exc_info()
@@ -583,7 +609,7 @@ class ChargerGripperNode(Node):
                 self.controller_.link_lost(
                     f"no status frame for {now - last:.1f} s; reopening the serial port", now)
             self._open_serial()
-            self.get_logger().info("ChargerGripperNode: serial port reopened.")
+            self.get_logger().info("ChargerGripperNode: serial port reopened.")  # log: edge (the port was reopened)
             self.publish_commanded_state()
         except Exception as exc:
             self._log_callback_error("_serial_reconnect_callback", exc)
@@ -629,8 +655,7 @@ class ChargerGripperNode(Node):
                         self.received_data_, data, self.status_message_first_byte_,
                         self.status_message_last_byte_, self.status_message_length_)
                     if dropped:
-                        self.get_logger().warn(
-                            f"Received wrong status message last byte. Discarded {dropped} frame(s).")
+                        self._note_discarded_frames(dropped)
                     for frame in frames:
                         self.parse_and_publish_data(frame)
             else:
@@ -753,7 +778,7 @@ class ChargerGripperNode(Node):
                               ChargerStatus.CHARGER_STATUS_FULLY_CHARGED):
             charger_status_msg.charger_status = charger_status
         else:
-            self.get_logger().warn("Received unknown charger status. Publishing anyways.")
+            self._warn_unknown_value("charger status", charger_status)
             charger_status_msg.charger_status = charger_status
 
         charger_operating_mode_msg = ChargerOperatingMode()
@@ -764,12 +789,12 @@ class ChargerGripperNode(Node):
                                       ChargerOperatingMode.OPERATING_MODE_8):
             charger_operating_mode_msg.operating_mode = charger_operating_mode
         else:
-            self.get_logger().warn(f"Received unknown charger operating mode {charger_operating_mode}. Publishing anyways.")
+            self._warn_unknown_value("charger operating mode", charger_operating_mode)
             charger_operating_mode_msg.operating_mode = charger_operating_mode
 
         gripper_status_msg = GripperStatus()
         if gripper_status not in (GripperStatus.GRIPPER_STATUS_OPEN, GripperStatus.GRIPPER_STATUS_CLOSED):
-            self.get_logger().warn("Received unknown gripper status. Publishing anyways.")
+            self._warn_unknown_value("gripper status", gripper_status)
         gripper_status_msg.gripper_status = gripper_status
 
         self.gripper_status_msg_ = gripper_status_msg

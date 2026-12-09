@@ -286,7 +286,11 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
 
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn TrajectoryGeneratorNode::on_error(const rclcpp_lifecycle::State & state) {
 
-    RCLCPP_FATAL(this->get_logger(), "TrajectoryGeneratorNode::on_error(): Lifecycle transition failed.");
+    // ERROR, not FATAL: the process lives on (FATAL is for a process end).
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "TrajectoryGeneratorNode: lifecycle error from state %s; see the preceding error",
+        state.label().c_str());
 
     CallbackReturn parent_return = rclcpp_lifecycle::LifecycleNode::on_error(state);
 
@@ -302,6 +306,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
 
 }
 
+// log: per-request (one trajectory request)
 void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     const std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Request> request,
     std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Response> response
