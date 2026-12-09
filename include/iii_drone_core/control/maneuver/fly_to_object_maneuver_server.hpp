@@ -4,6 +4,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -41,6 +42,7 @@
 #include <iii_drone_core/control/maneuver/hover_by_object_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/hover_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/object_tracking_session.hpp>
+#include <iii_drone_core/control/maneuver/object_yaw_guard.hpp>
 #include <iii_drone_core/control/maneuver/terminal_tracking_hold.hpp>
 
 #include <iii_drone_core/control/trajectory_generator_client.hpp>
@@ -250,6 +252,30 @@ namespace maneuver {
          * @brief Has failed flag.
          */
         iii_drone::utils::Atomic<bool> has_failed_ = false;
+
+        /**
+         * @brief Freezes the heading at the start and bounds the corrections
+         * the perceived cable axis may make (ObjectYawGuard).
+         */
+        ObjectYawGuard yaw_guard_;
+        mutable std::mutex yaw_guard_mutex_;
+
+        /**
+         * @brief Freezes the heading for this execution.
+         */
+        void engageYawGuard(double frozen_yaw);
+
+        /**
+         * @brief Hands the frozen heading and its correction to the object
+         * hover that continues this approach.
+         */
+        void seedHoverYaw(
+            const std::shared_ptr<HoverByObjectManeuverServer> & hover_by_object_maneuver_server);
+
+        /**
+         * @brief The bounded yaw command for a perceived cable-axis yaw.
+         */
+        double boundedYaw(const iii_drone::control::State & state, double perceived_yaw);
 
         /**
          * @brief Last target reference actually handed to the trajectory

@@ -4,6 +4,7 @@
 
 #include "iii_drone_core/control/maneuver_controller_node/maneuver_controller_node.hpp"
 #include "iii_drone_core/control/maneuver_controller_node/fly_to_object_configuration.hpp"
+#include "iii_drone_core/control/maneuver/object_yaw_guard.hpp"
 #include "iii_drone_core/control/maneuver_controller_node/trajectory_generator_client_configuration.hpp"
 #include <iii_drone_core/control/maneuver/maneuver_profile_policy.hpp>
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
@@ -106,6 +107,9 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_loss_grace_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/object_yaw_max_correction_rad", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/object_yaw_max_correction_rate_rad_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/object_yaw_consistency_tolerance_rad", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_clearance_m", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t);
@@ -144,6 +148,11 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/hover_by_object_max_euc_dist", double_t),
         ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_z_velocity", double_t),
         ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_yaw_rate", double_t),
+    });
+    configurator.CreateConfiguration("object_yaw_guard", {
+        ConfigurationEntry("/control/maneuver_controller/object_yaw_max_correction_rad", double_t),
+        ConfigurationEntry("/control/maneuver_controller/object_yaw_max_correction_rate_rad_s", double_t),
+        ConfigurationEntry("/control/maneuver_controller/object_yaw_consistency_tolerance_rad", double_t),
     });
     iii_drone::control::maneuver_controller_node::detail::ConfigureTrajectoryGeneratorClient(
         configurator
@@ -411,6 +420,15 @@ ManeuverControllerNode::on_configure(const rclcpp_lifecycle::State & state) {
         maneuver_execution_cb_group_
     );
 
+    iii_drone::control::maneuver::CameraDirectionAvailability::Process().Clear();
+    camera_direction_status_sub_ = this->create_subscription<iii_drone_interfaces::msg::StringStamped>(
+        "/perception/pl_dir_computer/camera_direction_status",
+        10,
+        [](const iii_drone_interfaces::msg::StringStamped::SharedPtr msg) {
+            iii_drone::control::maneuver::CameraDirectionAvailability::Process().Report(msg->data);
+        }
+    );
+
 
     return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS;
 
@@ -435,6 +453,9 @@ ManeuverControllerNode::on_cleanup(const rclcpp_lifecycle::State & state) {
         get_logger(),
         "ManeuverControllerNode::on_cleanup(): Cleaning up maneuver scheduler"
     );
+
+    camera_direction_status_sub_.reset();
+    iii_drone::control::maneuver::CameraDirectionAvailability::Process().Clear();
 
     maneuver_scheduler_.reset();
     maneuver_scheduler_ = nullptr;
@@ -641,6 +662,9 @@ void ManeuverControllerNode::registerManeuverServers() {
         configurator_->GetParameter("/control/maneuver_controller/use_nans_when_hovering").as_bool(),
         configurator_->GetConfiguration("hover_by_object_maneuver_server")
     );
+
+    hover_by_object_maneuver_server_->SetYawGuardConfiguration(
+        configurator_->GetConfiguration("object_yaw_guard"));
 
     RCLCPP_DEBUG(get_logger(), "ManeuverControllerNode::registerManeuverServers(): Registering hover by object maneuver server");
 

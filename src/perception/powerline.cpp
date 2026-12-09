@@ -127,7 +127,7 @@ int Powerline::GetLinesCount() const {
 
 point_t Powerline::UpdateLine(const point_t & point) {
 
-    if (!pl_dir_history_.full() || !drone_pose_history_.full()) {
+    if (!pl_dir_history_.full() || !drone_pose_history_.full() || !point.allFinite()) {
 
         return point;
 
@@ -186,6 +186,11 @@ std::vector<point_t> Powerline::UpdateLines(const std::vector<point_t> & points)
     }
 
     for (const auto & point : points) {
+        // A non-finite return would register a NaN line (its distance
+        // matches nothing): dropped.
+        if (!point.allFinite()) {
+            continue;
+        }
         projected_points.push_back(projectPoint(point));
     }
 
@@ -269,6 +274,12 @@ std::vector<point_t> Powerline::UpdateLines(const std::vector<point_t> & points)
 }
 
 void Powerline::UpdateDirection(const quaternion_t & pl_direction) {
+
+    if (!pl_direction.allFinite() || pl_direction.norm() < 1e-6F) {
+
+        return;
+
+    }
 
     pl_dir_history_ = pl_direction;
 

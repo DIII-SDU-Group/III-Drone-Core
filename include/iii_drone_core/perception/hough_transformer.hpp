@@ -17,9 +17,11 @@
 /*****************************************************************************/
 // Std:
 
-#include <vector>
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <thread>
+#include <vector>
 
 /*****************************************************************************/
 // III-Drone-Configuration:
@@ -63,17 +65,20 @@ namespace perception {
 
         /**
          * @brief Computes the hough lines direction angle from hough lines.
-         * 
-         * @param lines The hough lines.
+         *
+         * @param lines The hough lines (rho, theta) in OpenCV's normal form.
          * @param rows The number of rows in the image.
          * @param cols The number of columns in the image.
-         * 
-         * @return The hough lines direction angle.
+         * @param angle The theta of the line nearest the image centre.
+         *
+         * @return False when no line has a finite rho and theta: nothing is
+         * selected and angle is left unchanged.
         */
-        float ComputeAngle(
-            const std::vector<cv::Vec2f> lines,
+        bool ComputeAngle(
+            const std::vector<cv::Vec2f> & lines,
             int rows,
-            int cols
+            int cols,
+            float & angle
         ) const;
 
         /**
@@ -90,6 +95,22 @@ namespace perception {
         ) const;
 
         /**
+         * @brief The index of the line nearest the image centre.
+         *
+         * The distance is the normal-form distance |x0 cos(theta) +
+         * y0 sin(theta) - rho| of the centre (x0, y0): no division, so an
+         * image-vertical line (theta = 0) has a finite distance like any
+         * other. Lines with a non-finite rho or theta are skipped.
+         *
+         * @return The index, or no value when no line is usable.
+         */
+        static std::optional<std::size_t> BestLineIndex(
+            const std::vector<cv::Vec2f> & lines,
+            int rows,
+            int cols
+        );
+
+        /**
          * @brief Shared ptr type.
          */
         typedef std::shared_ptr<HoughTransformer> SharedPtr;
@@ -100,20 +121,6 @@ namespace perception {
          */
         iii_drone::configuration::Configuration::SharedPtr configuration_;
 
-        /**
-         * @brief Finds the index of the best hough line match.
-         * 
-         * @param lines The hough lines.
-         * @param rows The number of rows in the image.
-         * @param cols The number of columns in the image.
-         * 
-         * @return The index of the best line match.
-         */
-        int getBestLineIndex(
-            const std::vector<cv::Vec2f> lines,
-            int rows,
-            int cols
-        ) const;
 
         
 
