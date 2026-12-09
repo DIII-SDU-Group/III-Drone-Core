@@ -43,7 +43,7 @@ TrajectoryInterpolator::TrajectoryInterpolator(
     Configuration::SharedPtr params,
     rclcpp_lifecycle::LifecycleNode * node,
     std::function<rclcpp::Time()> clock_now
-) : configuration_(params), node_(node),
+) : configuration_(params), runtime_profile_(ProcessRuntimeProfile()), node_(node),
     clock_now_(clock_now ? std::move(clock_now) : [] { return rclcpp::Clock().now(); }) { }
 
 TrajectoryInterpolator::~TrajectoryInterpolator() { }
@@ -237,9 +237,13 @@ double TrajectoryInterpolator::computeInterpolation(
     const double yaw_duration = yaw_error
         / configuration_->GetParameter("/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s").as_double();
 
-    const double max_velocity = configuration_->GetParameter(
-        "/control/trajectory_interpolator/interpolation_max_velocity_m_s"
-    ).as_double();
+    // The speed, climb and descent limits, capped below the profile's PX4
+    // limits: PX4 would otherwise clamp the reference and leave it running
+    // ahead of the vehicle.
+    const FlightSpeedLimits speed_limits =
+        ConfiguredFlightSpeedLimits(*configuration_, runtime_profile_);
+    const double max_velocity = speed_limits.max_speed_m_s;
+    const double directional_max_velocity = DirectionalSpeedLimit(speed_limits, pT - p0);
     const double max_acceleration = configuration_->GetParameter(
         "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2"
     ).as_double();
@@ -275,6 +279,8 @@ double TrajectoryInterpolator::computeInterpolation(
         const bool finite_positive_limits = std::isfinite(avg_velocity) && avg_velocity > 0.0 &&
             std::isfinite(avg_yaw_rate) && avg_yaw_rate > 0.0 &&
             std::isfinite(max_velocity) && max_velocity > 0.0 &&
+            std::isfinite(speed_limits.max_up_m_s) && speed_limits.max_up_m_s > 0.0 &&
+            std::isfinite(speed_limits.max_down_m_s) && speed_limits.max_down_m_s > 0.0 &&
             std::isfinite(max_acceleration) && max_acceleration > 0.0 &&
             std::isfinite(max_jerk) && max_jerk > 0.0 &&
             std::isfinite(max_yaw_jerk) && max_yaw_jerk > 0.0 &&
@@ -285,7 +291,7 @@ double TrajectoryInterpolator::computeInterpolation(
                 "Bounded interpolation requires finite start/target data and positive finite limits"
             );
         }
-        if (v0.norm() > max_velocity || a0.norm() > max_acceleration ||
+        if (VelocityLimitRatio(speed_limits, v0) > 1.0 + 1.0e-9 || a0.norm() > max_acceleration ||
             std::abs(yaw_rate_0) > max_yaw_rate ||
             std::abs(yaw_acceleration_0) > max_yaw_acceleration) {
             throw std::runtime_error(
@@ -299,7 +305,7 @@ double TrajectoryInterpolator::computeInterpolation(
     constexpr double rest_to_rest_peak_velocity_coeff = 1.875;
     constexpr double rest_to_rest_peak_acceleration_coeff = 5.773502691896258;
 
-    const double T_velocity = rest_to_rest_peak_velocity_coeff * position_distance / max_velocity;
+    const double T_velocity = rest_to_rest_peak_velocity_coeff * position_distance / directional_max_velocity;
     const double T_acceleration = std::sqrt(
         rest_to_rest_peak_acceleration_coeff * position_distance / max_acceleration
     );
@@ -461,7 +467,7 @@ double TrajectoryInterpolator::computeInterpolation(
                     );
                 }
                 sampled_velocity = std::max(sampled_velocity,
-                    static_cast<double>(derivatives.velocity.norm()));
+                    VelocityLimitRatio(speed_limits, derivatives.velocity));
                 sampled_acceleration = std::max(sampled_acceleration,
                     static_cast<double>(derivatives.acceleration.norm()));
                 sampled_jerk = std::max(sampled_jerk,
@@ -477,8 +483,12 @@ double TrajectoryInterpolator::computeInterpolation(
             }
 
             const double half_sample_step = T / (2.0 * sample_count);
-            const double certified_velocity = sampled_velocity +
-                polynomialDerivativeBound(q, 2, T) * half_sample_step;
+            // sampled_velocity is the largest limit ratio (speed, climb or
+            // descent); certify it with the smallest of the three limits.
+            const double smallest_velocity_limit = std::min({
+                max_velocity, speed_limits.max_up_m_s, speed_limits.max_down_m_s});
+            const double certified_velocity_ratio = sampled_velocity +
+                polynomialDerivativeBound(q, 2, T) * half_sample_step / smallest_velocity_limit;
             const double certified_acceleration = sampled_acceleration +
                 polynomialDerivativeBound(q, 3, T) * half_sample_step;
             const double certified_jerk = sampled_jerk +
@@ -489,7 +499,7 @@ double TrajectoryInterpolator::computeInterpolation(
                 yawDerivativeBound(q_yaw, 3, T) * half_sample_step;
             const double certified_yaw_jerk = sampled_yaw_jerk +
                 yawDerivativeBound(q_yaw, 4, T) * half_sample_step;
-            if (!std::isfinite(certified_velocity) || !std::isfinite(certified_acceleration) ||
+            if (!std::isfinite(certified_velocity_ratio) || !std::isfinite(certified_acceleration) ||
                 !std::isfinite(certified_jerk) || !std::isfinite(certified_yaw_rate) ||
                 !std::isfinite(certified_yaw_acceleration) ||
                 !std::isfinite(certified_yaw_jerk)) {
@@ -499,7 +509,7 @@ double TrajectoryInterpolator::computeInterpolation(
             }
 
             const double duration_scale = std::max({
-                certified_velocity / max_velocity,
+                certified_velocity_ratio,
                 std::sqrt(certified_acceleration / max_acceleration),
                 std::cbrt(certified_jerk / max_jerk),
                 certified_yaw_rate / max_yaw_rate,
@@ -524,7 +534,7 @@ double TrajectoryInterpolator::computeInterpolation(
                 std::ostringstream reason;
                 reason << "Bounded interpolation exceeded the duration search bound"
                     << " (adjustment " << adjustment << ", T " << certified_duration << " s"
-                    << ", scale v=" << certified_velocity / max_velocity
+                    << ", scale v=" << certified_velocity_ratio
                     << " a=" << std::sqrt(certified_acceleration / max_acceleration)
                     << " j=" << std::cbrt(certified_jerk / max_jerk)
                     << " yr=" << certified_yaw_rate / max_yaw_rate
@@ -568,7 +578,7 @@ double TrajectoryInterpolator::computeInterpolation(
         for (int sample = 0; sample <= sample_count; ++sample) {
             const double sample_t = T * static_cast<double>(sample) / sample_count;
 
-            observed_velocity = std::max(observed_velocity, static_cast<double>(velocityFunction(sample_t).norm()));
+            observed_velocity = std::max(observed_velocity, VelocityLimitRatio(speed_limits, velocityFunction(sample_t)));
             observed_acceleration = std::max(observed_acceleration, static_cast<double>(accelerationFunction(sample_t).norm()));
             observed_yaw_rate = std::max(observed_yaw_rate, std::abs(yawRateFunction(sample_t)));
             observed_yaw_acceleration = std::max(observed_yaw_acceleration, std::abs(yawAccelerationFunction(sample_t)));
@@ -576,7 +586,7 @@ double TrajectoryInterpolator::computeInterpolation(
 
         const double duration_scale = std::max({
             1.0,
-            observed_velocity / max_velocity,
+            observed_velocity,
             std::sqrt(observed_acceleration / max_acceleration),
             observed_yaw_rate / max_yaw_rate,
             std::sqrt(observed_yaw_acceleration / max_yaw_acceleration)

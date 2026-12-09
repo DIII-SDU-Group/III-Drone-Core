@@ -240,13 +240,16 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
     success_timing_logged_ = false;
 
     Reference blend_start_reference;
+    // Take the blended predecessor's start before clearing its latest
+    // streamed reference: the handover continues from where it is now.
+    const bool has_blend_start = consumePendingBlendStartReference(blend_start_reference);
     {
         std::lock_guard<std::mutex> lock(blend_mutex_);
         latest_streamed_reference_.reset();
         blend_completion_reference_.reset();
         initial_blend_start_reference_.reset();
     }
-    if (consumePendingBlendStartReference(blend_start_reference)) {
+    if (has_blend_start) {
         std::lock_guard<std::mutex> lock(blend_mutex_);
         initial_blend_start_reference_ = blend_start_reference;
         latest_streamed_reference_ = blend_start_reference;
@@ -304,7 +307,7 @@ Reference FlyToPositionManeuverServer::initializationReference(const State & sta
         std::lock_guard<std::mutex> lock(blend_mutex_);
         double age_s = 0.0;
         if (hasFreshPendingBlendStartReferenceLocked(now, age_s)) {
-            return pending_blend_start_reference_->CopyWithNans();
+            return blendStartReferenceLocked(now).CopyWithNans();
         }
         if (pending_blend_start_reference_) {
             RCLCPP_DEBUG(
@@ -767,9 +770,55 @@ bool FlyToPositionManeuverServer::consumePendingBlendStartReference(Reference & 
         return false;
     }
 
-    start_reference = pending_blend_start_reference_->CopyWithNewStamp(now);
+    start_reference = blendStartReferenceLocked(now);
     pending_blend_start_reference_.reset();
     return true;
+
+}
+
+bool FlyToPositionManeuverServer::HasPendingBlendHandover() const {
+
+    std::lock_guard<std::mutex> lock(blend_mutex_);
+    double age_s = 0.0;
+    return hasFreshPendingBlendStartReferenceLocked(node()->now(), age_s);
+
+}
+
+Reference FlyToPositionManeuverServer::blendStartReferenceLocked(const rclcpp::Time & now) const {
+
+    Reference base = *pending_blend_start_reference_;
+    if (latest_streamed_reference_) {
+        try {
+            if (latest_streamed_reference_->stamp() >= base.stamp()) {
+                base = *latest_streamed_reference_;
+            }
+        } catch (const std::runtime_error &) {
+            // Different clock sources: keep the stored handover reference.
+        }
+    }
+    double dt = 0.0;
+    try {
+        dt = (now - base.stamp()).seconds();
+    } catch (const std::runtime_error &) {
+        dt = 0.0;
+    }
+    if (!std::isfinite(dt) || dt < 0.0) dt = 0.0;
+    dt = std::min(dt, kBlendStartReferenceMaxAgeS);
+    const bool derivatives_finite = base.velocity().allFinite() &&
+        base.acceleration().allFinite() && std::isfinite(base.yaw_rate()) &&
+        std::isfinite(base.yaw_acceleration());
+    if (!derivatives_finite || !base.position().allFinite() || !std::isfinite(base.yaw())) {
+        return base.CopyWithNewStamp(now);
+    }
+    return Reference(
+        base.position() + base.velocity() * dt + 0.5 * base.acceleration() * dt * dt,
+        base.yaw() + base.yaw_rate() * dt + 0.5 * base.yaw_acceleration() * dt * dt,
+        base.velocity() + base.acceleration() * dt,
+        base.yaw_rate() + base.yaw_acceleration() * dt,
+        base.acceleration(),
+        base.yaw_acceleration(),
+        now
+    );
 
 }
 

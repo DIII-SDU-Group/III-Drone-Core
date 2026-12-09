@@ -103,7 +103,7 @@ TEST(EstimatedPositionStopProofTest, EndedOdometryGapWithinBoundDoesNotRestartTh
 
 TEST(EstimatedPositionStopProofTest, InvalidGatesGapsResetsAndClocksDiscardTheFullHistory) {
     ControlledCancellationConfig config;
-    for (int defect = 0; defect < 9; ++defect) {
+    for (int defect = 0; defect < 8; ++defect) {
         EstimatedPositionStopProof proof;
         for (int ms = 1000; ms <= 2100; ms += 50)
             ASSERT_FALSE(proof.observe(true, measured(ms), config, stamp(ms)));
@@ -118,8 +118,7 @@ TEST(EstimatedPositionStopProofTest, InvalidGatesGapsResetsAndClocksDiscardTheFu
             case 4: bad.receipt_stamp = stamp(1800); break;
             case 5: bad = measured(2150, point_t(NAN, 0, 0)); break;
             case 6: bad = measured(2150, point_t::Zero(), INFINITY); break;
-            case 7: bad = measured(2150, point_t::Zero(), 0.24, 0.09); break;
-            case 8: now = rclcpp::Time(2150000000LL, RCL_SYSTEM_TIME); break;
+            case 7: now = rclcpp::Time(2150000000LL, RCL_SYSTEM_TIME); break;
         }
         EXPECT_FALSE(proof.observe(gate, bad, config, now)) << defect;
         for (int ms = 2200; ms < 3400; ms += 50)
@@ -159,4 +158,33 @@ TEST(EstimatedPositionStopProofTest, RepeatedSampleKeepsItsVerdictWhileFresh) {
     // bound keeps the established dwell.
     EXPECT_FALSE(proof.observe(true, measured(2200), config, stamp(2500)));
     EXPECT_TRUE(proof.observe(true, measured(2550), config, stamp(2550)));
+}
+
+TEST(EstimatedPositionStopProofTest, SingleNoisyYawRateSamplesDoNotDiscardTheHistory) {
+    // Field 2026-12-08: a settled hover's EKF yaw rate exceeded 0.08 rad/s in
+    // 17-25 % of the samples. The yaw rate is judged by its window mean, so
+    // such samples no longer restart the one-second proof.
+    EstimatedPositionStopProof proof;
+    ControlledCancellationConfig config;
+    config.yaw_rate_threshold_rad_s = 0.08;
+    const double noise[] = {0.04, -0.12, -0.04, 0.04, 0.12};
+    int index = 0;
+    for (int ms = 1000; ms < 2200; ms += 50) {
+        EXPECT_FALSE(proof.observe(true, measured(ms, point_t::Zero(), 0.24, noise[index++ % 5]),
+            config, stamp(ms))) << ms;
+    }
+    EXPECT_TRUE(proof.observe(true, measured(2200, point_t::Zero(), 0.24, noise[index % 5]),
+        config, stamp(2200)));
+    EXPECT_LT(std::abs(proof.filteredYawRateRadS()), config.yaw_rate_threshold_rad_s);
+}
+
+TEST(EstimatedPositionStopProofTest, SustainedYawRotationStillBlocksTheProof) {
+    EstimatedPositionStopProof proof;
+    ControlledCancellationConfig config;
+    config.yaw_rate_threshold_rad_s = 0.08;
+    for (int ms = 1000; ms <= 4000; ms += 50) {
+        EXPECT_FALSE(proof.observe(true, measured(ms, point_t::Zero(), 0.24, 0.1),
+            config, stamp(ms))) << ms;
+    }
+    EXPECT_GT(proof.filteredYawRateRadS(), config.yaw_rate_threshold_rad_s);
 }

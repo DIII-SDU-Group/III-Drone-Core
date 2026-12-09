@@ -20,6 +20,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -80,12 +81,16 @@ private:
 Configuration::SharedPtr makeConfiguration(
     double max_velocity = 1.0,
     double max_acceleration = 0.5,
-    double max_jerk = 1.0
+    double max_jerk = 1.0,
+    double max_up_velocity = 0.0,
+    double max_down_velocity = 0.0
 ) {
     const std::unordered_map<std::string, rclcpp::Parameter> values{
         {"/control/trajectory_interpolator/interpolation_avg_velocity_m_s", rclcpp::Parameter("avg_velocity", 0.5)},
         {"/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s", rclcpp::Parameter("avg_yaw_rate", 0.5)},
         {"/control/trajectory_interpolator/interpolation_max_velocity_m_s", rclcpp::Parameter("max_velocity", max_velocity)},
+        {"/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", rclcpp::Parameter("max_up_velocity", max_up_velocity > 0.0 ? max_up_velocity : max_velocity)},
+        {"/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", rclcpp::Parameter("max_down_velocity", max_down_velocity > 0.0 ? max_down_velocity : max_velocity)},
         {"/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", rclcpp::Parameter("max_acceleration", max_acceleration)},
         {"/control/trajectory_interpolator/interpolation_max_jerk_m_s3", rclcpp::Parameter("max_jerk", max_jerk)},
         {"/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", rclcpp::Parameter("max_yaw_rate", 0.75)},
@@ -1234,4 +1239,61 @@ TEST(TrajectoryInterpolatorTest, ShortYawOnlySegmentHonoursYawJerkLimit) {
     interpolator.ComputeReferenceTrajectory(start, target, true, true, false);
     const double duration = (interpolator.end_time_ - interpolator.start_time_).seconds();
     EXPECT_GE(duration, std::cbrt(60.0 * 0.02 / 1.5) - 1.0e-9);
+}
+
+TEST(TrajectoryInterpolatorTest, VerticalSegmentsHonourTheClimbAndDescentLimits) {
+    // The climb and descent limits bind below the speed limit: 0.6 m/s up
+    // and 0.4 m/s down against 2.1 m/s overall (the fixture's average speed,
+    // 0.5 m/s, would otherwise give a 0.94 m/s peak on this 6 m segment).
+    for (const double dz : {6.0, -6.0}) {
+        TrajectoryInterpolator interpolator(makeConfiguration(2.1, 1.2, 1.5, 0.6, 0.4), nullptr);
+        const Reference start(
+            point_t(0.0, 0.0, 10.0), 0.0, vector_t::Zero(), 0.0,
+            vector_t::Zero(), 0.0, rclcpp::Time(100, 0));
+        const Reference target(point_t(1.0, 0.0, 10.0 + dz), 0.0);
+        interpolator.ComputeReferenceTrajectory(start, target, true, true, false);
+        const double duration = (interpolator.end_time_ - interpolator.start_time_).seconds();
+        ASSERT_GT(duration, 0.0);
+        double peak_up = 0.0;
+        double peak_down = 0.0;
+        for (int i = 0; i <= 400; ++i) {
+            const auto velocity = interpolator.velocityFunction(duration * i / 400.0);
+            peak_up = std::max(peak_up, static_cast<double>(velocity.z()));
+            peak_down = std::max(peak_down, static_cast<double>(-velocity.z()));
+            EXPECT_LE(velocity.norm(), 2.1 + 1.0e-6);
+        }
+        if (dz > 0.0) {
+            EXPECT_LE(peak_up, 0.6 + 1.0e-6);
+            EXPECT_GT(peak_up, 0.5);  // The climb limit binds.
+        } else {
+            EXPECT_LE(peak_down, 0.4 + 1.0e-6);
+            EXPECT_GT(peak_down, 0.33);
+        }
+    }
+}
+
+TEST(TrajectoryInterpolatorTest, OptiTrackProfileCapsTheSharedRealLimitsBelowTheLabPx4Caps) {
+    // opti_track flies the real set (2.1 m/s) under the lab's PX4 caps
+    // (1.5 m/s horizontal, 1.0 m/s up and down): the profile cap limits the
+    // references to 90 % of them.
+    const char * previous = std::getenv("III_SYSTEM_PROFILE");
+    const std::string saved = previous ? previous : "";
+    ::setenv("III_SYSTEM_PROFILE", "opti_track", 1);
+    for (const point_t delta : {point_t(8.0, 0.0, 0.0), point_t(0.5, 0.0, 4.0), point_t(0.5, 0.0, -4.0)}) {
+        TrajectoryInterpolator interpolator(makeConfiguration(2.1, 1.2, 1.5, 1.5, 1.0), nullptr);
+        const Reference start(
+            point_t(0.0, 0.0, 6.0), 0.0, vector_t::Zero(), 0.0,
+            vector_t::Zero(), 0.0, rclcpp::Time(100, 0));
+        interpolator.ComputeReferenceTrajectory(
+            start, Reference(start.position() + delta, 0.0), true, true, false);
+        const double duration = (interpolator.end_time_ - interpolator.start_time_).seconds();
+        for (int i = 0; i <= 400; ++i) {
+            const auto velocity = interpolator.velocityFunction(duration * i / 400.0);
+            EXPECT_LE(velocity.head<2>().norm(), 0.9 * 1.5 + 1.0e-6);
+            EXPECT_LE(velocity.z(), 0.9 * 1.0 + 1.0e-6);
+            EXPECT_LE(-velocity.z(), 0.9 * 1.0 + 1.0e-6);
+        }
+    }
+    if (previous) ::setenv("III_SYSTEM_PROFILE", saved.c_str(), 1);
+    else ::unsetenv("III_SYSTEM_PROFILE");
 }

@@ -655,6 +655,9 @@ namespace maneuver {
         };
 
         ManeuverReferenceStartupPolicy startup_reference_policy_;
+        // Armed when a new generation succeeds a predecessor that was still
+        // running: its first planned sample is checked for velocity continuity.
+        bool handover_continuity_armed_ = false;
 
         struct ReferenceStreamIdentity {
             std::string stream_id;

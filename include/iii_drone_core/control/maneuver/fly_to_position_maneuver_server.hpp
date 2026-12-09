@@ -106,6 +106,9 @@ namespace maneuver {
          */
         iii_drone::adapters::CombinedDroneAwarenessAdapter ExpectedAwarenessAfterExecution(const Maneuver & maneuver) override;
 
+        /** True while a blended (blend_to_next) goal's in-motion handover reference is pending. */
+        bool HasPendingBlendHandover() const;
+
         /** Scheduler-owned check for an applied reference from this goal's stream generation. */
         void RegisterBlendReferenceAppliedCallback(
             std::function<bool(const std::string &)> callback
@@ -273,6 +276,12 @@ namespace maneuver {
         ) const;
 
         bool consumePendingBlendStartReference(iii_drone::control::Reference & start_reference);
+        // The blended successor's start: the predecessor's most recently
+        // streamed reference (it keeps flying its own trajectory until the
+        // successor takes over), propagated to now with its own velocity and
+        // acceleration, so position, velocity and acceleration are continuous
+        // at the handover. Requires blend_mutex_ and a fresh pending handover.
+        iii_drone::control::Reference blendStartReferenceLocked(const rclcpp::Time & now) const;
 
         bool hasFreshPendingBlendStartReferenceLocked(
             const rclcpp::Time & now,

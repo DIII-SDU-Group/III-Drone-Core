@@ -103,9 +103,9 @@ namespace maneuver {
 		std::vector<iii_drone_interfaces::msg::Waypoint> waypoints;
 		bool repeat = false;
 		uint32_t repeat_from_index = 0;
-		float nominal_speed_m_s = 0.0F;
-		float max_acceleration_m_s2 = 0.0F;
-		float max_jerk_m_s3 = 0.0F;
+		// A non-repeating path ends at final_yaw (frame_id) when set.
+		bool use_final_yaw = false;
+		float final_yaw = 0.0F;
 
 		follow_waypoint_path_maneuver_params_t() = default;
 		follow_waypoint_path_maneuver_params_t(std::shared_ptr<void> params);

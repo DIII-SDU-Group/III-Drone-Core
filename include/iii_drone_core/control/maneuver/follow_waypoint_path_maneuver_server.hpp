@@ -13,13 +13,17 @@
 #include <iii_drone_core/control/maneuver/terminal_tracking_hold.hpp>
 #include <iii_drone_core/control/estimated_position_stop_proof.hpp>
 #include <iii_drone_core/control/waypoint_path_planner.hpp>
+#include <iii_drone_core/control/windowed_mean_filter.hpp>
 
 namespace iii_drone::control::maneuver {
 
-// Tracks a measured terminal stop across completion polls using monotonic time.
+// Tracks a settled terminal arrival across completion polls using monotonic
+// time: speed under the threshold and the windowed-mean yaw rate under the
+// yaw-rate threshold, continuously for the settle time.
 class WaypointPathTerminalStopProof {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr double kYawRateWindowS = 0.5;
 
     void reset();
     bool observe(
@@ -28,9 +32,13 @@ public:
         const ControlledCancellationConfig & config,
         Clock::time_point now
     );
+    double filteredYawRateRadS() const { return yaw_rate_.mean(); }
+    double lastSpeedMS() const { return last_speed_m_s_; }
 
 private:
     std::optional<Clock::time_point> settled_since_;
+    WindowedMeanFilter yaw_rate_{kYawRateWindowS};
+    double last_speed_m_s_ = 0.0;
 };
 
 class FollowWaypointPathManeuverServer : public ManeuverServer {
@@ -82,17 +90,14 @@ private:
     std::vector<WaypointPathWaypoint> transformWaypoints(
         const follow_waypoint_path_maneuver_params_t & params
     ) const;
-    // The goal's own limits; a field <= 0 takes the interpolator default.
-    static WaypointPathConstraints requestedConstraints(
-        const follow_waypoint_path_maneuver_params_t & params);
-    // Fills the defaulted fields from the configuration as it is now.
-    WaypointPathConstraints resolveConstraints(
-        const WaypointPathConstraints & requested
-    ) const;
+    // The configured trajectory interpolation limits, read at each use.
+    WaypointPathConstraints resolveConstraints() const;
     std::shared_ptr<TerminalTrackingHold> createTerminalHold(
         const Reference & nominal, const std::string & request_identity, bool quiescent);
 
     iii_drone::configuration::Configuration::SharedPtr configuration_;
+    // The process's runtime profile, for its PX4 speed caps.
+    std::string runtime_profile_;
     WaypointPathPlanner planner_;
 
     mutable std::mutex plan_mutex_;
@@ -101,10 +106,9 @@ private:
     rclcpp::Time execution_start_time_;
     bool has_failed_ = false;
     WaypointPathTerminalStopProof terminal_stop_proof_;
-    EstimatedPositionStopProof terminal_motion_proof_;
-    // Diagnostic: a terminal phase that has not succeeded for 30 s logs what
-    // blocks it every 30 s (a HIL return route held 339 s inside its
-    // position and yaw thresholds without saying why).
+    // Diagnostic: a terminal phase that has not succeeded for 1 s logs what
+    // blocks it once per second (field 2026-12-08: 10-15 s spline holds
+    // inside the arrival thresholds logged nothing before 30 s).
     std::optional<std::chrono::steady_clock::time_point> terminal_blocked_since_;
     std::chrono::steady_clock::time_point terminal_block_logged_at_{};
     bool terminalBlocked(const char * reason, double position_error, double yaw_error);
@@ -114,9 +118,6 @@ private:
     std::optional<std::chrono::steady_clock::time_point> cancellation_proof_started_;
     bool cancellation_proof_failed_ = false;
     std::vector<WaypointPathWaypoint> active_waypoints_;
-    // The goal's requested limits, resolved again when a stop replans the
-    // rest of the path, so the interpolator defaults apply as they are then.
-    WaypointPathConstraints active_requested_constraints_;
     bool active_repeat_ = false;
     uint32_t active_repeat_from_index_ = 0;
 };

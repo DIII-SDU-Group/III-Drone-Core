@@ -42,6 +42,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_velocity_m_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t),
+        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", double_t),
+        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_yaw_acceleration_rad_s2", double_t),

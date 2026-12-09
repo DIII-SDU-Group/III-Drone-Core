@@ -259,3 +259,98 @@ TEST(WaypointPathPlannerTest, FinalBlendWithoutSuccessorIsStillAStationaryEndpoi
     EXPECT_LE(std::abs(end.yaw_rate()), 1.0e-6);
     EXPECT_LE(std::abs(end.yaw_acceleration()), 1.0e-6);
 }
+
+TEST(WaypointPathPlannerTest, FinalYawIsFlownAlongTheLastSegmentWithinTheYawRateLimit) {
+    // Corridor entry: blend through the boundary, turn 90 degrees to the
+    // cable axis along the last 3 m segment and stop at the sensing point.
+    auto limits = constraints();
+    limits.max_yaw_rate_rad_s = 0.5;
+    const double final_yaw = M_PI / 2.0;
+    const auto plan = WaypointPathPlanner().plan(
+        Reference(point_t(-6.0, 0.0, 5.0), 0.0),
+        {
+            blend(0.0, 0.0, 5.0),
+            {point_t(0.0, 3.0, 5.0), final_yaw, WaypointTransition::Stop, 0.0, 0.0},
+        },
+        false,
+        0,
+        limits
+    );
+    ASSERT_FALSE(plan.prefix.references.empty());
+    const auto & end = plan.prefix.references.back();
+    EXPECT_NEAR(end.yaw(), final_yaw, 1.0e-9);
+    EXPECT_LE(end.velocity().norm(), 1.0e-5);
+
+    double max_yaw_rate = 0.0;
+    bool turned_before_last_segment = false;
+    for (std::size_t index = 0; index < plan.prefix.references.size(); ++index) {
+        const auto & reference = plan.prefix.references[index];
+        max_yaw_rate = std::max(max_yaw_rate, std::abs(reference.yaw_rate()));
+        // Before and through the blended boundary corner the transit yaw holds.
+        if (plan.prefix.primitive_indices[index] < 2 && std::abs(reference.yaw()) > 1.0e-6) {
+            turned_before_last_segment = true;
+        }
+    }
+    EXPECT_FALSE(turned_before_last_segment);
+    EXPECT_LE(max_yaw_rate, 0.5 * 1.01 + 1.0e-6);
+    EXPECT_GT(max_yaw_rate, 0.05);
+
+    // The turn begins and ends without a yaw-rate step: the planned yaw rate
+    // is continuous in time across the whole path.
+    for (double t = 0.0; t + 0.05 <= plan.prefixDurationS(); t += 0.05) {
+        const double before = plan.sample(t).reference.yaw_rate();
+        const double after = plan.sample(t + 0.05).reference.yaw_rate();
+        EXPECT_LE(std::abs(after - before), 0.15) << t;
+    }
+}
+
+TEST(WaypointPathPlannerTest, YawRateLimitSlowsOnlyTheTurningSegment) {
+    auto limits = constraints();
+    limits.max_yaw_rate_rad_s = 0.3;
+    const auto straight = WaypointPathPlanner().plan(
+        Reference(point_t(0.0, 0.0, 5.0), 0.0),
+        {{point_t(10.0, 0.0, 5.0), 0.0, WaypointTransition::Stop, 0.0, 0.0}},
+        false, 0, limits);
+    const auto turning = WaypointPathPlanner().plan(
+        Reference(point_t(0.0, 0.0, 5.0), 0.0),
+        {{point_t(10.0, 0.0, 5.0), 1.5, WaypointTransition::Stop, 0.0, 0.0}},
+        false, 0, limits);
+    EXPECT_GT(turning.prefixDurationS(), straight.prefixDurationS());
+    double max_speed = 0.0;
+    for (const auto & reference : straight.prefix.references) {
+        max_speed = std::max(max_speed, static_cast<double>(reference.velocity().norm()));
+    }
+    // A path without a turn still reaches the configured speed.
+    EXPECT_GT(max_speed, 0.9 * limits.nominal_speed_m_s);
+}
+
+TEST(WaypointPathPlannerTest, ClimbAndDescentLimitsSlowOnlyTheVerticalLegs) {
+    auto limits = constraints();
+    limits.nominal_speed_m_s = 2.1;
+    limits.max_acceleration_m_s2 = 1.2;
+    limits.max_up_velocity_m_s = 1.5;
+    limits.max_down_velocity_m_s = 1.0;
+    const auto plan = WaypointPathPlanner().plan(
+        Reference(point_t(0.0, 0.0, 5.0), 0.0),
+        {
+            blend(0.0, 0.0, 12.0),   // climb 7 m
+            blend(15.0, 0.0, 12.0),  // 15 m level
+            {point_t(15.0, 0.0, 4.0), 0.0, WaypointTransition::Stop, 0.0, 0.0},  // descend 8 m
+        },
+        false, 0, limits);
+    double peak_up = 0.0;
+    double peak_down = 0.0;
+    double peak_level = 0.0;
+    for (std::size_t index = 0; index < plan.prefix.references.size(); ++index) {
+        const auto & velocity = plan.prefix.references[index].velocity();
+        peak_up = std::max(peak_up, static_cast<double>(velocity.z()));
+        peak_down = std::max(peak_down, static_cast<double>(-velocity.z()));
+        if (std::abs(velocity.z()) < 1.0e-3) {
+            peak_level = std::max(peak_level, static_cast<double>(velocity.norm()));
+        }
+    }
+    EXPECT_LE(peak_up, 1.5 * 1.01 + 1.0e-6);
+    EXPECT_LE(peak_down, 1.0 * 1.01 + 1.0e-6);
+    EXPECT_GT(peak_up, 1.2);
+    EXPECT_GT(peak_level, 1.8);  // The level leg still flies near 2.1 m/s.
+}

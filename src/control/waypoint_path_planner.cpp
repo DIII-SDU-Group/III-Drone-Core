@@ -38,6 +38,15 @@ double interpolateYaw(double from, double to, double fraction) {
     return from + (error - M_PI) * fraction;
 }
 
+// A yaw change along a straight segment follows a quintic smoothstep of the
+// arc-length fraction: the yaw rate is zero where the segment begins and ends,
+// so a turn folded into a segment (for example a final yaw) starts and ends
+// without a yaw-rate step at the neighbouring constant-yaw primitives.
+double smoothYawFraction(double u) {
+    const double clamped = std::clamp(u, 0.0, 1.0);
+    return clamped * clamped * clamped * (10.0 + clamped * (-15.0 + 6.0 * clamped));
+}
+
 point_t quinticBezier(const std::array<point_t, 6> & controls, double u) {
     const double v = 1.0 - u;
     return
@@ -69,7 +78,7 @@ void appendLine(
         const double u = static_cast<double>(step) / static_cast<double>(steps);
         output.push_back({
             from + u * (to - from),
-            interpolateYaw(from_yaw, to_yaw, u),
+            interpolateYaw(from_yaw, to_yaw, smoothYawFraction(u)),
             speed_limit,
             waypoint_index,
             primitive_index,
@@ -286,6 +295,33 @@ BaseTimedPath parameterize(
                 )
             );
         }
+        {
+            // Vertical speed limits along the local tangent.
+            const point_t & before = geometry[index > 0 ? index - 1 : index].position;
+            const point_t & after = geometry[index + 1 < count ? index + 1 : index].position;
+            const vector_t tangent = after - before;
+            if (tangent.norm() > kEpsilon) {
+                const double vertical = tangent.z() / tangent.norm();
+                if (constraints.max_up_velocity_m_s > 0.0 && vertical > kEpsilon) {
+                    speed[index] = std::min(speed[index], constraints.max_up_velocity_m_s / vertical);
+                }
+                if (constraints.max_down_velocity_m_s > 0.0 && vertical < -kEpsilon) {
+                    speed[index] = std::min(speed[index], constraints.max_down_velocity_m_s / -vertical);
+                }
+            }
+        }
+        if (constraints.max_yaw_rate_rad_s > 0.0 && index > 0 && index + 1 < count) {
+            // Yaw rate = speed * dyaw/ds: cap the speed where the yaw turns.
+            const double arc = (geometry[index + 1].position - geometry[index].position).norm() +
+                (geometry[index].position - geometry[index - 1].position).norm();
+            const double yaw_change = std::abs(
+                interpolateYaw(geometry[index - 1].yaw, geometry[index + 1].yaw, 1.0) -
+                geometry[index - 1].yaw);
+            if (arc > kEpsilon && yaw_change > kEpsilon) {
+                speed[index] = std::min(
+                    speed[index], constraints.max_yaw_rate_rad_s * arc / yaw_change);
+            }
+        }
         if (geometry[index].stop) {
             speed[index] = 0.0;
         }
@@ -476,7 +512,13 @@ BaseTimedPath parameterize(
     double observed_velocity = 0.0;
     double observed_acceleration = 0.0;
     double observed_jerk = 0.0;
+    double observed_yaw_rate = 0.0;
+    double observed_up = 0.0;
+    double observed_down = 0.0;
     for (std::size_t index = 0; index < count; ++index) {
+        observed_up = std::max(observed_up, static_cast<double>(result.velocities[index].z()));
+        observed_down = std::max(observed_down, static_cast<double>(-result.velocities[index].z()));
+        observed_yaw_rate = std::max(observed_yaw_rate, std::abs(result.yaw_rates[index]));
         observed_velocity = std::max(observed_velocity, static_cast<double>(result.velocities[index].norm()));
         observed_acceleration = std::max(observed_acceleration, static_cast<double>(result.accelerations[index].norm()));
         if (index > 0) {
@@ -493,6 +535,12 @@ BaseTimedPath parameterize(
         observed_velocity / constraints.nominal_speed_m_s,
         std::sqrt(observed_acceleration / constraints.max_acceleration_m_s2),
         std::cbrt(observed_jerk / constraints.max_jerk_m_s3),
+        constraints.max_yaw_rate_rad_s > 0.0
+            ? observed_yaw_rate / constraints.max_yaw_rate_rad_s : 1.0,
+        constraints.max_up_velocity_m_s > 0.0
+            ? observed_up / constraints.max_up_velocity_m_s : 1.0,
+        constraints.max_down_velocity_m_s > 0.0
+            ? observed_down / constraints.max_down_velocity_m_s : 1.0,
     });
     return result;
 }
@@ -603,6 +651,9 @@ WaypointPathPlan WaypointPathPlanner::plan(
         constraints.nominal_speed_m_s <= 0.0 ||
         constraints.max_acceleration_m_s2 <= 0.0 ||
         constraints.max_jerk_m_s3 <= 0.0 ||
+        !std::isfinite(constraints.max_yaw_rate_rad_s) ||
+        !std::isfinite(constraints.max_up_velocity_m_s) ||
+        !std::isfinite(constraints.max_down_velocity_m_s) ||
         constraints.geometry_sample_spacing_m <= 0.0
     ) {
         throw std::invalid_argument("Waypoint path constraints must be positive");

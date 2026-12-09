@@ -494,10 +494,27 @@ TEST(BlendedFlyToPosition, InitializationUsesFreshPendingAnchorWithoutConsumingI
         server.pending_blend_start_reference_ = planned_anchor;
         server.pending_blend_start_time_ = node.now() - rclcpp::Duration::from_seconds(0.25);
 
+        // The blended successor starts where the predecessor's reference is
+        // now: the anchor propagated from its stamp with its own velocity
+        // and acceleration (position, velocity and acceleration continuous).
+        const auto expect_propagated = [&planned_anchor](const Reference & start, bool derivatives) {
+            const double dt = (start.stamp() - planned_anchor.stamp()).seconds();
+            ASSERT_GE(dt, 0.0);
+            const iii_drone::types::vector_t expected_position = planned_anchor.position() +
+                planned_anchor.velocity() * dt + 0.5 * planned_anchor.acceleration() * dt * dt;
+            EXPECT_LT((start.position() - expected_position).norm(), 1.0e-5);
+            EXPECT_NEAR(start.yaw(), planned_anchor.yaw() + planned_anchor.yaw_rate() * dt +
+                0.5 * planned_anchor.yaw_acceleration() * dt * dt, 1.0e-6);
+            if (derivatives) {
+                EXPECT_LT((start.velocity() - (planned_anchor.velocity() +
+                    planned_anchor.acceleration() * dt)).norm(), 1.0e-5);
+                EXPECT_NEAR(start.yaw_rate(), planned_anchor.yaw_rate() +
+                    planned_anchor.yaw_acceleration() * dt, 1.0e-6);
+            }
+        };
         const Reference initialization_hold =
             server.initializationReferenceForTest(actual_state);
-        EXPECT_TRUE(initialization_hold.position().isApprox(planned_anchor.position()));
-        EXPECT_NEAR(initialization_hold.yaw(), planned_anchor.yaw(), 1.0e-12);
+        expect_propagated(initialization_hold, false);
         EXPECT_TRUE(std::isnan(initialization_hold.velocity().x()));
         EXPECT_TRUE(std::isnan(initialization_hold.yaw_rate()));
         ASSERT_TRUE(server.pending_blend_start_reference_.has_value());
@@ -505,9 +522,25 @@ TEST(BlendedFlyToPosition, InitializationUsesFreshPendingAnchorWithoutConsumingI
         Reference consumed_anchor;
         ASSERT_TRUE(server.consumePendingBlendStartReference(consumed_anchor));
         EXPECT_FALSE(server.pending_blend_start_reference_.has_value());
-        EXPECT_TRUE(consumed_anchor.position().isApprox(planned_anchor.position()));
-        EXPECT_TRUE(consumed_anchor.velocity().isApprox(planned_anchor.velocity()));
-        EXPECT_NEAR(consumed_anchor.yaw_rate(), planned_anchor.yaw_rate(), 1.0e-12);
+        expect_propagated(consumed_anchor, true);
+
+        // A predecessor that kept streaming after its blend completed hands
+        // over from its latest reference, not the one stored at completion.
+        server.pending_blend_start_reference_ = planned_anchor.CopyWithNewStamp(
+            node.now() - rclcpp::Duration::from_seconds(0.2));
+        server.pending_blend_start_time_ = node.now() - rclcpp::Duration::from_seconds(0.2);
+        const Reference latest(
+            iii_drone::types::point_t(9.0, -7.5, 6.2), -0.7,
+            iii_drone::types::vector_t(0.4, -0.3, 0.2), 0.15,
+            iii_drone::types::vector_t::Zero(), 0.0,
+            node.now() - rclcpp::Duration::from_seconds(0.05));
+        server.latest_streamed_reference_ = latest;
+        Reference from_latest;
+        ASSERT_TRUE(server.consumePendingBlendStartReference(from_latest));
+        const double latest_dt = (from_latest.stamp() - latest.stamp()).seconds();
+        ASSERT_GE(latest_dt, 0.0);
+        EXPECT_LT((from_latest.position() - (latest.position() + latest.velocity() * latest_dt)).norm(), 1.0e-5);
+        server.latest_streamed_reference_.reset();
 
         server.pending_blend_start_reference_ = planned_anchor;
         server.pending_blend_start_time_ = node.now() - rclcpp::Duration::from_seconds(2.1);

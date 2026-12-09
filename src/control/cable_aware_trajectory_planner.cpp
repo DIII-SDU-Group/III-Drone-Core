@@ -72,6 +72,22 @@ int getInt(const Configuration::SharedPtr & configuration, const std::string & n
     return fallback;
 }
 
+// The speed, climb and descent limits under the profile's PX4 caps; a
+// missing configuration (unit tests) leaves the configured ones unbounded.
+FlightSpeedLimits plannerSpeedLimits(
+    const Configuration::SharedPtr & configuration, const std::string & runtime_profile
+) {
+    constexpr double unbounded = std::numeric_limits<double>::infinity();
+    FlightSpeedLimits limits;
+    limits.max_speed_m_s = getDouble(configuration,
+        "/control/trajectory_interpolator/interpolation_max_velocity_m_s", unbounded);
+    limits.max_up_m_s = getDouble(configuration,
+        "/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", unbounded);
+    limits.max_down_m_s = getDouble(configuration,
+        "/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", unbounded);
+    return CapFlightSpeedLimits(limits, ProfileSpeedCaps(runtime_profile));
+}
+
 point_t minPoint(const point_t & a, const point_t & b) {
     return point_t(std::min(a.x(), b.x()), std::min(a.y(), b.y()), std::min(a.z(), b.z()));
 }
@@ -93,7 +109,7 @@ double yawLerp(double yaw0, double yaw1, double alpha) {
 CableAwareTrajectoryPlanner::CableAwareTrajectoryPlanner(
     Configuration::SharedPtr configuration,
     rclcpp_lifecycle::LifecycleNode * node
-) : configuration_(configuration), node_(node) { }
+) : configuration_(configuration), runtime_profile_(ProcessRuntimeProfile()), node_(node) { }
 
 ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
     const State & start_state,
@@ -109,8 +125,20 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
         active_trajectory_ = smoothPathLeastSquares(waypoints, start_state, goal_reference);
         const bool start_requires_terminal_exception = !pointIsSafe(start_state.position(), powerline);
         const bool goal_requires_terminal_exception = false;
-        const bool smoothing_boundary_valid = trajectoryMeetsBoundaryContract(
-            active_trajectory_, start_state, goal_reference);
+        // The smoothed polynomial is not speed-certified: it must stay within
+        // the speed, climb and descent limits (below the profile's PX4
+        // limits), or the piecewise trajectory, built within them, flies.
+        const FlightSpeedLimits speed_limits =
+            plannerSpeedLimits(configuration_, runtime_profile_);
+        bool smoothing_within_speed_limits = true;
+        for (const auto & reference : active_trajectory_.references()) {
+            if (!(VelocityLimitRatio(speed_limits, reference.velocity()) <= 1.0 + 1.0e-6)) {
+                smoothing_within_speed_limits = false;
+                break;
+            }
+        }
+        const bool smoothing_boundary_valid = smoothing_within_speed_limits &&
+            trajectoryMeetsBoundaryContract(active_trajectory_, start_state, goal_reference);
         if (!smoothing_boundary_valid || !trajectoryIsSafe(
                 active_trajectory_,
                 powerline,
@@ -596,12 +624,23 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::buildPiecewiseLinearTrajectory(
 
     const double max_acceleration = std::max(getDouble(configuration_,
         "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", 0.5), 1.0e-3);
-    const double cruise_speed = std::max(avg_velocity, 1.0e-3);
+    const FlightSpeedLimits speed_limits =
+        plannerSpeedLimits(configuration_, runtime_profile_);
+    const double cruise_speed = std::max(std::min(avg_velocity, speed_limits.max_speed_m_s), 1.0e-3);
+    // Each edge flies at most its own limit: a climbing or descending edge is
+    // slowed to the climb or descent limit (below the profile's PX4 limits).
+    const auto edge_cruise_speed = [&](std::size_t end_index) {
+        const vector_t edge = waypoints[end_index] - waypoints[end_index - 1];
+        return std::max(std::min(cruise_speed, DirectionalSpeedLimit(speed_limits, edge)), 1.0e-3);
+    };
     const double speed_step = max_acceleration * dt;
 
     // Admissible speed at each waypoint: a corner may change the velocity
     // direction by at most one acceleration step; the goal is reached at rest.
     std::vector<double> waypoint_speed(waypoints.size(), cruise_speed);
+    for (std::size_t i = 1; i + 1 < waypoints.size(); ++i) {
+        waypoint_speed[i] = std::min(edge_cruise_speed(i), edge_cruise_speed(i + 1));
+    }
     waypoint_speed.back() = 0.0;
     for (std::size_t i = 1; i + 1 < waypoints.size(); ++i) {
         const vector_t in = waypoints[i] - waypoints[i - 1];
@@ -611,7 +650,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::buildPiecewiseLinearTrajectory(
             static_cast<double>(in.normalized().dot(out.normalized())), -1.0, 1.0);
         const double half_turn_sin = std::sin(0.5 * std::acos(cos_turn));
         if (half_turn_sin > 1.0e-6) {
-            waypoint_speed[i] = std::min(cruise_speed, speed_step / (2.0 * half_turn_sin));
+            waypoint_speed[i] = std::min(waypoint_speed[i], speed_step / (2.0 * half_turn_sin));
         }
     }
     for (std::size_t i = waypoints.size() - 1; i-- > 1;) {
@@ -627,7 +666,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::buildPiecewiseLinearTrajectory(
         if (first_edge.norm() > 1.0e-6) {
             speed = std::clamp(
                 static_cast<double>(start_state.velocity().dot(first_edge.normalized())),
-                0.0, cruise_speed);
+                0.0, edge_cruise_speed(1));
         }
     }
 
@@ -638,6 +677,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::buildPiecewiseLinearTrajectory(
         const double segment_length = segment_delta.norm();
         if (segment_length <= 1.0e-6) continue;
         const vector_t direction = segment_delta / segment_length;
+        const double segment_cruise_speed = edge_cruise_speed(segment);
         double along = 0.0;
         while (along < segment_length) {
             if (max_steps-- == 0) {
@@ -645,7 +685,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::buildPiecewiseLinearTrajectory(
                     "CableAwareTrajectoryPlanner: piecewise-linear speed profile did not converge.");
             }
             const double remaining = segment_length - along;
-            double step_speed = std::min({cruise_speed, speed + speed_step,
+            double step_speed = std::min({segment_cruise_speed, speed + speed_step,
                 std::sqrt(waypoint_speed[segment] * waypoint_speed[segment] +
                     2.0 * max_acceleration * remaining)});
             step_speed = std::max(step_speed, 1.0e-3);

@@ -92,6 +92,7 @@ Configuration::SharedPtr makeConfiguration(
         {"/mission/reference_loss_timeout_ms", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/control/maneuver_controller/controlled_cancel_max_jerk_m_s3", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/controlled_cancel_max_yaw_jerk_rad_s3", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/trajectory_interpolator/interpolation_max_jerk_m_s3", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/mission/reference_continuity_position_tolerance_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/mission/reference_continuity_velocity_tolerance_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/mission/reference_continuity_acceleration_tolerance_m_s2", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -145,6 +146,8 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/trajectory_interpolator/interpolation_avg_velocity_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/trajectory_interpolator/interpolation_max_velocity_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/trajectory_interpolator/interpolation_max_jerk_m_s3", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -246,6 +249,7 @@ Configuration::SharedPtr makeConfiguration(
             if (
                 name == "/control/maneuver_controller/controlled_cancel_max_jerk_m_s3" ||
                 name == "/control/maneuver_controller/controlled_cancel_max_yaw_jerk_rad_s3" ||
+                name == "/control/trajectory_interpolator/interpolation_max_jerk_m_s3" ||
                 name == "/mission/reference_continuity_position_tolerance_m" ||
                 name == "/mission/reference_continuity_velocity_tolerance_m_s" ||
                 name == "/mission/reference_continuity_acceleration_tolerance_m_s2" ||
@@ -996,20 +1000,57 @@ TEST(ManeuverReferenceClientTransaction, EarlySuccessorWaitStopRetainsFirstFinit
     EXPECT_EQ(fixture.client.fault_stream_identity_->last_applied_sequence, 2U);
 }
 
-TEST(ManeuverReferenceClientTransaction, DirectEarlySuccessorPlannerSampleDoesNotUsePredecessorEnvelope) {
+TEST(ManeuverReferenceClientTransaction, DirectEarlySuccessorPlannerSampleContinuingThePredecessorVelocityIsABaseline) {
     RclcppContext context;
     ClientFixture fixture("reference_transaction_direct_finite");
-    startPredecessor(fixture);
+    startRunningPredecessor(fixture);
     ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
 
+    // The predecessor plans 2 m/s; the successor's first planned sample
+    // continues that velocity (its position is not held to the predecessor's
+    // envelope: it is the new baseline).
+    fixture.client.receiveReferenceStream(
+        stream(fixture.node, "cable_takeoff:g2", 1, finiteReference(3.0, 2.0), kRequestB)
+    );
+    fixture.client.GetReference(0.02, [] {});
+
+    EXPECT_NE(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::REFERENCE_LOSS_STOP);
+    EXPECT_EQ(fixture.client.last_applied_sequence_, 1U);
+    EXPECT_FALSE(fixture.client.startup_reference_policy_.firstPlannedBaselinePending());
+}
+
+TEST(ManeuverReferenceClientTransaction, StoppingPredecessorDoesNotBindTheSuccessorVelocity) {
+    // A predecessor that ended (its stream only held until its stop) hands
+    // over at rest; its last sample is not an in-motion reference to continue.
+    RclcppContext context;
+    ClientFixture fixture("reference_transaction_stopping_predecessor");
+    startPredecessor(fixture);
+    ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+    fixture.client.receiveReferenceStream(
+        stream(fixture.node, "cable_takeoff:g2", 1, finiteReference(0.0, 0.0), kRequestB)
+    );
+    fixture.client.GetReference(0.02, [] {});
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::WAIT_FOR_MANEUVER_STOP);
+    EXPECT_EQ(fixture.client.last_applied_sequence_, 1U);
+}
+
+TEST(ManeuverReferenceClientTransaction, SuccessorVelocityStepAtTheHandoverStartsTheBoundedStop) {
+    RclcppContext context;
+    ClientFixture fixture("reference_transaction_handover_velocity_step");
+    // A predecessor still flying its reference: the successor takes over in
+    // motion (a blended hand-over).
+    startRunningPredecessor(fixture);
+    ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+
+    // The predecessor's last planned reference moves at 2 m/s; a successor
+    // planned from rest would step the velocity by 2 m/s at the handover.
     fixture.client.receiveReferenceStream(
         stream(fixture.node, "cable_takeoff:g2", 1, finiteReference(0.0, 0.0), kRequestB)
     );
     fixture.client.GetReference(0.02, [] {});
 
-    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::WAIT_FOR_MANEUVER_STOP);
-    EXPECT_EQ(fixture.client.last_applied_sequence_, 1U);
-    EXPECT_FALSE(fixture.client.startup_reference_policy_.firstPlannedBaselinePending());
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::REFERENCE_LOSS_STOP);
+    EXPECT_NE(fixture.client.last_applied_sequence_, 1U);
 }
 
 TEST(ManeuverReferenceClientTransaction, OrdinaryPendingHandoffAcknowledgesHealthyPredecessorBeyondGoalLatency) {
@@ -1533,8 +1574,9 @@ TEST(ManeuverReferenceClientTransaction, PendingHandoffRejectsNewGenerationWithP
     ASSERT_TRUE(fixture.client.pending_goal_handoff_);
     EXPECT_FALSE(fixture.client.pending_goal_handoff_->successor_consumed);
 
+    // The running predecessor moves at 2 m/s: its successor continues it.
     fixture.client.receiveReferenceStream(
-        stream(fixture.node, "goal-b:g3", 1, finiteReference(0.0, 0.0), kRequestB)
+        stream(fixture.node, "goal-b:g3", 1, finiteReference(0.0, 2.0), kRequestB)
     );
     fixture.client.GetReference(0.02, [] {});
     EXPECT_EQ(fixture.client.reference_stream_guard_.streamId(), "goal-b:g3");

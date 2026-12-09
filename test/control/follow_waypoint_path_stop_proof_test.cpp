@@ -3,6 +3,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <thread>
 
 #define private public
@@ -68,8 +69,15 @@ struct PathServerFixture {
                     rclcpp::ParameterType::PARAMETER_DOUBLE},
                 {"/control/maneuver_controller/controlled_cancel_settle_time_s",
                     rclcpp::ParameterType::PARAMETER_DOUBLE},
+                {"/control/maneuver_controller/fly_to_position_blend_radius",
+                    rclcpp::ParameterType::PARAMETER_DOUBLE},
+                {"/tf/world_frame_id", rclcpp::ParameterType::PARAMETER_STRING},
             },
             [](const std::string & name) {
+                if (name == "/tf/world_frame_id")
+                    return rclcpp::Parameter(name, std::string("world"));
+                if (name.find("blend_radius") != std::string::npos)
+                    return rclcpp::Parameter(name, 1.0);
                 if (name.find("reached_position") != std::string::npos)
                     return rclcpp::Parameter(name, 0.1);
                 if (name.find("settle_time") != std::string::npos)
@@ -114,6 +122,37 @@ struct PathServerFixture {
         awareness.reset();
         node.reset();
         if (initialized_here) rclcpp::shutdown();
+    }
+
+    // The vehicle state hasSucceeded reads (GetState), with a body yaw rate.
+    void vehicle(double yaw_rate_rad_s, double speed_m_s = 0.0) {
+        px4_msgs::msg::VehicleOdometry odometry;
+        odometry.pose_frame = iii_drone::adapters::px4::POSE_FRAME_LOCAL_NED;
+        odometry.velocity_frame = iii_drone::adapters::px4::VELOCITY_FRAME_LOCAL_NED;
+        odometry.q[0] = 1.0F;
+        odometry.velocity[0] = static_cast<float>(speed_m_s);
+        odometry.angular_velocity[2] = static_cast<float>(yaw_rate_rad_s);
+        awareness->vehicle_odometry_adapter_history_->Store(
+            iii_drone::adapters::px4::VehicleOdometryAdapter(odometry));
+    }
+
+    // Plans a one-waypoint path ending at the vehicle's pose, already past
+    // its planned end, and starts its terminal hold.
+    iii_drone::control::maneuver::Maneuver arriveAtEnd(std::optional<double> final_yaw = std::nullopt) {
+        const auto pose = awareness->GetState();
+        iii_drone::control::WaypointPathWaypoint destination;
+        destination.position = pose.position();
+        destination.yaw = final_yaw.value_or(pose.yaw());
+        destination.transition = iii_drone::control::WaypointTransition::Stop;
+        path->plan_ = path->planner_.plan(
+            iii_drone::control::Reference(pose.position() - point_t(1.0F, 0.0F, 0.0F), pose.yaw()),
+            {destination}, false, 0, iii_drone::control::WaypointPathConstraints{});
+        path->execution_start_time_ = node->now() -
+            rclcpp::Duration::from_seconds(path->plan_.prefixDurationS() + 0.1);
+        path->active_repeat_ = false;
+        sample(pose.position());
+        path->computeReference(State());
+        return path->current_maneuver_.Load();
     }
 
     void sample(const point_t & position = point_t::Zero()) {
@@ -174,46 +213,87 @@ TEST(FollowWaypointPathStopProofTest, AnyViolationOrNewExecutionRestartsDwell) {
     EXPECT_TRUE(at(1300, true, measured(0.0, 0.0)));
 }
 
-TEST(FollowWaypointPathTerminalServer, NonrepeatingRestRequiresAckAndEstimatedMotionProof) {
+TEST(FollowWaypointPathTerminalServer, CompletesLikeFlyToPositionOnArrivalAndShortSettle) {
     PathServerFixture fixture;
-    const iii_drone::control::Reference nominal(point_t::Zero(), 0.0);
-    iii_drone::control::WaypointPathWaypoint destination;
-    destination.position = nominal.position();
-    destination.transition = iii_drone::control::WaypointTransition::Stop;
-    fixture.path->plan_ = fixture.path->planner_.plan(
-        iii_drone::control::Reference(point_t(-1.0F, 0.0F, 0.0F), 0.0),
-        {destination}, false, 0, iii_drone::control::WaypointPathConstraints{});
-    ASSERT_FALSE(fixture.path->plan_.prefix.references.empty());
+    fixture.vehicle(0.0);
+    auto maneuver = fixture.arriveAtEnd();
+    ASSERT_TRUE(fixture.path->terminal_hold_);
+    EXPECT_EQ(fixture.hover->terminalHoldBinding().request_identity, kPathRequest);
     const auto planned_end = fixture.path->plan_.prefix.references.back();
     EXPECT_LE(planned_end.velocity().norm(), 1.0e-5);
-    EXPECT_LE(planned_end.acceleration().norm(), 1.0e-5);
     EXPECT_LE(std::abs(planned_end.yaw_rate()), 1.0e-5);
-    EXPECT_LE(std::abs(planned_end.yaw_acceleration()), 1.0e-5);
-    fixture.path->execution_start_time_ = fixture.node->now() -
-        rclcpp::Duration::from_seconds(fixture.path->plan_.prefixDurationS() + 0.1);
-    fixture.path->active_repeat_ = false;
-    fixture.sample();
-    const auto emitted = fixture.path->computeReference(State());
-    ASSERT_TRUE(fixture.path->terminal_hold_);
-    EXPECT_TRUE(emitted.position().allFinite());
-    EXPECT_EQ(fixture.hover->terminalHoldBinding().request_identity, kPathRequest);
 
-    bool applied = false;
-    fixture.path->RegisterAppliedRestReferenceCallback(
-        [&applied](const std::string & owner, const iii_drone::control::Reference & rest) {
-            return applied && owner == kPathRequest && rest.velocity().norm() < 1.0e-5;
-        });
-    auto maneuver = fixture.path->current_maneuver_.Load();
-    EXPECT_FALSE(fixture.path->hasSucceeded(maneuver));
-    applied = true;
+    // No rest handshake: arrival within the thresholds plus the 0.2 s settle.
+    const auto start = std::chrono::steady_clock::now();
     bool complete = false;
-    for (int tick = 0; tick < 27 && !complete; ++tick) {
+    while (!complete && std::chrono::steady_clock::now() - start < std::chrono::seconds(2)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         fixture.sample();
         fixture.path->computeReference(State());
         complete = fixture.path->hasSucceeded(maneuver);
     }
-    EXPECT_TRUE(complete);  // Raw EKF speed remained 0.24 m/s throughout.
+    EXPECT_TRUE(complete);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+    // The hold keeps tracking, as after FlyToPosition; the successor
+    // hand-off quiesces it.
+    EXPECT_EQ(fixture.path->terminal_hold_->phase(),
+        iii_drone::control::maneuver::TerminalTrackingHold::Phase::Tracking);
+}
+
+TEST(FollowWaypointPathTerminalServer, NoisyRecordedYawRateCompletesPromptly) {
+    // Field 2026-12-08: settled under the cable within 0.2 m and 0.04 rad,
+    // the EKF yaw rate was above 0.08 rad/s in 17-25 % of the samples. The
+    // instantaneous gate held the spline 10-15 s; the windowed mean settles.
+    PathServerFixture fixture;
+    fixture.vehicle(0.0);
+    auto maneuver = fixture.arriveAtEnd();
+    // Deterministic noise around zero: every fifth sample +-0.12 rad/s
+    // (20 % above 0.08), the others alternating +-0.04 rad/s.
+    const double pattern[] = {0.04, -0.12, -0.04, 0.04, 0.12, -0.04, 0.04, -0.04, 0.12, -0.04,
+        0.04, -0.12, -0.04, 0.04, -0.04};
+    const auto start = std::chrono::steady_clock::now();
+    bool complete = false;
+    int tick = 0;
+    while (!complete && std::chrono::steady_clock::now() - start < std::chrono::seconds(3)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        fixture.vehicle(pattern[tick++ % 15]);
+        fixture.sample();
+        fixture.path->computeReference(State());
+        complete = fixture.path->hasSucceeded(maneuver);
+    }
+    EXPECT_TRUE(complete);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+}
+
+TEST(FollowWaypointPathTerminalServer, SustainedYawRotationDoesNotComplete) {
+    PathServerFixture fixture;
+    fixture.vehicle(0.0);
+    auto maneuver = fixture.arriveAtEnd();
+    bool complete = false;
+    for (int tick = 0; tick < 30 && !complete; ++tick) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        fixture.vehicle(tick % 2 == 0 ? 0.11 : 0.13);
+        fixture.sample();
+        fixture.path->computeReference(State());
+        complete = fixture.path->hasSucceeded(maneuver);
+    }
+    EXPECT_FALSE(complete);
+    EXPECT_GT(std::abs(fixture.path->terminal_stop_proof_.filteredYawRateRadS()), 0.08);
+}
+
+TEST(FollowWaypointPathTerminalServer, FinalYawReplacesTheLastWaypointYaw) {
+    PathServerFixture fixture;
+    iii_drone::control::maneuver::follow_waypoint_path_maneuver_params_t params;
+    params.frame_id = "world";
+    params.waypoints.resize(2);
+    params.waypoints[0].yaw = 0.25F;
+    params.waypoints[1].yaw = 0.25F;
+    params.use_final_yaw = true;
+    params.final_yaw = 1.2F;
+    const auto waypoints = fixture.path->transformWaypoints(params);
+    ASSERT_EQ(waypoints.size(), 2U);
+    EXPECT_NEAR(waypoints[0].yaw, 0.25, 1.0e-6);
+    EXPECT_NEAR(waypoints[1].yaw, 1.2, 1.0e-6);
 }
 
 TEST(FollowWaypointPathCancellationServer, MovingPathStopRetainsAckedFiniteRest) {

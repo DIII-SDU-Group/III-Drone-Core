@@ -46,6 +46,9 @@ constexpr char kClearance[] = "/control/trajectory_generator/cable_aware_clearan
 constexpr char kMaxVelocity[] = "/control/trajectory_interpolator/interpolation_max_velocity_m_s";
 constexpr char kMaxAcceleration[] = "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2";
 constexpr char kMaxJerk[] = "/control/trajectory_interpolator/interpolation_max_jerk_m_s3";
+constexpr char kMaxUp[] = "/control/trajectory_interpolator/interpolation_max_up_velocity_m_s";
+constexpr char kMaxDown[] = "/control/trajectory_interpolator/interpolation_max_down_velocity_m_s";
+constexpr char kMaxYawRate[] = "/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s";
 constexpr char kMaxEucDist[] = "/control/maneuver_controller/hover_by_object_max_euc_dist";
 constexpr char kMinimumAltitude[] = "/control/maneuver_controller/minimum_target_altitude";
 constexpr char kOnCableZVelocity[] = "/control/maneuver_controller/hover_on_cable_default_z_velocity";
@@ -99,6 +102,9 @@ struct Fixture {
         parameters->set(kMaxVelocity, 1.0);
         parameters->set(kMaxAcceleration, 0.5);
         parameters->set(kMaxJerk, 0.5);
+        parameters->set(kMaxUp, 1.0);
+        parameters->set(kMaxDown, 1.0);
+        parameters->set(kMaxYawRate, 0.5);
         parameters->set(kMaxEucDist, 0.25);
         parameters->set(kMinimumAltitude, 0.0);
         parameters->set(kOnCableZVelocity, 0.1);
@@ -233,35 +239,34 @@ TEST(ParameterFreshness, WaypointPathReplanUsesTheCurrentInterpolatorLimits) {
     auto path = std::make_shared<iii_drone::control::maneuver::FollowWaypointPathManeuverServer>(
         fixture.node.get(), fixture.awareness, "follow_waypoint_path_fresh", 1, 1, fixture.config);
     const State stopped(point_t(0.0, 0.0, 2.0), vector_t::Zero(), 0.0, vector_t::Zero());
-    auto replan = [&]() {
+    auto replan = [&](const point_t & target) {
         path->active_waypoints_ = {
-            {point_t(6.0, 0.0, 2.0), 0.0, iii_drone::control::WaypointTransition::Stop, 0.0, 0.0}};
+            {target, 0.0, iii_drone::control::WaypointTransition::Stop, 0.0, 0.0}};
         path->active_repeat_ = false;
         std::string reason;
         EXPECT_TRUE(path->rebaseExecution(stopped, reason)) << reason;
         return path->plan_.prefixDurationS();
     };
 
-    // The goal gave no limits: the interpolator defaults apply.
-    path->active_requested_constraints_ = iii_drone::control::WaypointPathConstraints{};
-    path->active_requested_constraints_.nominal_speed_m_s = 0.0;
-    path->active_requested_constraints_.max_acceleration_m_s2 = 0.0;
-    path->active_requested_constraints_.max_jerk_m_s3 = 0.0;
-    const double slow_s = replan();
+    // A path always flies at the configured limits, read when it (re)plans.
+    const double slow_s = replan(point_t(6.0, 0.0, 2.0));
     fixture.parameters->set(kMaxVelocity, 2.0);
     fixture.parameters->set(kMaxAcceleration, 1.0);
     fixture.parameters->set(kMaxJerk, 1.0);
-    const double fast_s = replan();
+    const double fast_s = replan(point_t(6.0, 0.0, 2.0));
     EXPECT_LT(fast_s, slow_s - 0.5);
 
-    // A goal's own limits stay the goal's.
-    path->active_requested_constraints_.nominal_speed_m_s = 0.5;
-    path->active_requested_constraints_.max_acceleration_m_s2 = 0.25;
-    path->active_requested_constraints_.max_jerk_m_s3 = 0.25;
-    const auto resolved = path->resolveConstraints(path->active_requested_constraints_);
-    EXPECT_DOUBLE_EQ(resolved.nominal_speed_m_s, 0.5);
-    EXPECT_DOUBLE_EQ(resolved.max_acceleration_m_s2, 0.25);
-    EXPECT_DOUBLE_EQ(resolved.max_jerk_m_s3, 0.25);
+    // The climb limit too: a vertical replan slows when it is lowered.
+    const double climb_fast_s = replan(point_t(0.0, 0.0, 8.0));
+    fixture.parameters->set(kMaxUp, 0.3);
+    const double climb_slow_s = replan(point_t(0.0, 0.0, 8.0));
+    EXPECT_GT(climb_slow_s, climb_fast_s + 0.5);
+    const auto resolved = path->resolveConstraints();
+    EXPECT_DOUBLE_EQ(resolved.nominal_speed_m_s, 2.0);
+    EXPECT_DOUBLE_EQ(resolved.max_up_velocity_m_s, 0.3);
+    EXPECT_DOUBLE_EQ(resolved.max_down_velocity_m_s, 1.0);
+    EXPECT_DOUBLE_EQ(resolved.max_acceleration_m_s2, 1.0);
+    EXPECT_DOUBLE_EQ(resolved.max_jerk_m_s3, 1.0);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

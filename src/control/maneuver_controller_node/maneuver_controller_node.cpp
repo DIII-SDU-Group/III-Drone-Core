@@ -110,6 +110,9 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_jerk_m_s3", double_t);
+    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", double_t);
+    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", double_t);
+    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", double_t);
     configurator.DeclareParameter("/tf/cable_gripper_frame_id", string_t);
     configurator.DeclareParameter("/tf/drone_frame_id", string_t);
     configurator.DeclareParameter("/tf/world_frame_id", string_t);
@@ -189,6 +192,9 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_jerk_m_s3", double_t),
+        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", double_t),
+        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", double_t),
+        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", double_t),
         ConfigurationEntry("/tf/world_frame_id", string_t),
     });
     iii_drone::control::maneuver_controller_node::detail::ConfigureFlyToObjectManeuverServer(

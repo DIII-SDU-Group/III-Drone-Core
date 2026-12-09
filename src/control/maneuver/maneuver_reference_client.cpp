@@ -286,6 +286,12 @@ ManeuverReferenceClient::readReferenceStream(Reference & reference) {
         } else {
             startup_reference_policy_.arm();
         }
+        // The successor of a predecessor that was still running when its
+        // goal hand-over began takes over in motion: its first planned
+        // sample must continue the predecessor's velocity.
+        handover_continuity_armed_ = pending_goal_handoff_ &&
+            pending_goal_handoff_->predecessor_was_running &&
+            message.request_identity == pending_goal_handoff_->request_identity;
     }
     reference = ReferenceAdapter(message.reference).reference();
     candidate_sequence_ = reference_stream_guard_.candidateSequence();
@@ -414,9 +420,17 @@ ManeuverReferenceClient::consumeReferenceCandidate(
             // The first planned baseline for this generation may be fully
             // finite or use HoverOnCable's velocity-only shape. The policy
             // consumes it exactly once; later samples use the existing
-            // continuity envelope unchanged.
-            reference_safety_guard_->reset();
-            safety_evaluation = reference_safety_guard_->observeReference(reference);
+            // continuity envelope unchanged. It must continue the velocity
+            // of a predecessor still flying its reference (a blended
+            // hand-over in motion, armed when the generation switched): it
+            // may not step the reference velocity.
+            if (handover_continuity_armed_) {
+                safety_evaluation = reference_safety_guard_->observeHandoverBaseline(reference);
+            } else {
+                reference_safety_guard_->reset();
+                safety_evaluation = reference_safety_guard_->observeReference(reference);
+            }
+            handover_continuity_armed_ = false;
         } else {
             // HIL soak run 19: right after the gripper closed, the vehicle
             // swung about the cable at up to 0.6 m/s; seeding from that
@@ -649,9 +663,16 @@ ManeuverReferenceSafetyConfig ManeuverReferenceClient::referenceSafetyConfig() c
     config.loss_timeout = std::chrono::milliseconds(
         configuration_->GetParameter("/mission/reference_loss_timeout_ms").as_int()
     );
-    config.max_jerk_m_s3 = configuration_->GetParameter(
-        "/control/maneuver_controller/controlled_cancel_max_jerk_m_s3"
-    ).as_double();
+    // A planned reference legitimately changes at the trajectory
+    // interpolation jerk; the envelope must allow at least that (real
+    // 2026-12-08: interpolation 1.5 m/s^3 above the 1.0 m/s^3 stop jerk).
+    config.max_jerk_m_s3 = std::max(
+        configuration_->GetParameter(
+            "/control/maneuver_controller/controlled_cancel_max_jerk_m_s3"
+        ).as_double(),
+        configuration_->GetParameter(
+            "/control/trajectory_interpolator/interpolation_max_jerk_m_s3"
+        ).as_double());
     config.max_yaw_jerk_rad_s3 = configuration_->GetParameter(
         "/control/maneuver_controller/controlled_cancel_max_yaw_jerk_rad_s3"
     ).as_double();

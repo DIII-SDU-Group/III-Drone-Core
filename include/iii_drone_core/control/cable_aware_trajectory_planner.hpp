@@ -2,6 +2,10 @@
 
 #include <string>
 
+#include <iii_drone_core/control/flight_speed_limits.hpp>
+
+#include <string>
+
 #include <memory>
 #include <vector>
 
@@ -36,6 +40,8 @@ namespace control {
 
     private:
         iii_drone::configuration::Configuration::SharedPtr configuration_;
+        // The process's runtime profile, for its PX4 speed caps.
+        std::string runtime_profile_;
         rclcpp_lifecycle::LifecycleNode * node_;
 
         ReferenceTrajectory active_trajectory_;

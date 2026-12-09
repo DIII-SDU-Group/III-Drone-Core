@@ -47,6 +47,12 @@ bool validReference(const Reference & reference) {
     return std::isfinite(reference.yaw()) || std::isfinite(reference.yaw_rate());
 }
 
+bool fullyFinite(const Reference & reference) {
+    return reference.position().allFinite() && reference.velocity().allFinite() &&
+        reference.acceleration().allFinite() && std::isfinite(reference.yaw()) &&
+        std::isfinite(reference.yaw_rate()) && std::isfinite(reference.yaw_acceleration());
+}
+
 template <typename Expected>
 double commonFiniteVectorError(
     const iii_drone::types::vector_t & current,
@@ -126,7 +132,58 @@ bool ManeuverReferenceSafetyGuard::loadConfig(std::string & reason) {
 void ManeuverReferenceSafetyGuard::reset() {
     last_reference_.reset();
     last_reference_received_at_.reset();
+    last_finite_reference_.reset();
+    last_finite_reference_received_at_.reset();
     fault_latched_ = false;
+}
+
+ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeHandoverBaseline(
+    const Reference & reference,
+    TimePoint received_at
+) {
+    ManeuverReferenceSafetyEvaluation evaluation;
+    if (fault_latched_) {
+        evaluation.decision = ManeuverReferenceSafetyDecision::REJECT_LATCHED;
+        evaluation.reason = "reference safety fault is latched";
+        return evaluation;
+    }
+    // The hand-over envelope uses the configuration as it is now, like every
+    // other evaluation.
+    std::string config_reason;
+    if (!loadConfig(config_reason)) {
+        auto event = iii_drone::diagnostics::HilTrace::event("reference_continuity_evaluation");
+        event.text("decision", "begin_stop");
+        event.text("reason", config_reason);
+        event.commit();
+        return latchFault(std::move(evaluation), config_reason);
+    }
+    if (last_finite_reference_ && last_finite_reference_received_at_ &&
+        received_at >= *last_finite_reference_received_at_ &&
+        received_at - *last_finite_reference_received_at_ < config_.loss_timeout) {
+        const Reference & previous = *last_finite_reference_;
+        const double elapsed_s = std::chrono::duration<double>(
+            received_at - *last_finite_reference_received_at_).count();
+        const iii_drone::types::vector_t expected_velocity =
+            previous.velocity() + previous.acceleration() * elapsed_s;
+        evaluation.reference_age_s = elapsed_s;
+        evaluation.velocity_error_m_s = commonFiniteVectorError(
+            reference.velocity(), previous.velocity(), expected_velocity);
+        evaluation.velocity_limit_m_s =
+            config_.velocity_tolerance_m_s + config_.max_jerk_m_s3 * elapsed_s * elapsed_s / 2.0;
+        if (!(evaluation.velocity_error_m_s <= evaluation.velocity_limit_m_s)) {
+            auto event = iii_drone::diagnostics::HilTrace::event("reference_continuity_evaluation");
+            event.text("decision", "begin_stop");
+            event.text("reason", "successor reference velocity is discontinuous with its predecessor");
+            event.decimal("reference_age_s", evaluation.reference_age_s);
+            event.decimal("velocity_error_m_s", evaluation.velocity_error_m_s);
+            event.decimal("velocity_limit_m_s", evaluation.velocity_limit_m_s);
+            event.commit();
+            return latchFault(std::move(evaluation),
+                "successor reference velocity is discontinuous with its predecessor");
+        }
+    }
+    reset();
+    return observeReference(reference, received_at);
 }
 
 ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference(
@@ -157,6 +214,10 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference
     if (!last_reference_ || !last_reference_received_at_) {
         last_reference_ = reference;
         last_reference_received_at_ = received_at;
+        if (fullyFinite(reference)) {
+            last_finite_reference_ = reference;
+            last_finite_reference_received_at_ = received_at;
+        }
         evaluation.decision = ManeuverReferenceSafetyDecision::ACCEPT;
         auto event = iii_drone::diagnostics::HilTrace::event("reference_continuity_evaluation");
         event.text("decision", "accept_baseline");
@@ -269,6 +330,10 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference
 
     last_reference_ = reference;
     last_reference_received_at_ = received_at;
+    if (fullyFinite(reference)) {
+        last_finite_reference_ = reference;
+        last_finite_reference_received_at_ = received_at;
+    }
     evaluation.decision = ManeuverReferenceSafetyDecision::ACCEPT;
     auto event = iii_drone::diagnostics::HilTrace::event("reference_continuity_evaluation");
     event.text("decision", "accept");

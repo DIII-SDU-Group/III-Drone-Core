@@ -71,6 +71,21 @@ public:
         const Reference & reference,
         TimePoint received_at = Clock::now()
     );
+    /**
+     * The first planned reference of a successor generation becomes the new
+     * continuity baseline, but only if it continues the predecessor's
+     * velocity: it is compared with the last accepted fully finite
+     * (planned-flight) reference, still within the delivery deadline, using
+     * the same velocity envelope as within a stream (expected velocity
+     * v + a*dt, tolerance plus jerk*dt^2/2). The absolute speed is not
+     * limited; only a velocity step at the handover latches the fault.
+     * Without such a predecessor (first maneuver, after a hover or a reset)
+     * it is accepted as before.
+     */
+    ManeuverReferenceSafetyEvaluation observeHandoverBaseline(
+        const Reference & reference,
+        TimePoint received_at = Clock::now()
+    );
     ManeuverReferenceSafetyEvaluation observeMiss(TimePoint observed_at = Clock::now());
     bool hasAcceptedReference() const;
     bool faultLatched() const;
@@ -88,6 +103,9 @@ private:
     ManeuverReferenceSafetyConfig config_;
     std::optional<Reference> last_reference_;
     std::optional<TimePoint> last_reference_received_at_;
+    // Last accepted planned-flight reference (all channels finite) and when.
+    std::optional<Reference> last_finite_reference_;
+    std::optional<TimePoint> last_finite_reference_received_at_;
     bool fault_latched_ = false;
 };
 

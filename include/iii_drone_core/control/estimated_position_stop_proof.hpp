@@ -7,6 +7,7 @@
 
 #include <iii_drone_core/control/combined_drone_awareness_handler.hpp>
 #include <iii_drone_core/control/kinematic_stop_trajectory.hpp>
+#include <iii_drone_core/control/windowed_mean_filter.hpp>
 
 namespace iii_drone::control {
 
@@ -16,6 +17,8 @@ namespace iii_drone::control {
  * the length of the measured position history, not its net displacement, over
  * a full second and retain the caller's existing speed/yaw/dwell limits.
  * This is not independent evidence of physical rest or absolute GNSS accuracy.
+ * The yaw rate is judged by its mean over the same one-second window: a single
+ * noisy EKF sample above the threshold no longer discards the history.
  */
 class EstimatedPositionStopProof {
 public:
@@ -25,6 +28,7 @@ public:
         previous_receipt_.reset();
         previous_now_.reset();
         path_speed_m_s_.reset();
+        yaw_rate_.reset();
         settled_ = false;
     }
 
@@ -46,7 +50,6 @@ public:
             !std::isfinite(config.yaw_rate_threshold_rad_s) ||
             config.yaw_rate_threshold_rad_s <= 0.0 ||
             !std::isfinite(config.settle_time_s) || config.settle_time_s < 0.0 ||
-            std::abs(measured.state.angular_velocity().z()) > config.yaw_rate_threshold_rad_s ||
             now.get_clock_type() != measured.receipt_stamp.get_clock_type()) {
             return reject();
         }
@@ -76,6 +79,7 @@ public:
         reset_counter_ = measured.reset_counter;
         previous_receipt_ = measured.receipt_stamp;
         samples_.push_back({stamp, measured.state.position()});
+        yaw_rate_.add(static_cast<double>(stamp) * 1.0e-6, measured.state.angular_velocity().z());
         // Preserve the segment crossing the exact one-second window boundary.
         while (samples_.size() > 2 && stamp - samples_[1].stamp_us >= window_us_) {
             samples_.pop_front();
@@ -100,7 +104,8 @@ public:
             length_m += fraction * (after.position - before.position).norm();
         }
         path_speed_m_s_ = length_m;  // Exactly one second of source-sample time.
-        if (!std::isfinite(length_m) || length_m > config.velocity_threshold_m_s + 1.0e-12) {
+        if (!std::isfinite(length_m) || length_m > config.velocity_threshold_m_s + 1.0e-12 ||
+            std::abs(yaw_rate_.mean()) > config.yaw_rate_threshold_rad_s) {
             settled_since_us_.reset();
             return false;
         }
@@ -111,6 +116,8 @@ public:
     }
 
     std::optional<double> pathSpeedMS() const { return path_speed_m_s_; }
+    /** Mean measured yaw rate over the proof window (0 before any sample). */
+    double filteredYawRateRadS() const { return yaw_rate_.mean(); }
 
 private:
     struct Sample {
@@ -123,6 +130,7 @@ private:
     std::optional<rclcpp::Time> previous_receipt_;
     std::optional<rclcpp::Time> previous_now_;
     std::optional<double> path_speed_m_s_;
+    WindowedMeanFilter yaw_rate_{1.0};
     // Verdict on the newest sample.
     bool settled_ = false;
     uint8_t reset_counter_ = 0;
