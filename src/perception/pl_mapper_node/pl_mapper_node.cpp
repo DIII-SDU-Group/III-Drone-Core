@@ -20,6 +20,10 @@ using ConfigurationEntry = iii_drone::configuration::configuration_entry_t;
 // Kept well below the supervisor's 30 s change_state timeout.
 constexpr std::chrono::seconds kMmwaveTransformWaitTimeout{10};
 
+// Running lines count as measured while a radar scan was fused this recently
+// (the radar publishes at 30 Hz); older, they are only predicted.
+constexpr std::chrono::nanoseconds kMeasurementFreshFor{std::chrono::seconds(1)};
+
 void DeclareManagedParameters(LifecycleConfigurator & configurator)
 {
     const auto bool_t = ParameterType::PARAMETER_BOOL;
@@ -42,6 +46,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/perception/pl_mapper/matching_line_max_dist", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/point_cluster_radius", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/new_line_exclusion_radius", double_t);
+    configurator.DeclareParameter("/perception/pl_mapper/body_exclusion_boxes", ParameterType::PARAMETER_DOUBLE_ARRAY);
     configurator.DeclareParameter("/perception/pl_mapper/predict_callback_period_ms", int_t);
     configurator.DeclareParameter("/perception/pl_mapper/max_lines", int_t);
     configurator.DeclareParameter("/perception/pl_mapper/use_inter_line_positions", bool_t);
@@ -224,6 +229,30 @@ PowerlineMapperNode::on_configure(const rclcpp_lifecycle::State & state) {
     );
     DeclareManagedParameters(*configurator_);
     configurator_->validate();
+
+    {
+        std::string body_filter_error;
+        const std::vector<double> boxes =
+            configurator_->GetParameter("/perception/pl_mapper/body_exclusion_boxes").as_double_array();
+        const auto body_filter = BodyExclusionFilter::FromFlat(boxes, body_filter_error);
+        if (!body_filter) {
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "PowerlineMapperNode::on_configure(): /perception/pl_mapper/body_exclusion_boxes is invalid: %s",
+                body_filter_error.c_str()
+            );
+            configurator_.reset();
+            return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::FAILURE;
+        }
+        // iii-parameter-cache: /perception/pl_mapper/body_exclusion_boxes rebuilt on change by currentBodyFilter
+        body_filter_ = *body_filter;
+        body_filter_source_ = boxes;
+        RCLCPP_INFO(
+            this->get_logger(),
+            "PowerlineMapperNode::on_configure(): %zu body exclusion box(es) in the drone frame",
+            body_filter_.boxes().size()
+        );
+    }
 
     RCLCPP_DEBUG(
         this->get_logger(), 
@@ -591,14 +620,16 @@ void PowerlineMapperNode::plMapperCommandCallback(
     ) {
 
         if (!command_client->wait_for_service(std::chrono::seconds(1))) {
-            std::string fatal_msg = "PowerlineMapperNode::plMapperCommandCallback(): " + std::string(command_client->get_service_name()) + " service not available";
-
-            RCLCPP_FATAL(
-                this->get_logger(), 
-                fatal_msg.c_str()
+            // An exception here ended the mapper process (the executor's
+            // spin rethrows it). The mapper's own state still follows the
+            // command; the missing node is reported.
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "PowerlineMapperNode::plMapperCommandCallback(): %s service not available; the command did not reach it",
+                command_client->get_service_name()
             );
 
-            throw std::runtime_error(fatal_msg);
+            return;
 
         }
 
@@ -659,11 +690,13 @@ void PowerlineMapperNode::plMapperCommandCallback(
         pl_mapper_state_ = pl_mapper_state_idle;
         response->pl_mapper_ack = iii_drone_interfaces::srv::PLMapperCommand::Response::PL_MAPPER_ACK_SUCCESS;
 
+        last_measurement_ns_ = 0;
         publishPowerline(
             Powerline(
                 configurator_->GetConfiguration("powerline"),
                 tf_buffer_
-            )
+            ),
+            EstimateForState(pl_mapper_state_idle)
         );
 
     } else if (request->pl_mapper_cmd.command == iii_drone_interfaces::msg::PLMapperCommand::PL_MAPPER_CMD_PAUSE) {
@@ -710,11 +743,15 @@ void PowerlineMapperNode::plMapperCommandCallback(
 
     }
 
-    if (request->pl_mapper_cmd.reset || (previous_state == pl_mapper_state_idle && pl_mapper_state_ == pl_mapper_state_running)) {
+    if (ResetOnCommand(
+            request->pl_mapper_cmd.reset,
+            ToMapperState(previous_state),
+            ToMapperState(pl_mapper_state_))) {
 
         RCLCPP_DEBUG(this->get_logger(), "PowerlineMapperNode::plMapperCommandCallback(): Resetting PL mapper");
 
         powerline_->Reset();
+        last_measurement_ns_ = 0;
 
     }
 
@@ -773,7 +810,9 @@ void PowerlineMapperNode::predictCallback() {
 
     }
 
-    publishPowerline(*powerline_);
+    const uint8_t estimate = EstimateForState(pl_mapper_state);
+
+    publishPowerline(*powerline_, estimate);
 
 }
 
@@ -803,22 +842,27 @@ void PowerlineMapperNode::mmWaveCallback(const sensor_msgs::msg::PointCloud2::Sh
 
     int n_skipped = 0;
 
+    const BodyExclusionFilter & body_filter = currentBodyFilter();
+
     // Points in the radar frame (the normal case) need no TF per point: the
     // field-of-view check is in that frame, and radar->drone is the static
-    // mount cached at activation (drone_from_mmwave_).
+    // mount cached at activation (drone_from_mmwave_). Returns from the
+    // aircraft itself (body_exclusion_boxes, drone frame) are dropped there.
     const auto powerline_configuration = configurator_->GetConfiguration("powerline");
     if (msg->header.frame_id == configurator_->GetParameter("/tf/mmwave_frame_id").as_string()) {
-        const float min_point_dist = powerline_configuration->GetParameter("/perception/pl_mapper/min_point_dist").as_double();
-        const float max_point_dist = powerline_configuration->GetParameter("/perception/pl_mapper/max_point_dist").as_double();
-        const float view_cone_slope = powerline_configuration->GetParameter("/perception/pl_mapper/view_cone_slope").as_double();
-        for (const point_t & point : pcl_points) {
-            if (!SingleLine::IsInFOV(point, min_point_dist, max_point_dist, view_cone_slope)) {
-                n_skipped++;
-                continue;
-            }
-            const tf2::Vector3 in_drone = drone_from_mmwave_ * tf2::Vector3(point.x(), point.y(), point.z());
-            transformed_points.push_back(point_t(in_drone.x(), in_drone.y(), in_drone.z()));
-        }
+        const RadarScanFilterParameters filter_parameters{
+            static_cast<float>(powerline_configuration->GetParameter("/perception/pl_mapper/min_point_dist").as_double()),
+            static_cast<float>(powerline_configuration->GetParameter("/perception/pl_mapper/max_point_dist").as_double()),
+            static_cast<float>(powerline_configuration->GetParameter("/perception/pl_mapper/view_cone_slope").as_double())
+        };
+        RadarScanFilterResult filtered = FilterRadarScan(
+            pcl_points,
+            drone_from_mmwave_,
+            filter_parameters,
+            body_filter
+        );
+        n_skipped += filtered.out_of_fov + filtered.body;
+        transformed_points = std::move(filtered.kept);
         pcl_points.clear();
     }
 
@@ -859,11 +903,18 @@ void PowerlineMapperNode::mmWaveCallback(const sensor_msgs::msg::PointCloud2::Sh
 
         point_t transformed_point = pointFromPointMsg(pt.point);
 
+        if (body_filter.Excludes(transformed_point)) {
+            n_skipped++;
+            continue;
+        }
+
         transformed_points.push_back(transformed_point);
 
     }   
 
     projected_points = powerline_->UpdateLines(transformed_points);
+
+    last_measurement_ns_ = rclcpp::Time(msg->header.stamp).nanoseconds();
 
     // RCLCPP_INFO(this->get_logger(), "PowerlineMapperNode::mmWaveCallback(): Skipped %d points", n_skipped);
 
@@ -906,9 +957,69 @@ void PowerlineMapperNode::plDirectionCallback(const geometry_msgs::msg::Quaterni
     powerline_->UpdateDirection(quat);
 }
 
-void PowerlineMapperNode::publishPowerline(const Powerline & powerline) const {
+iii_drone::perception::MapperState PowerlineMapperNode::ToMapperState(pl_mapper_state_t state) {
+
+    switch (state) {
+        case pl_mapper_state_running: return MapperState::running;
+        case pl_mapper_state_paused: return MapperState::paused;
+        case pl_mapper_state_frozen: return MapperState::frozen;
+        case pl_mapper_state_idle:
+        default: return MapperState::idle;
+    }
+
+}
+
+uint8_t PowerlineMapperNode::EstimateForState(pl_mapper_state_t state) const {
+
+    return PowerlineEstimate(
+        ToMapperState(state),
+        last_measurement_ns_,
+        this->now().nanoseconds(),
+        kMeasurementFreshFor
+    );
+
+}
+
+const iii_drone::perception::BodyExclusionFilter & PowerlineMapperNode::currentBodyFilter() {
+
+    // A runtime change of the boxes applies from the next scan; a malformed
+    // value keeps the boxes in use (the configure step refuses one).
+    const std::vector<double> boxes =
+        configurator_->GetParameter("/perception/pl_mapper/body_exclusion_boxes").as_double_array();
+
+    if (boxes != body_filter_source_) {
+        // iii-parameter-cache: /perception/pl_mapper/body_exclusion_boxes rebuilt on change by currentBodyFilter
+        body_filter_source_ = boxes;
+        std::string error;
+        if (const auto filter = BodyExclusionFilter::FromFlat(boxes, error)) {
+            body_filter_ = *filter;
+            RCLCPP_INFO(
+                this->get_logger(),
+                "PowerlineMapperNode: %zu body exclusion box(es) in the drone frame",
+                body_filter_.boxes().size()
+            );
+        } else {
+            RCLCPP_ERROR(
+                this->get_logger(),
+                "PowerlineMapperNode: /perception/pl_mapper/body_exclusion_boxes is invalid (%s); keeping the previous %zu box(es)",
+                error.c_str(),
+                body_filter_.boxes().size()
+            );
+        }
+    }
+
+    return body_filter_;
+
+}
+
+void PowerlineMapperNode::publishPowerline(const Powerline & powerline, uint8_t estimate) const {
 
     auto msg = powerline.ToAdapter(true).ToMsg();
+    msg.estimate = estimate;
+    const int64_t last_measurement_ns = last_measurement_ns_;
+    if (last_measurement_ns > 0) {
+        msg.last_measurement_stamp = rclcpp::Time(last_measurement_ns, RCL_ROS_TIME);
+    }
 
     iii_drone::adapters::PointCloudAdapter pcl_adapter = powerline.ToPointCloudAdapter(true);
 

@@ -89,6 +89,8 @@ set(III_DRONE_LIBRARY_HEADERS
 
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/single_line.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/powerline.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/body_exclusion_filter.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/powerline_estimate.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/powerline_direction.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/hough_transformer.hpp"
 
@@ -160,6 +162,7 @@ set(III_DRONE_LIBRARY_SOURCES
 
   "${PROJECT_SOURCE_DIR}/src/perception/single_line.cpp"
   "${PROJECT_SOURCE_DIR}/src/perception/powerline.cpp"
+  "${PROJECT_SOURCE_DIR}/src/perception/body_exclusion_filter.cpp"
   "${PROJECT_SOURCE_DIR}/src/perception/powerline_direction.cpp"
   "${PROJECT_SOURCE_DIR}/src/perception/hough_transformer.cpp"
 
@@ -558,6 +561,10 @@ if (BUILD_TESTING)
     test/perception/powerline_association_test.cpp
   )
 
+  iii_drone_core_add_isolated_gtest(iii_drone_core_body_exclusion_filter_test
+    test/perception/body_exclusion_filter_test.cpp
+  )
+
   if(TARGET iii_drone_core_callback_lifetime_test)
     target_include_directories(iii_drone_core_callback_lifetime_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
   endif()
@@ -744,6 +751,11 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_powerline_association_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_powerline_association_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_powerline_association_test ${dependencies})
+  endif()
+  if(TARGET iii_drone_core_body_exclusion_filter_test)
+    target_include_directories(iii_drone_core_body_exclusion_filter_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_body_exclusion_filter_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_body_exclusion_filter_test ${dependencies})
   endif()
 
 endif()

@@ -65,6 +65,8 @@
 #include <iii_drone_core/utils/atomic.hpp>
 
 #include <iii_drone_core/perception/powerline.hpp>
+#include <iii_drone_core/perception/body_exclusion_filter.hpp>
+#include <iii_drone_core/perception/powerline_estimate.hpp>
 
 #include <iii_drone_core/adapters/powerline_adapter.hpp>
 #include <iii_drone_core/adapters/single_line_adapter.hpp>
@@ -323,7 +325,21 @@ private:
      * 
      * @return void
     */
-    void publishPowerline(const Powerline & powerline) const;
+    // The Powerline message's estimate for the lines a state publishes
+    // (PowerlineEstimate).
+    uint8_t EstimateForState(pl_mapper_state_t state) const;
+    static MapperState ToMapperState(pl_mapper_state_t state);
+
+    void publishPowerline(const Powerline & powerline, uint8_t estimate) const;
+
+    // Radar returns from the aircraft itself, dropped before the mapper:
+    // /perception/pl_mapper/body_exclusion_boxes, parsed when it changes.
+    BodyExclusionFilter body_filter_;
+    std::vector<double> body_filter_source_;
+    const BodyExclusionFilter & currentBodyFilter();
+
+    // Stamp of the last radar scan fused into the lines (0: none since reset).
+    std::atomic<int64_t> last_measurement_ns_{0};
 
     /**
      * @brief Publishes point cloud data on a given publisher
