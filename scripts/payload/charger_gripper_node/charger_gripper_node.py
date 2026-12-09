@@ -257,8 +257,6 @@ class ChargerGripperNode(Node):
             self.configurator.declare_parameter("/payload/charger_gripper/gripper_command_interface", rclpy.parameter.Parameter.Type.STRING)
             self.configurator.declare_parameter("/payload/charger_gripper/gripper_open_command", rclpy.parameter.Parameter.Type.INTEGER)
             self.configurator.declare_parameter("/payload/charger_gripper/gripper_close_command", rclpy.parameter.Parameter.Type.INTEGER)
-            self.configurator.declare_parameter("/payload/charger_gripper/gripper_command_complete_poll_interval_ms", rclpy.parameter.Parameter.Type.INTEGER)
-            self.configurator.declare_parameter("/payload/charger_gripper/gripper_command_complete_timeout_ms", rclpy.parameter.Parameter.Type.INTEGER)
             self.configurator.declare_parameter("/payload/charger_gripper/charger_gripper_serial_port", rclpy.parameter.Parameter.Type.STRING)
             self.configurator.declare_parameter("/payload/charger_gripper/charger_gripper_serial_baudrate", rclpy.parameter.Parameter.Type.INTEGER)
             self.configurator.declare_parameter("/payload/charger_gripper/charger_gripper_serial_timeout", rclpy.parameter.Parameter.Type.DOUBLE)

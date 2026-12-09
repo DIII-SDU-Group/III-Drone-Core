@@ -533,11 +533,6 @@ namespace maneuver {
         rclcpp_lifecycle::LifecyclePublisher<iii_drone_interfaces::msg::StringStamped>::SharedPtr reference_callback_provider_publisher_;
 
         /**
-         * @brief Reference callback provider publish timer.
-         */
-        rclcpp::TimerBase::SharedPtr reference_callback_provider_publish_timer_;
-
-        /**
          * @brief The counter for the number of iterations without a maneuver before the scheduler goes from hovering to idle.
          */
         iii_drone::utils::Atomic<int> no_maneuver_idle_cnt_ = -1;

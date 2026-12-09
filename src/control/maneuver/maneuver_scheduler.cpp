@@ -195,19 +195,6 @@ void ManeuverScheduler::Start() {
 
     maneuver_execution_timer_->cancel();
 
-    // reference_callback_provider_publish_timer_ = node_->create_wall_timer(
-    //     std::chrono::milliseconds(configuration_->GetParameter("/control/maneuver_controller/reference_callback_provider_publish_period_ms").as_int()),
-    //     [this]() -> void {
-
-    //         std_msgs::msg::String msg;
-
-    //         msg.data = reference_callback_struct_->reference_provider_name;
-
-    //         reference_callback_provider_publisher_->publish(msg);
-
-    //     }
-    // );
-
     get_reference_service_ = node_->create_service<iii_drone_interfaces::srv::GetReference>(
         "get_reference",
         callback_lifetime_.Guard<
@@ -367,10 +354,6 @@ void ManeuverScheduler::Stop() {
     maneuver_publish_timer_->cancel();
     maneuver_publish_timer_.reset();
     maneuver_publish_timer_ = nullptr;
-
-    // reference_callback_provider_publish_timer_->cancel();
-    // reference_callback_provider_publish_timer_.reset();
-    // reference_callback_provider_publish_timer_ = nullptr;
 
     maneuver_queue_.reset();
     maneuver_queue_ = nullptr;

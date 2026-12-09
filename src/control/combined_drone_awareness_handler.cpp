@@ -1908,18 +1908,6 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
     adapter.on_cable_id() = -1;
     has_found_initial_location_ = false;
 
-    // // Throw error if no location found
-    // std::string error_message = "CombinedDroneAwarenessHandler::updateDroneLocation(): Could not determine drone location.";
-
-    // if (configuration_->GetParameter("/control/maneuver_controller/fail_on_unable_to_locate").as_bool()) {
-    //     RCLCPP_FATAL(node_->get_logger(), error_message.c_str());
-    //     throw std::runtime_error(error_message);
-    // } else {
-    //     RCLCPP_ERROR(node_->get_logger(), error_message.c_str());
-    //     adapter.drone_location() = DRONE_LOCATION_UNKNOWN;
-    //     adapter.on_cable_id() = -1;
-    // }
-
 }
 
 void CombinedDroneAwarenessHandler::publishMembers() {

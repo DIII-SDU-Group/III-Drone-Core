@@ -23,7 +23,6 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/perception/hough_transformer/canny_low_threshold", int_t);
     configurator.DeclareParameter("/perception/hough_transformer/canny_ratio", int_t);
     configurator.DeclareParameter("/perception/hough_transformer/canny_kernel_size", int_t);
-    configurator.DeclareParameter("/perception/hough_transformer/n_lines_include", int_t);
     configurator.DeclareParameter("/perception/hough_transformer/image_transport", string_t);
     configurator.DeclareParameter("/tf/drone_frame_id", string_t);
     configurator.DeclareParameter("/tf/world_frame_id", string_t);
