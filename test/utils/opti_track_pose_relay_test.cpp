@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -56,7 +58,16 @@ void expectNear(const Quaternion & actual, const Quaternion & expected, double t
 PoseRelayParameters validParameters() {
     PoseRelayParameters parameters;
     parameters.rigid_body_id = 7;
+    parameters.calibration_file = "/home/iii/.config/iii_drone/opti_track/calibration.yaml";
     return parameters;
+}
+
+EnvironmentLookup environment(std::map<std::string, std::string> values) {
+    auto shared = std::make_shared<std::map<std::string, std::string>>(std::move(values));
+    return [shared](const char * name) -> const char * {
+        const auto found = shared->find(name);
+        return found == shared->end() ? nullptr : found->second.c_str();
+    };
 }
 
 bool mentions(const std::vector<std::string> & errors, const std::string & text) {
@@ -82,14 +93,92 @@ TEST(PoseRelayParameters, DefaultsAreValidOnceTheRigidBodyIsSet) {
 }
 
 TEST(PoseRelayParameters, UnsetRigidBodyIdIsReported) {
-    const auto errors = ValidatePoseRelayParameters(PoseRelayParameters());
+    PoseRelayParameters parameters = validParameters();
+    parameters.rigid_body_id = -1;
+    const auto errors = ValidatePoseRelayParameters(parameters);
     ASSERT_EQ(errors.size(), 1u);
-    EXPECT_NE(errors[0].find("/opti_track/pose_relay/rigid_body_id is not configured"), std::string::npos)
+    EXPECT_NE(errors[0].find("III_OPTI_TRACK_RIGID_BODY_ID is not configured"), std::string::npos)
+        << errors[0];
+    EXPECT_NE(errors[0].find("--opti-track-rigid-body-id"), std::string::npos) << errors[0];
+}
+
+TEST(PoseRelayParameters, TheCalibrationFileMustBeAnAbsolutePath) {
+    PoseRelayParameters parameters = validParameters();
+    parameters.calibration_file = "calibration.yaml";
+    const auto errors = ValidatePoseRelayParameters(parameters);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_NE(errors[0].find("III_OPTI_TRACK_CALIBRATION_FILE must be an absolute path"), std::string::npos)
         << errors[0];
 }
 
+TEST(PoseRelayConfiguration, SettingsComeFromTheEnvironment) {
+    const auto configuration = ReadPoseRelayConfiguration(environment({
+        {"III_OPTI_TRACK_RIGID_BODY_ID", "10"},
+        {"III_OPTI_TRACK_LAB_ROS_DOMAIN_ID", "3"},
+        {"III_OPTI_TRACK_OUTPUT_RATE_HZ", "40"},
+        {"III_OPTI_TRACK_STALE_TIMEOUT_S", " 0.2 "},
+        {"III_OPTI_TRACK_POSITION_VARIANCE_M2", "0.0002"},
+        {"III_OPTI_TRACK_ORIENTATION_VARIANCE_RAD2", "0.0005"},
+        {"III_OPTI_TRACK_SEND_ORIGIN", "false"},
+        {"III_OPTI_TRACK_ORIGIN_LATITUDE_DEG", "55.0"},
+        {"III_OPTI_TRACK_ORIGIN_LONGITUDE_DEG", "10.0"},
+        {"III_OPTI_TRACK_CALIBRATION_FILE", "/tmp/rehearsal/calibration.yaml"},
+        {"CONFIG_BASE_DIR", "/home/iii/.config/iii_drone"},
+    }));
+    EXPECT_TRUE(configuration.errors.empty());
+    const auto & parameters = configuration.parameters;
+    EXPECT_EQ(parameters.rigid_body_id, 10);
+    EXPECT_EQ(parameters.lab_ros_domain_id, 3);
+    EXPECT_DOUBLE_EQ(parameters.output_rate_hz, 40.0);
+    EXPECT_DOUBLE_EQ(parameters.stale_timeout_s, 0.2);
+    EXPECT_DOUBLE_EQ(parameters.position_variance_m2, 0.0002);
+    EXPECT_DOUBLE_EQ(parameters.orientation_variance_rad2, 0.0005);
+    EXPECT_FALSE(parameters.send_origin);
+    EXPECT_DOUBLE_EQ(parameters.origin_latitude_deg, 55.0);
+    EXPECT_DOUBLE_EQ(parameters.origin_longitude_deg, 10.0);
+    EXPECT_EQ(parameters.calibration_file, "/tmp/rehearsal/calibration.yaml");
+}
+
+TEST(PoseRelayConfiguration, UnsetVariablesKeepTheDefaultsAndTheFileIsUnderConfigBaseDir) {
+    const auto configuration = ReadPoseRelayConfiguration(environment({
+        {"III_OPTI_TRACK_RIGID_BODY_ID", "10"},
+        {"III_OPTI_TRACK_OUTPUT_RATE_HZ", ""},
+        {"CONFIG_BASE_DIR", "/home/iii/.config/iii_drone/"},
+    }));
+    EXPECT_TRUE(configuration.errors.empty());
+    const PoseRelayParameters defaults;
+    EXPECT_DOUBLE_EQ(configuration.parameters.output_rate_hz, defaults.output_rate_hz);
+    EXPECT_TRUE(configuration.parameters.send_origin);
+    EXPECT_EQ(configuration.parameters.calibration_file,
+        "/home/iii/.config/iii_drone/opti_track/calibration.yaml");
+    EXPECT_EQ(DefaultCalibrationFile(environment({{"HOME", "/home/iii"}})),
+        "/home/iii/.config/opti_track/calibration.yaml");
+}
+
+TEST(PoseRelayConfiguration, NoRigidBodyIdIsAnError) {
+    const auto configuration = ReadPoseRelayConfiguration(environment({{"HOME", "/home/iii"}}));
+    ASSERT_EQ(configuration.errors.size(), 1u);
+    EXPECT_NE(configuration.errors[0].find("III_OPTI_TRACK_RIGID_BODY_ID is not configured"), std::string::npos);
+}
+
+TEST(PoseRelayConfiguration, UnparsableValuesAreNamed) {
+    const auto configuration = ReadPoseRelayConfiguration(environment({
+        {"III_OPTI_TRACK_RIGID_BODY_ID", "ten"},
+        {"III_OPTI_TRACK_OUTPUT_RATE_HZ", "50 Hz"},
+        {"III_OPTI_TRACK_SEND_ORIGIN", "maybe"},
+        {"III_OPTI_TRACK_STALE_TIMEOUT_S", "nan"},
+        {"HOME", "/home/iii"},
+    }));
+    EXPECT_TRUE(mentions(configuration.errors, "III_OPTI_TRACK_RIGID_BODY_ID must be an integer, got 'ten'"));
+    EXPECT_TRUE(mentions(configuration.errors, "III_OPTI_TRACK_OUTPUT_RATE_HZ must be a number, got '50 Hz'"));
+    EXPECT_TRUE(mentions(configuration.errors, "III_OPTI_TRACK_SEND_ORIGIN must be true or false, got 'maybe'"));
+    EXPECT_TRUE(mentions(configuration.errors, "III_OPTI_TRACK_STALE_TIMEOUT_S must be a number, got 'nan'"));
+    // The unparsable rigid-body ID keeps -1: not configured either.
+    EXPECT_TRUE(mentions(configuration.errors, "III_OPTI_TRACK_RIGID_BODY_ID is not configured"));
+}
+
 TEST(PoseRelayParameters, EveryInvalidValueIsNamed) {
-    PoseRelayParameters parameters;
+    PoseRelayParameters parameters = validParameters();
     parameters.rigid_body_id = -2;
     parameters.lab_ros_domain_id = 233;
     parameters.output_rate_hz = 0.0;
@@ -100,11 +189,12 @@ TEST(PoseRelayParameters, EveryInvalidValueIsNamed) {
     parameters.origin_longitude_deg = -180.5;
     const auto errors = ValidatePoseRelayParameters(parameters);
     EXPECT_EQ(errors.size(), 8u);
+    EXPECT_TRUE(mentions(errors, "III_OPTI_TRACK_RIGID_BODY_ID must be >= 0"));
     for (const std::string name : {
-            "rigid_body_id must be >= 0", "lab_ros_domain_id", "output_rate_hz", "stale_timeout_s",
+            "rigid_body_id", "lab_ros_domain_id", "output_rate_hz", "stale_timeout_s",
             "position_variance_m2", "orientation_variance_rad2", "origin_latitude_deg",
             "origin_longitude_deg"}) {
-        EXPECT_TRUE(mentions(errors, "/opti_track/pose_relay/" + name)) << name;
+        EXPECT_TRUE(mentions(errors, EnvironmentVariable(name))) << name;
     }
 }
 

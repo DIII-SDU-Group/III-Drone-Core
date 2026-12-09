@@ -11,11 +11,11 @@
 #include <sstream>
 
 #include <diagnostic_msgs/msg/key_value.hpp>
-#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 
 using namespace iii_drone::utils::opti_track_pose_relay_node;
 using namespace iii_drone::utils::opti_track_pose_relay;
 using namespace iii_drone::utils::opti_track_body_alignment;
+using namespace iii_drone::utils::opti_track_calibration_file;
 
 /*****************************************************************************/
 // Implementation
@@ -52,40 +52,6 @@ int64_t systemNowNs() {
     ).count();
 }
 
-template <typename T>
-const char * typeDescription();
-
-template <>
-const char * typeDescription<int64_t>() { return "an integer"; }
-
-template <>
-const char * typeDescription<double>() { return "a double (write 50.0, not 50)"; }
-
-template <>
-const char * typeDescription<bool>() { return "a boolean"; }
-
-template <typename T>
-T declareReadOnly(
-    rclcpp::Node & node,
-    const std::string & field,
-    const T & default_value,
-    const std::string & description,
-    std::vector<std::string> & errors
-) {
-    const std::string name = std::string(kParameterPrefix) + field;
-    rcl_interfaces::msg::ParameterDescriptor descriptor;
-    descriptor.description = description;
-    descriptor.read_only = true;
-    try {
-        return node.declare_parameter<T>(name, default_value, descriptor);
-    } catch (const rclcpp::exceptions::InvalidParameterTypeException & error) {
-        errors.push_back(name + " must be " + typeDescription<T>() + ": " + error.what());
-    } catch (const rclcpp::ParameterTypeException & error) {
-        errors.push_back(name + " must be " + typeDescription<T>() + ": " + error.what());
-    }
-    return default_value;
-}
-
 std::string joined(const std::vector<std::string> & errors) {
     std::string message;
     for (const auto & error : errors) {
@@ -111,42 +77,6 @@ diagnostic_msgs::msg::KeyValue keyValue(const std::string & key, const std::stri
 }
 
 }  // namespace
-
-PoseRelayParameters iii_drone::utils::opti_track_pose_relay_node::DeclarePoseRelayParameters(
-    rclcpp::Node & node,
-    std::vector<std::string> & errors
-) {
-    const PoseRelayParameters defaults;
-    PoseRelayParameters parameters;
-    parameters.rigid_body_id = declareReadOnly<int64_t>(node, "rigid_body_id", defaults.rigid_body_id,
-        "Motive rigid-body ID; the lab gateway publishes /body_splitter/body_<id>/pose. -1 is unset.", errors);
-    parameters.lab_ros_domain_id = declareReadOnly<int64_t>(node, "lab_ros_domain_id", defaults.lab_ros_domain_id,
-        "ROS domain of the lab gateway, [0, 232].", errors);
-    parameters.output_rate_hz = declareReadOnly<double>(node, "output_rate_hz", defaults.output_rate_hz,
-        "Upper bound of the rate poses are forwarded to PX4 at [Hz], [1, 200].", errors);
-    parameters.stale_timeout_s = declareReadOnly<double>(node, "stale_timeout_s", defaults.stale_timeout_s,
-        "A pose that arrived longer ago is never forwarded [s], (0, 1].", errors);
-    parameters.position_variance_m2 = declareReadOnly<double>(node, "position_variance_m2",
-        defaults.position_variance_m2, "Variance reported for each position axis [m^2], (0, 1].", errors);
-    parameters.orientation_variance_rad2 = declareReadOnly<double>(node, "orientation_variance_rad2",
-        defaults.orientation_variance_rad2, "Variance reported for each orientation axis [rad^2], (0, 1].", errors);
-    parameters.send_origin = declareReadOnly<bool>(node, "send_origin", defaults.send_origin,
-        "Send PX4 the EKF global origin while it has none (disarmed, vision position fusion intended).", errors);
-    parameters.origin_latitude_deg = declareReadOnly<double>(node, "origin_latitude_deg",
-        defaults.origin_latitude_deg, "EKF global origin latitude [deg].", errors);
-    parameters.origin_longitude_deg = declareReadOnly<double>(node, "origin_longitude_deg",
-        defaults.origin_longitude_deg, "EKF global origin longitude [deg].", errors);
-    parameters.body_alignment_roll_deg = declareReadOnly<double>(node, "body_alignment_roll_deg",
-        defaults.body_alignment_roll_deg,
-        "Rotation from the rigid body's axes to the flight controller's, roll (Z-Y-X) [deg], [-180, 180].", errors);
-    parameters.body_alignment_pitch_deg = declareReadOnly<double>(node, "body_alignment_pitch_deg",
-        defaults.body_alignment_pitch_deg,
-        "Rotation from the rigid body's axes to the flight controller's, pitch (Z-Y-X) [deg], [-90, 90].", errors);
-    parameters.body_alignment_yaw_deg = declareReadOnly<double>(node, "body_alignment_yaw_deg",
-        defaults.body_alignment_yaw_deg,
-        "Rotation from the rigid body's axes to the flight controller's, yaw (Z-Y-X) [deg], [-180, 180].", errors);
-    return parameters;
-}
 
 px4_msgs::msg::VehicleOdometry iii_drone::utils::opti_track_pose_relay_node::MakeVisualOdometry(
     const NedPose & pose,
@@ -204,7 +134,7 @@ diagnostic_msgs::msg::DiagnosticStatus iii_drone::utils::opti_track_pose_relay_n
     const HealthReport & report,
     bool origin_sent,
     int64_t rigid_body_id,
-    const BodyAlignment & alignment
+    const RelayCalibrationState & calibration
 ) {
     diagnostic_msgs::msg::DiagnosticStatus status;
     switch (report.level) {
@@ -219,8 +149,19 @@ diagnostic_msgs::msg::DiagnosticStatus iii_drone::utils::opti_track_pose_relay_n
             break;
     }
     status.name = kHealthName;
-    status.message = report.message;
+    if (!calibration.calibrated) {
+        // Nothing reaches PX4 without a calibration, however good the stream.
+        status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+        status.message = "not calibrated: " + calibration.reason + "; pose stream: " + report.message;
+    } else if (report.forwarding) {
+        status.message = "forwarding: " + report.message;
+    } else {
+        status.message = report.message;
+    }
     status.hardware_id = "optitrack_rigid_body_" + std::to_string(rigid_body_id);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const BodyAlignment applied = calibration.calibrated ? calibration.calibration.alignment
+                                                         : BodyAlignment{nan, nan, nan};
     status.values = {
         keyValue("input_rate_hz", formatNumber(report.input_rate_hz)),
         keyValue("output_rate_hz", formatNumber(report.output_rate_hz)),
@@ -231,14 +172,21 @@ diagnostic_msgs::msg::DiagnosticStatus iii_drone::utils::opti_track_pose_relay_n
         keyValue("origin_sent", origin_sent ? "true" : "false"),
         keyValue("rigid_body_id", std::to_string(rigid_body_id)),
         keyValue("rejected_samples", std::to_string(report.rejected_samples)),
-        keyValue("body_alignment_roll_deg", formatNumber(alignment.roll_deg)),
-        keyValue("body_alignment_pitch_deg", formatNumber(alignment.pitch_deg)),
-        keyValue("body_alignment_yaw_deg", formatNumber(alignment.yaw_deg)),
+        keyValue("forwarding", calibration.calibrated && report.forwarding ? "true" : "false"),
+        keyValue("calibrated", calibration.calibrated ? "true" : "false"),
+        keyValue("calibration_message", calibration.reason),
+        keyValue("calibration_file", calibration.file),
+        keyValue("calibrated_at", calibration.calibrated ? calibration.calibration.calibrated_at : ""),
+        keyValue("calibration_source", calibration.calibrated ? calibration.calibration.source : ""),
+        keyValue("body_alignment_roll_deg", formatNumber(applied.roll_deg)),
+        keyValue("body_alignment_pitch_deg", formatNumber(applied.pitch_deg)),
+        keyValue("body_alignment_yaw_deg", formatNumber(applied.yaw_deg)),
     };
     return status;
 }
 
 OptiTrackPoseRelayNode::OptiTrackPoseRelayNode(
+    const PoseRelayConfiguration & configuration,
     const std::string & node_name,
     const std::string & node_namespace,
     const rclcpp::NodeOptions & options
@@ -247,13 +195,13 @@ OptiTrackPoseRelayNode::OptiTrackPoseRelayNode(
         node_namespace,
         options
     ),
-    parameters_(DeclarePoseRelayParameters(*this, configuration_errors_)),
-    lab_topic_(LabPoseTopic(parameters_.rigid_body_id)) {
+    configuration_errors_(configuration.errors),
+    parameters_(configuration.parameters),
+    lab_topic_(LabPoseTopic(configuration.parameters.rigid_body_id)) {
 
-    for (const auto & error : ValidatePoseRelayParameters(parameters_)) {
-        configuration_errors_.push_back(error);
-    }
     configuration_error_ = joined(configuration_errors_);
+    calibration_.file = parameters_.calibration_file;
+    calibration_.reason = "the relay is not running";
 
     health_pub_ = this->create_publisher<diagnostic_msgs::msg::DiagnosticStatus>(
         kHealthTopic,
@@ -284,12 +232,19 @@ OptiTrackPoseRelayNode::OptiTrackPoseRelayNode(
             onCalibrationCancel(*response);
         }
     );
+    calibration_reload_srv_ = this->create_service<std_srvs::srv::Trigger>(
+        kCalibrationReloadService,
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+               std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+            onCalibrationReload(*response);
+        }
+    );
 
     // Exiting would only repeat the error on every supervised restart.
     if (!configuration_error_.empty()) {
         RCLCPP_ERROR(
             get_logger(),
-            "OptiTrackPoseRelayNode: not relaying, invalid configuration: %s",
+            "OptiTrackPoseRelayNode: not relaying, invalid settings: %s",
             configuration_error_.c_str()
         );
         publishCalibrationStatus();
@@ -317,13 +272,14 @@ const std::string & OptiTrackPoseRelayNode::configuration_error() const {
     return configuration_error_;
 }
 
+RelayCalibrationState OptiTrackPoseRelayNode::calibration_state() {
+    std::lock_guard<std::mutex> lock(relay_mutex_);
+    return calibration_;
+}
+
 void OptiTrackPoseRelayNode::startRelaying() {
 
-    setAlignment(BodyAlignment{
-        parameters_.body_alignment_roll_deg,
-        parameters_.body_alignment_pitch_deg,
-        parameters_.body_alignment_yaw_deg,
-    });
+    loadCalibration();
 
     gate_.emplace(parameters_.output_rate_hz, parameters_.stale_timeout_s);
     health_.emplace(parameters_.output_rate_hz, parameters_.stale_timeout_s, steadyNowNs());
@@ -416,13 +372,14 @@ void OptiTrackPoseRelayNode::startRelaying() {
 
     RCLCPP_INFO(
         get_logger(),
-        "OptiTrackPoseRelayNode: relaying rigid body %lld from %s (lab ROS domain %lld) to %s at up to %.1f Hz, stale after %.0f ms; EKF global origin %s",
+        "OptiTrackPoseRelayNode: relaying rigid body %lld from %s (lab ROS domain %lld) to %s at up to %.1f Hz, stale after %.0f ms, once calibrated (%s); EKF global origin %s",
         static_cast<long long>(parameters_.rigid_body_id),
         lab_topic_.c_str(),
         static_cast<long long>(parameters_.lab_ros_domain_id),
         kVisualOdometryTopic,
         parameters_.output_rate_hz,
         parameters_.stale_timeout_s * 1000.0,
+        parameters_.calibration_file.c_str(),
         parameters_.send_origin ? "sent at 0 m while PX4 has none or one at another altitude" : "not sent"
     );
 
@@ -556,6 +513,11 @@ void OptiTrackPoseRelayNode::onLabPose(const geometry_msgs::msg::PoseStamped & m
         );
     }
 
+    // Without a calibration the pose only feeds the health and a calibration
+    // session: PX4 gets nothing.
+    if (!calibration_.calibrated) {
+        return;
+    }
     const int64_t now_ns = steadyNowNs();
     if (!gate_->Offer(arrival_ns, now_ns)) {
         return;
@@ -579,8 +541,13 @@ void OptiTrackPoseRelayNode::onHealthTimer() {
     if (!configuration_error_.empty()) {
         HealthReport idle;
         idle.level = HealthLevel::ERROR;
-        idle.message = "not relaying, invalid configuration: " + configuration_error_;
-        health_pub_->publish(MakeHealthStatus(idle, false, parameters_.rigid_body_id));
+        idle.message = "not relaying, invalid settings: " + configuration_error_;
+        RelayCalibrationState none;
+        none.reason = "the relay is not running: invalid settings";
+        none.file = parameters_.calibration_file;
+        auto status = MakeHealthStatus(idle, false, parameters_.rigid_body_id, none);
+        status.message = idle.message;
+        health_pub_->publish(status);
         return;
     }
 
@@ -641,22 +608,27 @@ void OptiTrackPoseRelayNode::onHealthTimer() {
         fresh_pub_->publish(heartbeat);
     }
 
-    BodyAlignment applied;
+    RelayCalibrationState calibration;
     {
         std::lock_guard<std::mutex> lock(relay_mutex_);
-        applied = applied_alignment_;
+        calibration = calibration_;
     }
-    health_pub_->publish(MakeHealthStatus(report, origin_sender_->sent(), parameters_.rigid_body_id, applied));
+    health_pub_->publish(MakeHealthStatus(report, origin_sender_->sent(), parameters_.rigid_body_id, calibration));
 
 }
 
 diagnostic_msgs::msg::DiagnosticStatus iii_drone::utils::opti_track_pose_relay_node::MakeCalibrationStatus(
     const CalibrationSession & session,
     int64_t now_ns,
-    const BodyAlignment & applied
+    const RelayCalibrationState & calibration,
+    int64_t rigid_body_id,
+    bool result_saved
 ) {
 
     const auto precise = [](double value) {
+        if (std::isnan(value)) {
+            return std::string("nan");
+        }
         std::ostringstream stream;
         stream << std::fixed << std::setprecision(3) << value;
         return stream.str();
@@ -675,6 +647,7 @@ diagnostic_msgs::msg::DiagnosticStatus iii_drone::utils::opti_track_pose_relay_n
             break;
     }
     const CalibrationEstimate & estimate = session.estimate();
+    const BodyAlignment & applied = calibration.calibration.alignment;
     status.name = kCalibrationStatusName;
     status.message = session.message();
     status.values = {
@@ -698,21 +671,106 @@ diagnostic_msgs::msg::DiagnosticStatus iii_drone::utils::opti_track_pose_relay_n
         keyValue("result_roll_deg", precise(session.result().roll_deg)),
         keyValue("result_pitch_deg", precise(session.result().pitch_deg)),
         keyValue("result_yaw_deg", precise(session.result().yaw_deg)),
-        keyValue("applied_roll_deg", precise(applied.roll_deg)),
-        keyValue("applied_pitch_deg", precise(applied.pitch_deg)),
-        keyValue("applied_yaw_deg", precise(applied.yaw_deg)),
+        keyValue("result_saved", result_saved ? "true" : "false"),
+        keyValue("rigid_body_id", std::to_string(rigid_body_id)),
+        keyValue("calibration_file", calibration.file),
+        keyValue("calibrated", calibration.calibrated ? "true" : "false"),
+        keyValue("calibration_message", calibration.reason),
+        keyValue("calibrated_at", calibration.calibrated ? calibration.calibration.calibrated_at : ""),
+        keyValue("calibration_source", calibration.calibrated ? calibration.calibration.source : ""),
+        keyValue("applied_roll_deg", calibration.calibrated ? precise(applied.roll_deg) : "nan"),
+        keyValue("applied_pitch_deg", calibration.calibrated ? precise(applied.pitch_deg) : "nan"),
+        keyValue("applied_yaw_deg", calibration.calibrated ? precise(applied.yaw_deg) : "nan"),
     };
     return status;
 
 }
 
-void OptiTrackPoseRelayNode::setAlignment(const BodyAlignment & alignment) {
+RelayCalibrationState OptiTrackPoseRelayNode::loadCalibration() {
 
-    std::lock_guard<std::mutex> lock(relay_mutex_);
-    alignment_ = AlignmentQuaternion(alignment);
-    applied_alignment_ = alignment;
-    // A new reset counter makes EKF2 take the changed vision heading at once.
-    ++reset_counter_;
+    const CalibrationLoad load = LoadCalibration(parameters_.calibration_file, parameters_.rigid_body_id);
+    RelayCalibrationState state;
+    state.file = parameters_.calibration_file;
+    state.calibrated = load.calibrated;
+    state.reason = load.reason;
+    state.calibration = load.calibration;
+    state.from_backup = load.from_backup;
+
+    bool changed;
+    {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        const BodyAlignment & before = calibration_.calibration.alignment;
+        const BodyAlignment & after = state.calibration.alignment;
+        changed = state.calibrated && (!calibration_.calibrated || before.roll_deg != after.roll_deg ||
+            before.pitch_deg != after.pitch_deg || before.yaw_deg != after.yaw_deg);
+        if (state.calibrated) {
+            alignment_ = AlignmentQuaternion(after);
+        }
+        if (changed) {
+            // A new reset counter makes EKF2 take the changed vision heading at once.
+            ++reset_counter_;
+        }
+        if (state.calibrated && session_.state() == SessionState::SUCCEEDED &&
+            !state.calibration.session_id.empty() && state.calibration.session_id == session_.session_id()) {
+            saved_session_id_ = session_.session_id();
+        }
+        calibration_ = state;
+    }
+
+    if (!state.calibrated) {
+        RCLCPP_ERROR(
+            get_logger(),
+            "OptiTrackPoseRelayNode: not calibrated, forwarding nothing to PX4: %s",
+            state.reason.c_str()
+        );
+    } else {
+        const BodyAlignment & alignment = state.calibration.alignment;
+        if (state.from_backup) {
+            RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode: %s", state.reason.c_str());
+        }
+        RCLCPP_INFO(
+            get_logger(),
+            "OptiTrackPoseRelayNode: calibrated (%s, %s): roll %.2f, pitch %.2f, yaw %.2f deg%s",
+            state.calibration.source.empty() ? "unknown source" : state.calibration.source.c_str(),
+            state.calibration.calibrated_at.empty() ? "unknown time" : state.calibration.calibrated_at.c_str(),
+            alignment.roll_deg, alignment.pitch_deg, alignment.yaw_deg,
+            changed ? "; forwarding with it" : " (unchanged)"
+        );
+    }
+    return state;
+
+}
+
+void OptiTrackPoseRelayNode::onCalibrationReload(std_srvs::srv::Trigger::Response & response) {
+
+    std::string refusal;
+    {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        if (!configuration_error_.empty()) {
+            refusal = "the relay is not running: " + configuration_error_;
+        } else if (armed_) {
+            refusal = "the vehicle is armed; the relay keeps its calibration until it is disarmed";
+        }
+    }
+    if (!refusal.empty()) {
+        response.success = false;
+        response.message = refusal;
+        RCLCPP_WARN(get_logger(), "OptiTrackPoseRelayNode: calibration not reloaded: %s", refusal.c_str());
+        return;
+    }
+    const RelayCalibrationState state = loadCalibration();
+    response.success = state.calibrated;
+    if (state.calibrated) {
+        const BodyAlignment & alignment = state.calibration.alignment;
+        std::ostringstream message;
+        message << std::fixed << std::setprecision(2) << "forwarding with roll " << alignment.roll_deg
+                << ", pitch " << alignment.pitch_deg << ", yaw " << alignment.yaw_deg << " deg from "
+                << (state.from_backup ? state.file + kBackupSuffix : state.file);
+        response.message = message.str();
+    } else {
+        response.message = "not calibrated: " + state.reason;
+    }
+    publishCalibrationStatus();
 
 }
 
@@ -791,10 +849,10 @@ void OptiTrackPoseRelayNode::onCalibrationCancel(std_srvs::srv::Trigger::Respons
     bool cancelled;
     {
         std::lock_guard<std::mutex> lock(relay_mutex_);
-        cancelled = session_.Cancel(steadyNowNs(), "cancelled by the operator; the previous alignment stays applied");
+        cancelled = session_.Cancel(steadyNowNs(), "cancelled by the operator; the current calibration stays in use");
     }
     response.success = cancelled;
-    response.message = cancelled ? "calibration cancelled; the previous alignment stays applied"
+    response.message = cancelled ? "calibration cancelled; the current calibration stays in use"
                                  : "no calibration is running";
     if (cancelled) {
         endCollecting();
@@ -819,7 +877,7 @@ void OptiTrackPoseRelayNode::onCalibrationTimer() {
         std::lock_guard<std::mutex> lock(relay_mutex_);
         collecting = session_.collecting();
         if (collecting && armed_) {
-            session_.Abort(now_ns, "the vehicle was armed during the calibration; the previous alignment stays applied");
+            session_.Abort(now_ns, "the vehicle was armed during the calibration; the current calibration stays in use");
             collecting = false;
         } else if (collecting && now_ns - last_pose_ns_ > kCalibrationPoseTimeoutNs) {
             session_.Abort(now_ns, "OptiTrack lost the rigid body; keep the markers visible and start again");
@@ -853,12 +911,14 @@ void OptiTrackPoseRelayNode::onCalibrationTimer() {
             message = session_.message();
         }
         if (state == SessionState::SUCCEEDED) {
-            setAlignment(result);
+            // The Runtime API saves the result to the calibration file and
+            // then has the relay reload it: the relay forwards only what the
+            // file holds.
             endCollecting();
             RCLCPP_INFO(
                 get_logger(),
                 "OptiTrackPoseRelayNode: body-alignment calibration complete: roll %.2f, pitch %.2f, yaw %.2f deg "
-                "(residual %.2f deg, uncertainty %.2f deg, OptiTrack delay %.0f ms); applied",
+                "(residual %.2f deg, uncertainty %.2f deg, OptiTrack delay %.0f ms); used once it is saved",
                 result.roll_deg, result.pitch_deg, result.yaw_deg,
                 estimate.residual_deg, estimate.uncertainty_deg, estimate.lag_s * 1000.0
             );
@@ -888,7 +948,9 @@ void OptiTrackPoseRelayNode::publishCalibrationStatus() {
     diagnostic_msgs::msg::DiagnosticStatus status;
     {
         std::lock_guard<std::mutex> lock(relay_mutex_);
-        status = MakeCalibrationStatus(session_, steadyNowNs(), applied_alignment_);
+        const bool result_saved = session_.state() == SessionState::SUCCEEDED &&
+            !saved_session_id_.empty() && saved_session_id_ == session_.session_id();
+        status = MakeCalibrationStatus(session_, steadyNowNs(), calibration_, parameters_.rigid_body_id, result_saved);
     }
     calibration_pub_->publish(status);
 
