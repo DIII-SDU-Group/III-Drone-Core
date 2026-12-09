@@ -9600,3 +9600,289 @@ TEST(ManeuverSchedulerReferenceStream, OnlyAConsumerAppliedExactStreamResumes) {
     EXPECT_FALSE(changed([](auto & e) { e.request_identity = kRequestB; }));
     EXPECT_FALSE(changed([](auto & e) { e.request_identity.clear(); e.stream_request_identity.clear(); }));
 }
+
+// ---------------------------------------------------------------------------
+// Mission re-activation always starts fresh (field 2026-12-08, real profile).
+//
+// 15:13:34 Powerline Approach started. Its same-target hover owned the
+// terminal hold (request 5); the yaw alignment started from that hold
+// (request 6, callback provider "hover") was executing when the pilot switched
+// to Position at 15:14:17. Mission Exit released the consumer: Core retired
+// request 6's callback but kept the hold of request 5. Both in-air
+// re-activations (15:14:45, 15:15:02) queried that hold for adoption and were
+// rejected ("retained terminal callback is not current") until the vehicle
+// disarmed on the ground.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr char kFieldHoverRequest[] = "mri1-00000000000000050000000000000005-0000000000000005";
+constexpr char kFieldAlignRequest[] = "mri1-00000000000000050000000000000005-0000000000000006";
+constexpr char kFieldNextRunRequest[] = "mri1-00000000000000050000000000000005-0000000000000007";
+
+// The 15:14:17 state: the hold belongs to the hover, the executing successor
+// started from it streams it under its own request and execution.
+uint64_t holdWithExecutingSuccessor(
+    TerminalCompletionFixture & fixture,
+    const std::string & hover_request,
+    const std::string & successor_request
+) {
+    fixture.hover->AdoptTerminalHold(fixture.hold, hover_request);
+    fixture.scheduler.beginReferenceExecution(
+        "hover", successor_request, fixture.hold->lastCommand());
+    const auto execution = fixture.scheduler.current_reference_execution_id_.Load();
+    fixture.scheduler.reference_callback_struct_->set(
+        [&fixture](const iii_drone::control::State &) { return fixture.hold->lastCommand(); },
+        "hover", execution, successor_request);
+    iii_drone::control::maneuver::Maneuver executing(
+        iii_drone::control::maneuver::MANEUVER_TYPE_FLY_TO_POSITION, rclcpp_action::GoalUUID{});
+    executing.request_identity_ = successor_request;
+    executing.started_ = true;
+    fixture.scheduler.current_maneuver_ = executing;
+    return execution;
+}
+
+void endCurrentManeuver(TerminalCompletionFixture & fixture, bool success) {
+    iii_drone::control::maneuver::Maneuver ended = fixture.scheduler.current_maneuver_;
+    ended.Terminate(success);
+    fixture.scheduler.current_maneuver_ = ended;
+}
+
+}  // namespace
+
+TEST(MissionReactivation, PilotTakeoverReleaseRetiresTheHoldTheExecutingSuccessorWasStartedFrom) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("reactivation_field_1514_release");
+    fixture.observeSourceExternal();
+    holdWithExecutingSuccessor(fixture, kFieldHoverRequest, kFieldAlignRequest);
+
+    // Mission Exit (operator mode change, PX4 nav_state 4) while request 6 executes.
+    const auto response = releaseConsumer(fixture.scheduler, scopeOf(kFieldAlignRequest));
+    ASSERT_TRUE(response->accepted);
+    EXPECT_EQ(response->released_active_count, 1U);
+    EXPECT_EQ(response->retired_owner_count, 0U);
+
+    // Request 6 ends through its server (CONSUMER_RELEASED); the next tick
+    // retires its callback and the hold it was started from.
+    endCurrentManeuver(fixture, false);
+    EXPECT_TRUE(fixture.scheduler.retireReleasedConsumerOwner());
+    EXPECT_FALSE(fixture.hover->terminalHold());
+    EXPECT_FALSE(fixture.scheduler.reference_callback_struct_->snapshot().callback);
+    EXPECT_FALSE(fixture.scheduler.reference_stream_state_.valid);
+    // Before the fix: "retained terminal callback is not current".
+    EXPECT_EQ(fixture.query()->reason, "no retained terminal hold");
+    EXPECT_FALSE(fixture.scheduler.retireReleasedConsumerOwner());
+}
+
+TEST(MissionReactivation, ReleasedHoldLeftWithoutItsCallbackIsRetired) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("reactivation_hold_without_callback");
+    fixture.observeSourceExternal();
+    const auto execution =
+        holdWithExecutingSuccessor(fixture, kFieldHoverRequest, kFieldAlignRequest);
+    endCurrentManeuver(fixture, false);
+    // What the field Core kept after 15:14:17: the callback retired, the hold not.
+    fixture.scheduler.clearRetainedOwnerLocked(
+        "consumer_released", execution, kFieldAlignRequest);
+    ASSERT_TRUE(fixture.hover->terminalHold());
+    EXPECT_EQ(fixture.query()->reason, "retained terminal callback is not current");
+
+    // A later release of the same consumer (the next run's fresh start) retires it.
+    const auto response = releaseConsumer(fixture.scheduler, scopeOf(kFieldAlignRequest));
+    ASSERT_TRUE(response->accepted);
+    EXPECT_EQ(response->retired_owner_count, 1U);
+    EXPECT_FALSE(fixture.hover->terminalHold());
+    EXPECT_EQ(fixture.query()->reason, "no retained terminal hold");
+}
+
+TEST(MissionReactivation, ReleasedHoldStreamedByANewerRequestIsNotRetiredUnderIt) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("reactivation_hold_newer_binding");
+    fixture.observeSourceExternal();
+    holdWithExecutingSuccessor(fixture, kFieldHoverRequest, kFieldNextRunRequest);
+    endCurrentManeuver(fixture, false);
+    // Only requests up to 6 are released; request 7's live callback streams the hold.
+    const auto response = releaseConsumer(fixture.scheduler, scopeOf(kFieldAlignRequest));
+    ASSERT_TRUE(response->accepted);
+    EXPECT_EQ(response->retired_owner_count, 0U);
+    EXPECT_TRUE(fixture.hover->terminalHold());
+    EXPECT_TRUE(fixture.scheduler.reference_callback_struct_->snapshot().callback);
+}
+
+namespace {
+
+enum class EarlierRunEnd { PilotTakeover, Completion, Abort, Failure };
+enum class VehiclePlace { Airborne, Landed };
+
+const char * earlierRunEndLabel(EarlierRunEnd end) {
+    switch (end) {
+        case EarlierRunEnd::PilotTakeover: return "PilotTakeover";
+        case EarlierRunEnd::Completion: return "Completion";
+        case EarlierRunEnd::Abort: return "Abort";
+        case EarlierRunEnd::Failure: return "Failure";
+    }
+    return "Unknown";
+}
+
+// Core and a Mission reference client wired through the real services.
+struct FreshRunFixture {
+    explicit FreshRunFixture(const std::string & name)
+    : core(name + "_core"), consumer(name + "_consumer") {
+        producer = std::make_shared<rclcpp::Node>(name + "_services", "/control/maneuver_controller");
+        using Transfer = iii_drone_interfaces::srv::TerminalHoldTransfer;
+        using Release = iii_drone_interfaces::srv::ReleaseConsumerControl;
+        transfer_service = producer->create_service<Transfer>(
+            "terminal_hold_transfer",
+            [this](const std::shared_ptr<Transfer::Request> request,
+                std::shared_ptr<Transfer::Response> response) {
+                core.scheduler.terminalHoldTransfer(request, response);
+            });
+        release_service = producer->create_service<Release>(
+            "release_consumer_control",
+            [this](const std::shared_ptr<Release::Request> request,
+                std::shared_ptr<Release::Response> response) {
+                ++release_count;
+                last_release = *request;
+                core.scheduler.releaseConsumerControl(request, response);
+            });
+        consumer.executor.add_node(producer);
+        spinner = std::thread([this] { consumer.executor.spin(); });
+        for (int attempt = 0; attempt < 100 &&
+             (!consumer.client.release_consumer_control_client_->service_is_ready() ||
+              !consumer.client.terminal_hold_transfer_client_->service_is_ready()); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
+    ~FreshRunFixture() {
+        consumer.executor.cancel();
+        spinner.join();
+        consumer.executor.remove_node(producer);
+    }
+
+    TerminalCompletionFixture core;
+    ClientFixture consumer;
+    rclcpp::Node::SharedPtr producer;
+    rclcpp::Service<iii_drone_interfaces::srv::TerminalHoldTransfer>::SharedPtr transfer_service;
+    rclcpp::Service<iii_drone_interfaces::srv::ReleaseConsumerControl>::SharedPtr release_service;
+    std::atomic<int> release_count{0};
+    iii_drone_interfaces::srv::ReleaseConsumerControl::Request last_release;
+    std::thread spinner;
+};
+
+class FreshRunAfterEnd
+    : public ::testing::TestWithParam<std::tuple<EarlierRunEnd, VehiclePlace>> {};
+
+}  // namespace
+
+// Re-activation after every kind of end of the earlier run, airborne and
+// after landing: Core holds nothing of the earlier run, the new run hovers at
+// the measured state and nothing is adopted.
+TEST_P(FreshRunAfterEnd, NewRunStartsFromTheMeasuredStateWithNothingRetained) {
+    RclcppContext context;
+    const auto [end, place] = GetParam();
+    FreshRunFixture fixture(std::string("fresh_run_") + earlierRunEndLabel(end) +
+        (place == VehiclePlace::Airborne ? "_air" : "_landed"));
+    auto & core = fixture.core;
+    core.observeSourceExternal();
+    // Requests of this process, so the fresh start's release scope covers them.
+    const std::string hover_request =
+        iii_drone::control::maneuver::nextProcessManeuverRequestIdentity();
+    const std::string last_request =
+        iii_drone::control::maneuver::nextProcessManeuverRequestIdentity();
+
+    switch (end) {
+        case EarlierRunEnd::PilotTakeover:
+            // The 15:14 shape: Mission Exit while the successor executes.
+            holdWithExecutingSuccessor(core, hover_request, last_request);
+            ASSERT_TRUE(releaseConsumer(core.scheduler, scopeOf(last_request))->accepted);
+            endCurrentManeuver(core, false);
+            (void)core.scheduler.retireReleasedConsumerOwner();
+            break;
+        case EarlierRunEnd::Completion:
+            // A terminal mode completed: Core keeps its live hold.
+            core.hover->AdoptTerminalHold(core.hold, last_request);
+            core.finishWithoutSchedulerTick(
+                iii_drone::control::maneuver::MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION,
+                "cable_aware_fly_to_position", true, true, last_request);
+            ASSERT_TRUE(core.query()->accepted);
+            break;
+        case EarlierRunEnd::Abort:
+            // The run ended while a goal still executed from the hold.
+            holdWithExecutingSuccessor(core, hover_request, last_request);
+            break;
+        case EarlierRunEnd::Failure:
+            // The hold degraded and the mode failed.
+            core.hover->AdoptTerminalHold(core.hold, last_request);
+            core.finishWithoutSchedulerTick(
+                iii_drone::control::maneuver::MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION,
+                "cable_aware_fly_to_position", false, true, last_request);
+            core.hold->Fail("injected terminal failure");
+            break;
+    }
+    if (place == VehiclePlace::Landed) {
+        core.observeNavigation(3000000, 3000000,
+            px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LAND);
+        (void)core.scheduler.retireCompletedTerminalHoldAfterNativeHold();
+    }
+
+    // The consumer still carries the earlier run's command and a degraded hold.
+    auto & client = fixture.consumer.client;
+    client.reference_.Store(finiteReference(5.0, 1.0));
+    client.terminal_degraded_hold_ = true;
+    client.object_stop_failure_hold_ = true;
+    client.terminal_hold_continuity_required_ = true;
+    client.AcquireReferenceControl();
+    ASSERT_GT((client.reference_.Load().position()).norm(), 1.0)
+        << "a degraded hold keeps the earlier command until the fresh start";
+
+    const auto start = client.BeginFreshRun(250);
+    EXPECT_EQ(start, ManeuverReferenceClient::FreshRunStart::Clean);
+    EXPECT_GE(fixture.release_count.load(), 1);
+    EXPECT_EQ(fixture.last_release.reason,
+        iii_drone_interfaces::srv::ReleaseConsumerControl::Request::REASON_OTHER);
+    if (end == EarlierRunEnd::Abort) {
+        // The executing goal ends through its server; the next tick retires the rest.
+        endCurrentManeuver(core, false);
+        (void)core.scheduler.retireReleasedConsumerOwner();
+    }
+
+    EXPECT_FALSE(core.hover->terminalHold()) << earlierRunEndLabel(end);
+    EXPECT_EQ(core.query()->reason, "no retained terminal hold");
+    EXPECT_LT(client.reference_.Load().position().norm(), 1.0e-6)
+        << "the new run hovers at the measured state";
+    EXPECT_EQ(client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+    EXPECT_FALSE(client.terminal_degraded_hold_);
+    EXPECT_FALSE(client.object_stop_failure_hold_);
+    EXPECT_FALSE(client.terminalHoldContinuityRequired());
+    // Requests of the new run are outside the release.
+    const std::string next_run_request =
+        iii_drone::control::maneuver::nextProcessManeuverRequestIdentity();
+    EXPECT_FALSE(core.hover->consumerReleased(next_run_request));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    EveryEndAirborneAndLanded,
+    FreshRunAfterEnd,
+    ::testing::Combine(
+        ::testing::Values(EarlierRunEnd::PilotTakeover, EarlierRunEnd::Completion,
+                          EarlierRunEnd::Abort, EarlierRunEnd::Failure),
+        ::testing::Values(VehiclePlace::Airborne, VehiclePlace::Landed)),
+    [](const ::testing::TestParamInfo<FreshRunAfterEnd::ParamType> & info) {
+        return std::string(earlierRunEndLabel(std::get<0>(info.param))) +
+            (std::get<1>(info.param) == VehiclePlace::Airborne ? "Airborne" : "Landed");
+    });
+
+TEST(MissionReactivation, FreshStartFailsClosedWhenCoreCannotConfirmTheRelease) {
+    RclcppContext context;
+    ClientFixture fixture("fresh_run_core_unavailable");
+    (void)iii_drone::control::maneuver::nextProcessManeuverRequestIdentity();
+    fixture.client.reference_.Store(finiteReference(5.0, 1.0));
+    fixture.client.terminal_degraded_hold_ = true;
+    fixture.client.AcquireReferenceControl();
+    EXPECT_EQ(fixture.client.BeginFreshRun(20),
+        ManeuverReferenceClient::FreshRunStart::CoreUnavailable);
+    // Locally it already holds the measured state, never the earlier command.
+    EXPECT_LT(fixture.client.reference_.Load().position().norm(), 1.0e-6);
+    EXPECT_FALSE(fixture.client.terminal_degraded_hold_);
+}

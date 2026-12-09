@@ -2560,12 +2560,42 @@ bool ManeuverScheduler::retireReleasedConsumerOwner() {
     // retained successor state, if any, is retired on a later tick.
     if (maneuver.started() && !maneuver.terminated()) return false;
     const auto binding = reference_callback_struct_->snapshot();
+    const auto owner = hover->terminalHoldBinding();
+    // The Hover server's terminal hold can belong to an earlier request than
+    // the callback binding: a successor started from the hold streams it under
+    // its own request until it takes over (field 2026-12-08 15:14: the hold of
+    // a same-target hover stayed after Mission Exit ended the yaw alignment
+    // started from it, and rejected every later activation's QUERY until the
+    // vehicle disarmed on the ground). A released owner is retired either way.
+    const bool released_hold = owner.hold &&
+        isValidManeuverRequestIdentity(owner.request_identity) &&
+        scope.contains(owner.request_identity);
     if (!binding.callback || binding.execution_id == 0 ||
         !scope.contains(binding.request_identity) ||
         binding.execution_id != current_reference_execution_id_.Load() ||
-        !reference_callback_token_.master_has_token()) return false;
+        !reference_callback_token_.master_has_token()) {
+        // No released callback binding is left. A released hold without a
+        // live callback of a newer request still goes: nothing streams it, and
+        // a later goal must not be started from it.
+        const bool newer_binding = binding.callback &&
+            isValidManeuverRequestIdentity(binding.request_identity) &&
+            !scope.contains(binding.request_identity);
+        if (!released_hold || newer_binding) return false;
+        const std::string request_identity = owner.request_identity;
+        hover->ClearTerminalHold();
+        RCLCPP_INFO(node_->get_logger(),
+            "Consumer release: retired released terminal hold (request=%s) left without its callback",
+            request_identity.c_str());
+        auto event = iii_drone::diagnostics::HilTrace::event("retained_owner_retired_consumer_release");
+        event.text("request_identity", request_identity);
+        event.text("owner_type", "terminal_hold");
+        event.text("provider", binding.reference_provider_name);
+        event.text("stream_id", reference_stream_state_.stream_id);
+        event.number("execution_id", binding.execution_id);
+        event.commit();
+        return true;
+    }
 
-    const auto owner = hover->terminalHoldBinding();
     const auto object_entry = registered_maneuvers_.find(MANEUVER_TYPE_HOVER_BY_OBJECT);
     const auto fly_entry = registered_maneuvers_.find(MANEUVER_TYPE_FLY_TO_OBJECT);
     const bool terminal_owner = owner.hold &&
@@ -2584,6 +2614,13 @@ bool ManeuverScheduler::retireReleasedConsumerOwner() {
     } else if (object_owner) {
         std::static_pointer_cast<HoverByObjectManeuverServer>(object_entry->second)
             ->RetireTrackedSource(binding);
+    }
+    if (released_hold && !terminal_owner) {
+        // The binding's request was started from an earlier released hold.
+        RCLCPP_INFO(node_->get_logger(),
+            "Consumer release: retired released terminal hold (request=%s) under callback request %s",
+            owner.request_identity.c_str(), binding.request_identity.c_str());
+        hover->ClearTerminalHold();
     }
     const std::string stream_id = reference_stream_state_.stream_id;
     clearRetainedOwnerLocked("consumer_released", binding.execution_id,
@@ -2642,10 +2679,14 @@ void ManeuverScheduler::releaseConsumerControl(
         request->reason == Release::Request::REASON_OPERATOR_MODE_CHANGE ? "operator mode change" :
         request->reason == Release::Request::REASON_OPERATOR_STICK_OVERRIDE ? "operator stick override" :
         request->reason == Release::Request::REASON_FAILSAFE ? "failsafe" : "other";
+    // REASON_OTHER: a new mission run (or activation) releasing what earlier
+    // runs left, not a Mission Exit.
+    const char * release_label = request->reason == Release::Request::REASON_OTHER
+        ? "New run" : "Mission Exit";
     RCLCPP_INFO(node_->get_logger(),
-        "Mission Exit: consumer %s released control up to request %lu (%s, PX4 nav_state %u): "
+        "%s: consumer %s released control up to request %lu (%s, PX4 nav_state %u): "
         "%u queued cleared, %u executing released, %u retained owner retired",
-        scope.epoch.c_str(), static_cast<unsigned long>(scope.last_counter), reason_label,
+        release_label, scope.epoch.c_str(), static_cast<unsigned long>(scope.last_counter), reason_label,
         static_cast<unsigned>(request->px4_nav_state),
         response->cleared_queued_count, response->released_active_count,
         response->retired_owner_count);

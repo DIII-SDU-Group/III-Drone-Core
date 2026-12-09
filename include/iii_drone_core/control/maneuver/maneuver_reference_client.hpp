@@ -271,8 +271,31 @@ namespace maneuver {
         uint64_t AcquireReferenceControl();
 
         enum class TerminalHoldAdoption { NoOffer, Adopted, Failed };
-        /** Claim an exact live Core terminal generation before first setpoint. */
+        /**
+         * Claim an exact live Core terminal generation before first setpoint.
+         * Only a successor mode of the same mission run may adopt: a new run
+         * starts with BeginFreshRun() instead.
+         */
         TerminalHoldAdoption TryAdoptTerminalHold(int timeout_ms = 100);
+
+        enum class FreshRunStart { Clean, CoreUnavailable, CoreRefused };
+        /**
+         * A new mission run (or a standalone mode start) begins: nothing of an
+         * earlier run is resumed or adopted. Locally the client hovers at the
+         * measured state and drops every retained, degraded or stopped hold,
+         * pending goal hand-off and stream. Core is asked, and awaited within
+         * timeout_ms (at least half the reference stream timeout), to end
+         * every owner minted by this process so far (ReleaseConsumerControl,
+         * REASON_OTHER): queued and executing goals, terminal holds, object
+         * sessions and retained callbacks. Goals of the new run mint larger
+         * counters and are unaffected.
+         *
+         * @return Clean when Core confirmed the release or this process never
+         * issued a request; otherwise why Core could not confirm it.
+         */
+        FreshRunStart BeginFreshRun(int timeout_ms = 250);
+        /** BeginFreshRun()'s local part only: drop every hold, hover at the measured state. */
+        void ResetForFreshRun();
         /** Retain a completed opt-in maneuver stream instead of its nominal result. */
         enum class TerminalHoldRetention { NoOffer, Retained, Failed };
         TerminalHoldRetention RetainCompletedTerminalHold(

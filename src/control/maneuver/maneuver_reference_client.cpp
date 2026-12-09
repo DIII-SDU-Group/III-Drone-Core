@@ -1681,6 +1681,97 @@ bool ManeuverReferenceClient::ReleaseConsumerControl(uint8_t reason, uint8_t px4
     return true;
 }
 
+void ManeuverReferenceClient::ResetForFreshRun() {
+    {
+        std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
+        // Every hold of an earlier run is dropped before the hover reference
+        // is taken from the measured state: a degraded terminal or a failed
+        // object stop would otherwise keep the earlier run's finite command,
+        // although the pilot may have flown elsewhere since.
+        terminal_degraded_hold_ = false;
+        object_stop_failure_hold_ = false;
+        object_stop_.reset();
+        terminal_hold_continuity_required_ = false;
+        terminal_consumer_identity_.clear();
+        terminal_retention_failure_owner_ = 0;
+        terminal_retention_failure_request_.clear();
+        if (*stop_maneuver_timer_ != nullptr) {
+            (*stop_maneuver_timer_)->cancel();
+            stop_maneuver_timer_.Store(nullptr);
+        }
+        ++stop_maneuver_timer_generation_;
+        {
+            std::lock_guard<std::mutex> stream_lock(reference_stream_mutex_);
+            applied_terminal_stream_id_.clear();
+            applied_terminal_request_identity_.clear();
+            applied_terminal_stream_state_.reset();
+            applied_object_tracking_stream_id_.clear();
+            applied_object_tracking_request_identity_.clear();
+            applied_object_tracking_sequence_ = 0;
+            applied_object_tracking_state_ = 0;
+        }
+        // Hover from the measured state (no hold flag is left to keep an
+        // older command); drops the stream, its guard and any pending goal
+        // hand-off.
+        SetReferenceModeHover(true);
+        failed_attempts_ = 0;
+    }
+}
+
+ManeuverReferenceClient::FreshRunStart ManeuverReferenceClient::BeginFreshRun(int timeout_ms) {
+    ResetForFreshRun();
+
+    const ManeuverRequestScope scope = processManeuverRequestScope();
+    if (!scope.valid()) {
+        // This process never issued a maneuver request: Core holds nothing of it.
+        return FreshRunStart::Clean;
+    }
+    if (!release_consumer_control_client_ ||
+        !release_consumer_control_client_->service_is_ready()) {
+        RCLCPP_ERROR(logger_,
+            "ManeuverReferenceClient::BeginFreshRun(): Core release service unavailable; "
+            "cannot confirm that Core holds nothing of an earlier run");
+        return FreshRunStart::CoreUnavailable;
+    }
+    const int stream_timeout_ms = static_cast<int>(configuration_->GetParameter(
+        "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
+    timeout_ms = std::max(timeout_ms, stream_timeout_ms / 2);
+    auto request = std::make_shared<iii_drone_interfaces::srv::ReleaseConsumerControl::Request>();
+    request->producer_epoch = scope.epoch;
+    request->last_request_counter = scope.last_counter;
+    request->reason = iii_drone_interfaces::srv::ReleaseConsumerControl::Request::REASON_OTHER;
+    request->px4_nav_state = 0;
+    auto pending = release_consumer_control_client_->async_send_request(request);
+    if (pending.wait_for(std::chrono::milliseconds(std::max(1, timeout_ms))) !=
+        std::future_status::ready) {
+        release_consumer_control_client_->remove_pending_request(pending);
+        RCLCPP_ERROR(logger_,
+            "ManeuverReferenceClient::BeginFreshRun(): Core did not confirm releasing the earlier "
+            "run's maneuver owners within %d ms", timeout_ms);
+        return FreshRunStart::CoreUnavailable;
+    }
+    const auto response = pending.get();
+    if (!response || !response->accepted) {
+        RCLCPP_ERROR(logger_,
+            "ManeuverReferenceClient::BeginFreshRun(): Core refused releasing the earlier run's "
+            "maneuver owners: %s", response ? response->reason.c_str() : "no response");
+        return FreshRunStart::CoreRefused;
+    }
+    RCLCPP_INFO(logger_,
+        "ManeuverReferenceClient::BeginFreshRun(): fresh start; Core released the earlier run's "
+        "owners up to request %lu: %u queued cleared, %u executing released, %u retained owner retired",
+        static_cast<unsigned long>(scope.last_counter), response->cleared_queued_count,
+        response->released_active_count, response->retired_owner_count);
+    auto event = iii_drone::diagnostics::HilTrace::event("fresh_run_consumer_release");
+    event.text("producer_epoch", scope.epoch);
+    event.number("last_request_counter", scope.last_counter);
+    event.number("cleared_queued_count", response->cleared_queued_count);
+    event.number("released_active_count", response->released_active_count);
+    event.number("retired_owner_count", response->retired_owner_count);
+    event.commit();
+    return FreshRunStart::Clean;
+}
+
 bool ManeuverReferenceClient::hoverIfFailureEpochUnchanged(uint64_t observed_epoch) {
     std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
     if (maneuver_failure_epoch_ != observed_epoch) {
