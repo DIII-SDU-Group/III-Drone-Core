@@ -86,6 +86,7 @@ set(III_DRONE_LIBRARY_HEADERS
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/utils/runtime_profile.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/utils/opti_track_pose_relay.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/utils/opti_track_body_alignment.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/utils/opti_track_calibration_file.hpp"
 
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/single_line.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/perception/powerline.hpp"
@@ -159,6 +160,7 @@ set(III_DRONE_LIBRARY_SOURCES
   "${PROJECT_SOURCE_DIR}/src/utils/runtime_profile.cpp"
   "${PROJECT_SOURCE_DIR}/src/utils/opti_track_pose_relay.cpp"
   "${PROJECT_SOURCE_DIR}/src/utils/opti_track_body_alignment.cpp"
+  "${PROJECT_SOURCE_DIR}/src/utils/opti_track_calibration_file.cpp"
 
   "${PROJECT_SOURCE_DIR}/src/perception/single_line.cpp"
   "${PROJECT_SOURCE_DIR}/src/perception/powerline.cpp"
@@ -309,7 +311,7 @@ custom_cpp_target(drone_frame_broadcaster
   "${PROJECT_SOURCE_DIR}/src/utils/drone_frame_broadcaster_node/drone_frame_broadcaster_node.cpp"
 )
 
-# OptiTrack pose relay (opti_track profile):
+# OptiTrack pose relay (opti_track profile; a boot-level entity, settings from III_OPTI_TRACK_*):
 custom_cpp_target(opti_track_pose_relay
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/utils/opti_track_pose_relay_node/opti_track_pose_relay_node.hpp"
   "${PROJECT_SOURCE_DIR}/src/utils/opti_track_pose_relay_node/opti_track_pose_relay_node.cpp"
@@ -447,6 +449,7 @@ if (BUILD_TESTING)
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_opti_track_pose_relay_test
     test/utils/opti_track_pose_relay_test.cpp
+    test/utils/opti_track_calibration_file_test.cpp
     test/utils/opti_track_pose_relay_node_test.cpp
     src/utils/opti_track_pose_relay_node/opti_track_pose_relay_node.cpp
   )

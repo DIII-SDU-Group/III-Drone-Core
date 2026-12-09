@@ -21,7 +21,13 @@ int main(int argc, char * argv[]) {
 
     try {
 
-        auto node = std::make_shared<iii_drone::utils::opti_track_pose_relay_node::OptiTrackPoseRelayNode>();
+        // Host settings from the environment (III_OPTI_TRACK_*), never III
+        // managed parameters: the relay is a boot-level entity.
+        auto node = std::make_shared<iii_drone::utils::opti_track_pose_relay_node::OptiTrackPoseRelayNode>(
+            iii_drone::utils::opti_track_pose_relay::ReadPoseRelayConfiguration(
+                [](const char * name) -> const char * { return std::getenv(name); }
+            )
+        );
 
         rclcpp::executors::SingleThreadedExecutor executor;
         executor.add_node(node);

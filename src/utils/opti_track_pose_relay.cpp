@@ -5,7 +5,10 @@
 #include <iii_drone_core/utils/opti_track_pose_relay.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <sstream>
 
@@ -42,7 +45,7 @@ bool within(double value, double lower, double upper) {
 
 void requireWithin(
     std::vector<std::string> & errors,
-    const char * name,
+    const char * field,
     double value,
     double lower,
     double upper,
@@ -52,7 +55,7 @@ void requireWithin(
     const bool valid = within(value, lower, upper) && (lower_inclusive || value > lower);
     if (!valid) {
         errors.push_back(
-            std::string(kParameterPrefix) + name + " must be in " + (lower_inclusive ? "[" : "(") +
+            EnvironmentVariable(field) + " must be in " + (lower_inclusive ? "[" : "(") +
             number(lower) + ", " + number(upper) + "]" + unit + ", got " + number(value)
         );
     }
@@ -62,7 +65,126 @@ int64_t nanoseconds(double seconds) {
     return static_cast<int64_t>(std::llround(seconds * 1.0e9));
 }
 
+std::string trimmed(const char * value) {
+    std::string text(value);
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return "";
+    }
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+// The variable's text, or nothing when it is unset or empty.
+std::optional<std::string> lookupText(const EnvironmentLookup & lookup, const std::string & field) {
+    const std::string name = EnvironmentVariable(field);
+    const char * value = lookup(name.c_str());
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    std::string text = trimmed(value);
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    return text;
+}
+
+void readInteger(const EnvironmentLookup & lookup, const char * field, int64_t & target,
+                 std::vector<std::string> & errors) {
+    const auto text = lookupText(lookup, field);
+    if (!text) {
+        return;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long long value = std::strtoll(text->c_str(), &end, 10);
+    if (errno != 0 || end == text->c_str() || *end != '\0') {
+        errors.push_back(EnvironmentVariable(field) + " must be an integer, got '" + *text + "'");
+        return;
+    }
+    target = static_cast<int64_t>(value);
+}
+
+void readDouble(const EnvironmentLookup & lookup, const char * field, double & target,
+                std::vector<std::string> & errors) {
+    const auto text = lookupText(lookup, field);
+    if (!text) {
+        return;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const double value = std::strtod(text->c_str(), &end);
+    if (errno != 0 || end == text->c_str() || *end != '\0' || !std::isfinite(value)) {
+        errors.push_back(EnvironmentVariable(field) + " must be a number, got '" + *text + "'");
+        return;
+    }
+    target = value;
+}
+
+void readBool(const EnvironmentLookup & lookup, const char * field, bool & target,
+              std::vector<std::string> & errors) {
+    const auto text = lookupText(lookup, field);
+    if (!text) {
+        return;
+    }
+    std::string lower = *text;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower == "true" || lower == "1" || lower == "yes") {
+        target = true;
+    } else if (lower == "false" || lower == "0" || lower == "no") {
+        target = false;
+    } else {
+        errors.push_back(EnvironmentVariable(field) + " must be true or false, got '" + *text + "'");
+    }
+}
+
 }  // namespace
+
+std::string iii_drone::utils::opti_track_pose_relay::EnvironmentVariable(const std::string & field) {
+    std::string name = kEnvironmentPrefix;
+    for (const char c : field) {
+        name += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return name;
+}
+
+std::string iii_drone::utils::opti_track_pose_relay::DefaultCalibrationFile(const EnvironmentLookup & lookup) {
+    std::string base;
+    if (const char * config = lookup("CONFIG_BASE_DIR"); config != nullptr && *config != '\0') {
+        base = config;
+    } else if (const char * home = lookup("HOME"); home != nullptr && *home != '\0') {
+        base = std::string(home) + "/.config";
+    } else {
+        return "";
+    }
+    if (base.size() > 1 && base.back() == '/') {
+        base.pop_back();
+    }
+    return base + "/opti_track/calibration.yaml";
+}
+
+PoseRelayConfiguration iii_drone::utils::opti_track_pose_relay::ReadPoseRelayConfiguration(
+    const EnvironmentLookup & lookup
+) {
+    PoseRelayConfiguration configuration;
+    PoseRelayParameters & parameters = configuration.parameters;
+    std::vector<std::string> & errors = configuration.errors;
+    readInteger(lookup, "rigid_body_id", parameters.rigid_body_id, errors);
+    readInteger(lookup, "lab_ros_domain_id", parameters.lab_ros_domain_id, errors);
+    readDouble(lookup, "output_rate_hz", parameters.output_rate_hz, errors);
+    readDouble(lookup, "stale_timeout_s", parameters.stale_timeout_s, errors);
+    readDouble(lookup, "position_variance_m2", parameters.position_variance_m2, errors);
+    readDouble(lookup, "orientation_variance_rad2", parameters.orientation_variance_rad2, errors);
+    readBool(lookup, "send_origin", parameters.send_origin, errors);
+    readDouble(lookup, "origin_latitude_deg", parameters.origin_latitude_deg, errors);
+    readDouble(lookup, "origin_longitude_deg", parameters.origin_longitude_deg, errors);
+    parameters.calibration_file = lookupText(lookup, "calibration_file").value_or(DefaultCalibrationFile(lookup));
+    for (const auto & error : ValidatePoseRelayParameters(parameters)) {
+        errors.push_back(error);
+    }
+    return configuration;
+}
 
 std::vector<std::string> iii_drone::utils::opti_track_pose_relay::ValidatePoseRelayParameters(
     const PoseRelayParameters & parameters
@@ -71,18 +193,19 @@ std::vector<std::string> iii_drone::utils::opti_track_pose_relay::ValidatePoseRe
 
     if (parameters.rigid_body_id == -1) {
         errors.push_back(
-            std::string(kParameterPrefix) + "rigid_body_id is not configured (-1): set it to the "
-            "Motive rigid-body ID, whose pose the lab gateway publishes on /body_splitter/body_<id>/pose"
+            EnvironmentVariable("rigid_body_id") + " is not configured: provision the aircraft's Motive "
+            "rigid-body ID (iii host provision --profile opti_track --opti-track-rigid-body-id <id>), whose "
+            "pose the lab gateway publishes on /body_splitter/body_<id>/pose"
         );
     } else if (parameters.rigid_body_id < 0) {
         errors.push_back(
-            std::string(kParameterPrefix) + "rigid_body_id must be >= 0, got " +
+            EnvironmentVariable("rigid_body_id") + " must be >= 0, got " +
             std::to_string(parameters.rigid_body_id)
         );
     }
     if (parameters.lab_ros_domain_id < 0 || parameters.lab_ros_domain_id > kMaxRosDomainId) {
         errors.push_back(
-            std::string(kParameterPrefix) + "lab_ros_domain_id must be in [0, " +
+            EnvironmentVariable("lab_ros_domain_id") + " must be in [0, " +
             std::to_string(kMaxRosDomainId) + "], got " + std::to_string(parameters.lab_ros_domain_id)
         );
     }
@@ -98,12 +221,12 @@ std::vector<std::string> iii_drone::utils::opti_track_pose_relay::ValidatePoseRe
         -90.0, 90.0, true, " deg");
     requireWithin(errors, "origin_longitude_deg", parameters.origin_longitude_deg,
         -180.0, 180.0, true, " deg");
-    requireWithin(errors, "body_alignment_roll_deg", parameters.body_alignment_roll_deg,
-        -180.0, 180.0, true, " deg");
-    requireWithin(errors, "body_alignment_pitch_deg", parameters.body_alignment_pitch_deg,
-        -90.0, 90.0, true, " deg");
-    requireWithin(errors, "body_alignment_yaw_deg", parameters.body_alignment_yaw_deg,
-        -180.0, 180.0, true, " deg");
+    if (parameters.calibration_file.empty() || parameters.calibration_file.front() != '/') {
+        errors.push_back(
+            EnvironmentVariable("calibration_file") + " must be an absolute path, got '" +
+            parameters.calibration_file + "' (set it, or CONFIG_BASE_DIR or HOME)"
+        );
+    }
 
     return errors;
 }

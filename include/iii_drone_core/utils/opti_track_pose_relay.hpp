@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -26,7 +27,12 @@ namespace utils {
 namespace opti_track_pose_relay {
 
     /**
-     * @brief Relay configuration, ROS parameters /opti_track/pose_relay/<field>.
+     * @brief Relay settings. The relay is a boot-level entity of the runtime
+     * and uses no III managed parameters: its settings are host settings,
+     * read from the environment (III_OPTI_TRACK_<FIELD>, see
+     * ReadPoseRelayConfiguration), which the system daemon passes on from
+     * the host's /etc/iii/opti_track.env. The body alignment is not a
+     * setting: it is the calibration, read from calibration_file.
      */
     struct PoseRelayParameters {
         /** Motive rigid-body ID (Motive names the body by it); -1 is unset. */
@@ -47,21 +53,48 @@ namespace opti_track_pose_relay {
         double origin_latitude_deg = 55.3672;
         double origin_longitude_deg = 10.4310;
         /**
-         * Rotation from the rigid body's axes to the flight controller's
-         * (Z-Y-X Euler angles [deg]), from the body-alignment calibration;
-         * zero when the rigid body's axes are the flight controller's.
+         * The body-alignment calibration file (see
+         * opti_track_calibration_file.hpp). The relay forwards nothing to
+         * PX4 without a valid calibration of rigid_body_id in it.
          */
-        double body_alignment_roll_deg = 0.0;
-        double body_alignment_pitch_deg = 0.0;
-        double body_alignment_yaw_deg = 0.0;
+        std::string calibration_file;
     };
 
-    /** Prefix of the relay's ROS parameter names. */
-    constexpr const char * kParameterPrefix = "/opti_track/pose_relay/";
+    /** Prefix of the relay's environment variables: III_OPTI_TRACK_<FIELD in upper case>. */
+    constexpr const char * kEnvironmentPrefix = "III_OPTI_TRACK_";
+
+    /** The environment variable of a field, e.g. III_OPTI_TRACK_RIGID_BODY_ID for rigid_body_id. */
+    std::string EnvironmentVariable(const std::string & field);
+
+    /** Reads one environment variable; nullptr when it is unset. */
+    using EnvironmentLookup = std::function<const char *(const char *)>;
 
     /**
-     * @brief Every reason the parameters are invalid, naming the parameter;
-     * empty when they are valid.
+     * @brief The settings read, and every reason they are unusable.
+     */
+    struct PoseRelayConfiguration {
+        PoseRelayParameters parameters;
+        /** Unparsable values and ValidatePoseRelayParameters; empty when the relay can run. */
+        std::vector<std::string> errors;
+    };
+
+    /**
+     * @brief The calibration file when III_OPTI_TRACK_CALIBRATION_FILE is
+     * unset: $CONFIG_BASE_DIR/opti_track/calibration.yaml, with
+     * CONFIG_BASE_DIR defaulting to $HOME/.config.
+     */
+    std::string DefaultCalibrationFile(const EnvironmentLookup & lookup);
+
+    /**
+     * @brief Reads the settings from the environment. An unset variable keeps
+     * its default (rigid_body_id has none: unset is -1); a value that does
+     * not parse keeps the default and adds an error naming the variable.
+     */
+    PoseRelayConfiguration ReadPoseRelayConfiguration(const EnvironmentLookup & lookup);
+
+    /**
+     * @brief Every reason the settings are invalid, naming the environment
+     * variable; empty when they are valid.
      */
     std::vector<std::string> ValidatePoseRelayParameters(const PoseRelayParameters & parameters);
 
