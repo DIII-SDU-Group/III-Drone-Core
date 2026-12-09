@@ -111,11 +111,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", double_t);
-    configurator.DeclareParameter("/control/maneuver_controller/fly_to_position_use_mpc", bool_t);
-    configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_use_mpc", bool_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_loss_grace_s", double_t);
-    configurator.DeclareParameter("/control/maneuver_controller/cable_landing_use_mpc", bool_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_clearance_m", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t);
@@ -179,7 +176,6 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_velocity_threshold_m_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_yaw_rate_threshold_rad_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_settle_time_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/fly_to_position_use_mpc", bool_t),
         ConfigurationEntry("/control/trajectory_generator/cable_aware_clearance_m", double_t),
         ConfigurationEntry("/tf/world_frame_id", string_t),
     });
@@ -250,7 +246,6 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/cable_landing_target_lock_max_orthogonal_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/maneuver_execution_period_ms", int_t),
         ConfigurationEntry("/control/maneuver_controller/use_gripper_status_condition", bool_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_use_mpc", bool_t),
     });
     configurator.CreateConfiguration("cable_takeoff_maneuver_server", {
         ConfigurationEntry("/control/maneuver_controller/cable_takeoff_min_target_cable_distance", double_t),

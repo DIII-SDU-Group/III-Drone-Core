@@ -116,7 +116,7 @@ namespace maneuver {
          */
         bool Update(const iii_drone::adapters::TargetAdapter &target_adapter);
 
-        /** Continue a successful non-MPC object approach under its exact source owner. */
+        /** Continue a successful object approach under its exact source owner. */
         bool UpdateTracked(
             const iii_drone::adapters::TargetAdapter & target_adapter,
             std::shared_ptr<ObjectTrackingSession> session,

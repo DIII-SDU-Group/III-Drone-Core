@@ -26,9 +26,6 @@ set(III_DRONE_INCLUDE_DIRS
   "${PROJECT_SOURCE_DIR}/include/"
 )
 
-include_directories(src/matlab_MPC_5Hz_hp10)
-link_directories(src/matlab_MPC_5Hz_hp10)
-
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
@@ -78,9 +75,6 @@ set(dependencies
   iii_drone_configuration
 )
 
-# MATLAB MPC Library:
-add_subdirectory("${PROJECT_SOURCE_DIR}/src/extern")
-
 # Library files:
 set(III_DRONE_LIBRARY_HEADERS
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/utils/math.hpp"
@@ -103,7 +97,6 @@ set(III_DRONE_LIBRARY_HEADERS
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/reference_trajectory.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/kinematic_stop_trajectory.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/cable_aware_trajectory_planner.hpp"
-  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/trajectory_generator.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/trajectory_generator_client.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/trajectory_interpolator.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/waypoint_path_planner.hpp"
@@ -176,7 +169,6 @@ set(III_DRONE_LIBRARY_SOURCES
   "${PROJECT_SOURCE_DIR}/src/control/kinematic_stop_trajectory.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/terminal_position_tracking_controller.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/cable_aware_trajectory_planner.cpp"
-  "${PROJECT_SOURCE_DIR}/src/control/trajectory_generator.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/trajectory_generator_client.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/trajectory_interpolator.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/waypoint_path_planner.cpp"
@@ -239,7 +231,6 @@ endif()
 
 include_directories(
   ${III_DRONE_INCLUDE_DIRS}
-  ${MATLAB_MPC_INCLUDE_DIRS}  
 )
 
 # III-Drone-Lib:
@@ -253,16 +244,6 @@ target_include_directories(iii_drone_lib
   PUBLIC
   ${III_DRONE_INCLUDE_DIRS}
 )
-target_include_directories(iii_drone_lib
-  PRIVATE
-  ${MATLAB_MPC_INCLUDE_DIRS}
-)
-
-target_link_libraries(iii_drone_lib
-  matlab_mpc
-  # yaml-cpp::yaml-cpp
-)
-
 ament_target_dependencies(iii_drone_lib
   ${dependencies}
 )
@@ -524,9 +505,6 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_trajectory_generator_client_test
     test/control/trajectory_generator_client_test.cpp
   )
-  iii_drone_core_add_isolated_gtest(iii_drone_core_trajectory_generator_test
-    test/control/trajectory_generator_test.cpp
-  )
   iii_drone_core_add_isolated_gtest(iii_drone_core_maneuver_controller_configuration_test
     test/control/maneuver_controller_configuration_test.cpp
   )
@@ -693,11 +671,6 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_trajectory_generator_client_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_trajectory_generator_client_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_trajectory_generator_client_test ${dependencies})
-  endif()
-  if(TARGET iii_drone_core_trajectory_generator_test)
-    target_include_directories(iii_drone_core_trajectory_generator_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
-    target_link_libraries(iii_drone_core_trajectory_generator_test iii_drone_lib)
-    ament_target_dependencies(iii_drone_core_trajectory_generator_test ${dependencies})
   endif()
   if(TARGET iii_drone_core_maneuver_controller_configuration_test)
     target_include_directories(iii_drone_core_maneuver_controller_configuration_test PRIVATE ${III_DRONE_INCLUDE_DIRS})

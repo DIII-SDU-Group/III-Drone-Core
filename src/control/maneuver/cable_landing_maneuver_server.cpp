@@ -525,7 +525,7 @@ Reference CableLandingManeuverServer::computeReference(const State & state) {
         return computeLinePidReference(state);
     }
 
-    if (controller_type != "mpc" && controller_type != "trajectory_generator") {
+    if (controller_type != "trajectory_generator") {
         RCLCPP_WARN_THROTTLE(
             node()->get_logger(),
             *node()->get_clock(),
@@ -554,8 +554,7 @@ Reference CableLandingManeuverServer::computeReference(const State & state) {
             target_reference,
             set_reference,
             reset,
-            trajectory_mode_t::cable_landing,
-            configuration_->GetParameter("/control/maneuver_controller/cable_landing_use_mpc").as_bool()
+            trajectory_mode_t::cable_landing
         );
 
         Reference truncated_ref = truncateReferenceWithinSafetyZone(
@@ -2038,9 +2037,8 @@ Reference CableLandingManeuverServer::truncateReferenceWithinSafetyZone(
         point_t::Constant(NAN),
         // The near-cable controller intentionally drops absolute position so
         // PX4 follows its velocity channels.  Keep the trajectory yaw,
-        // however: the MPC output commonly has no yaw-rate, and clearing both
-        // yaw and yaw-rate creates an invalid Reference that the mission-side
-        // safety guard must reject.
+        // however: clearing both yaw and yaw-rate creates an invalid Reference
+        // that the mission-side safety guard must reject.
         reference.yaw(),
         reference.velocity(),
         reference.yaw_rate(),

@@ -1050,13 +1050,10 @@ TEST(TrajectoryInterpolatorTest, BoundedCableTakeoffFlowsThroughClientAndGuardAt
     ExecutorThreadGuard spinner(executor, spin_thread);
 
     const std::unordered_map<std::string, rclcpp::Parameter> client_values{
-        {"/control/maneuver_controller/generate_trajectories_asynchronously_with_delay",
-            rclcpp::Parameter("async", false)},
         {"/control/maneuver_controller/generate_trajectories_poll_period_ms",
             rclcpp::Parameter("poll_ms", 1)},
         {"/control/maneuver_controller/generate_trajectories_timeout_ms",
             rclcpp::Parameter("timeout_ms", 2000)},
-        {"/control/dt", rclcpp::Parameter("dt", 0.2)},
     };
     std::vector<configuration_entry_t> client_entries;
     for (const auto & [name, value] : client_values) {

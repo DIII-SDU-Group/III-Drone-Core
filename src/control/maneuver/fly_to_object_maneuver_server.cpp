@@ -43,13 +43,6 @@ Reference referenceWithCableAxisYawClosestTo(const Reference & reference, double
     );
 }
 
-constexpr double kFinalReferencePositionToleranceM = 1.0e-3;
-constexpr double kFinalReferenceYawToleranceRad = 1.0e-3;
-constexpr double kFinalReferenceVelocityToleranceMps = 1.0e-3;
-constexpr double kFinalReferenceYawRateToleranceRadps = 1.0e-3;
-constexpr double kFinalReferenceAccelerationToleranceMps2 = 1.0e-3;
-constexpr double kFinalReferenceYawAccelerationToleranceRadps2 = 1.0e-3;
-
 }  // namespace
 
 /*****************************************************************************/
@@ -175,16 +168,12 @@ void FlyToObjectManeuverServer::startExecution(Maneuver & maneuver) {
     has_failed_ = false;
     active_target_reference_valid_ = false;
     nominal_target_observation_.Store(nullptr);
-    mpc_settle_active_ = false;
-    mpc_settle_first_iteration_ = false;
     target_position_filter_initialized_ = false;
     filtered_target_position_ = point_t::Zero();
     last_target_position_filter_update_time_ = node()->now();
     last_target_observation_ns_.store(0);
     maneuver_start_time_ = node()->now();
     threshold_reached_logged_ = false;
-    settle_threshold_reached_logged_ = false;
-    final_reference_streamed_logged_ = false;
     success_timing_logged_ = false;
 
     cda_handler->SetTarget(target_adapter_);
@@ -217,9 +206,7 @@ void FlyToObjectManeuverServer::startExecution(Maneuver & maneuver) {
 }
 
 bool FlyToObjectManeuverServer::supportsObjectTracking() const {
-    return !configuration_->GetParameter(
-        "/control/maneuver_controller/fly_to_object_use_mpc").as_bool() &&
-        configuration_->GetParameter(
+    return configuration_->GetParameter(
         "/control/maneuver_controller/cable_landing_controller_type").as_string() ==
             "line_pid";
 }
@@ -368,8 +355,6 @@ bool FlyToObjectManeuverServer::rebaseExecution(
     object_hover_ready_ = false;
     active_target_reference_valid_ = false;
     nominal_target_observation_.Store(nullptr);
-    mpc_settle_active_ = false;
-    mpc_settle_first_iteration_ = false;
     target_position_filter_initialized_ = false;
     filtered_target_position_ = stopped_state.position();
     last_target_position_filter_update_time_ = node()->now();
@@ -386,56 +371,42 @@ Reference FlyToObjectManeuverServer::computeReference(const State & state) {
     }
 
     Reference target_reference;
-    const bool use_mpc = configuration_->GetParameter("/control/maneuver_controller/fly_to_object_use_mpc").as_bool();
-    bool reset = first_iteration_;
-    bool set_reference = true;
-    bool compute_with_mpc = use_mpc;
+    const bool reset = first_iteration_;
+    const bool set_reference = true;
 
-    if (mpc_settle_active_) {
-        target_reference = mpc_settle_target_reference_;
-        reset = set_reference = mpc_settle_first_iteration_;
-        compute_with_mpc = false;
-        RCLCPP_DEBUG_THROTTLE(
-            node()->get_logger(),
-            *node()->get_clock(),
-            1000,
-            "FlyToObjectManeuverServer::computeReference(): Using post-MPC interpolation settle"
-        );
-    } else {
-        try {
+    try {
 
-            target_reference = updateLiveTargetReference(
-                state, object_tracking_session_ ? currentReferenceBinding()
-                    : ReferenceCallbackBinding{});
+        target_reference = updateLiveTargetReference(
+            state, object_tracking_session_ ? currentReferenceBinding()
+                : ReferenceCallbackBinding{});
 
-        } catch (const std::runtime_error &e) {
-            nominal_target_observation_.Store(nullptr);
+    } catch (const std::runtime_error &e) {
+        nominal_target_observation_.Store(nullptr);
 
-            if (active_target_reference_valid_ && targetLossWithinGrace()) {
-                target_reference = active_target_reference_.Load();
-                RCLCPP_WARN_THROTTLE(
-                    node()->get_logger(),
-                    *node()->get_clock(),
-                    1000,
-                    "FlyToObjectManeuverServer::computeReference(): Target temporarily unavailable; retaining last valid target during grace window: %s",
-                    e.what()
-                );
-            } else {
-                if (object_tracking_session_) {
-                    return object_tracking_session_->FailureReference(
-                        node()->now(), std::string("object target lost: ") + e.what());
-                }
-                has_failed_ = true;
-                return Reference(state);
+        if (active_target_reference_valid_ && targetLossWithinGrace()) {
+            target_reference = active_target_reference_.Load();
+            RCLCPP_WARN_THROTTLE(
+                node()->get_logger(),
+                *node()->get_clock(),
+                1000,
+                "FlyToObjectManeuverServer::computeReference(): Target temporarily unavailable; retaining last valid target during grace window: %s",
+                e.what()
+            );
+        } else {
+            if (object_tracking_session_) {
+                return object_tracking_session_->FailureReference(
+                    node()->now(), std::string("object target lost: ") + e.what());
             }
-
+            has_failed_ = true;
+            return Reference(state);
         }
+
     }
 
     Reference ref;
     
     try {
-        if (!compute_with_mpc && !mpc_settle_active_ && object_tracking_session_) {
+        if (object_tracking_session_) {
             const auto capture_started = std::chrono::steady_clock::now();
             const auto measured = awareness_handler()->GetMeasuredOdometry();
             const auto capture_finished = std::chrono::steady_clock::now();
@@ -526,20 +497,14 @@ Reference FlyToObjectManeuverServer::computeReference(const State & state) {
                 (ref.position() - measured->state.position()).norm(),
                 object_tracking_session_->correction().norm(),
                 object_tracking_session_->saturated() ? "true" : "false");
-        } else if (first_iteration_ && terminal_start_reference_ && !compute_with_mpc) {
+        } else if (first_iteration_ && terminal_start_reference_) {
             ref = trajectory_generator_client_->ComputeReference(
                 *terminal_start_reference_, target_reference, set_reference, reset,
                 trajectory_mode_t::positional);
         } else {
-            State planner_state = state;
-            if (first_iteration_ && terminal_start_reference_) {
-                const auto & seed = *terminal_start_reference_;
-                planner_state = State(seed.position(), seed.velocity(), seed.yaw(),
-                    vector_t(0.0, 0.0, seed.yaw_rate()), seed.stamp());
-            }
             ref = trajectory_generator_client_->ComputeReference(
-                planner_state, target_reference, set_reference, reset,
-                trajectory_mode_t::positional, compute_with_mpc);
+                state, target_reference, set_reference, reset,
+                trajectory_mode_t::positional);
         }
 
     } catch (const std::runtime_error &e) {
@@ -558,12 +523,6 @@ Reference FlyToObjectManeuverServer::computeReference(const State & state) {
 
         first_iteration_ = false;
         terminal_start_reference_.reset();
-
-    }
-
-    if (mpc_settle_first_iteration_) {
-
-        mpc_settle_first_iteration_ = false;
 
     }
 
@@ -591,9 +550,7 @@ bool FlyToObjectManeuverServer::hasSucceeded(Maneuver & maneuver) {
     }
     if (object_tracking_session_ && object_tracking_session_->failed()) return false;
 
-    const bool use_mpc = configuration_->GetParameter(
-        "/control/maneuver_controller/fly_to_object_use_mpc").as_bool();
-    if (object_tracking_session_ && !use_mpc) {
+    if (object_tracking_session_) {
         const auto observation = nominal_target_observation_.Load();
         const auto binding = currentReferenceBinding();
         const auto now = node()->now();
@@ -630,7 +587,6 @@ bool FlyToObjectManeuverServer::hasSucceeded(Maneuver & maneuver) {
         std::abs(shortestCableAxisYawError(state.yaw(), filtered_reference.yaw())));
     const bool vehicle_reached_target = distance < configuration_->GetParameter("/control/maneuver_controller/reached_position_euclidean_distance_threshold").as_double();
     bool succeeded = vehicle_reached_target;
-    bool final_reference_streamed = false;
     bool first_reference_applied = false;
 
     if (vehicle_reached_target && !threshold_reached_logged_) {
@@ -647,102 +603,30 @@ bool FlyToObjectManeuverServer::hasSucceeded(Maneuver & maneuver) {
         );
     }
 
-    if (use_mpc) {
-        if (!mpc_settle_active_) {
-            if (!vehicle_reached_target) {
-                return false;
-            }
-
-            // Freeze the same target that satisfied the terminal threshold.
-            // Re-querying the live target here can block against the concurrent
-            // reference callback and can also move the terminal goal between the
-            // threshold check and interpolation settle.
-            mpc_settle_target_reference_ = target_reference;
-            mpc_settle_active_ = true;
-            mpc_settle_first_iteration_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToObjectManeuverServer::hasSucceeded(): MPC reached threshold; entering final interpolation settle to target_id=%d position=[%.3f, %.3f, %.3f], yaw=%.3f",
-                target_adapter_->target_id(),
-                target_reference.position()(0),
-                target_reference.position()(1),
-                target_reference.position()(2),
-                target_reference.yaw()
-            );
-            return false;
-        }
-
-        target_reference = mpc_settle_target_reference_;
-        const double settle_position_distance = (state.position() - target_reference.position()).norm();
-        const double settle_yaw_error = std::abs(shortestCableAxisYawError(state.yaw(), target_reference.yaw()));
-        const double settle_distance = std::hypot(settle_position_distance, settle_yaw_error);
-        const bool vehicle_reached_settle_target =
-            settle_distance < configuration_->GetParameter("/control/maneuver_controller/reached_position_euclidean_distance_threshold").as_double();
-        final_reference_streamed = interpolationFinalReferenceStreamed(target_reference);
-        if (vehicle_reached_settle_target && !settle_threshold_reached_logged_) {
-            settle_threshold_reached_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToObjectManeuverServer::hasSucceeded(): timing: post-MPC settle reached threshold after %.3f s. target_id=%d distance=%.3f position_distance=%.3f yaw_error=%.3f final_reference_streamed=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                target_adapter_->target_id(),
-                settle_distance,
-                settle_position_distance,
-                settle_yaw_error,
-                final_reference_streamed ? "true" : "false"
-            );
-        }
-        if (final_reference_streamed && !final_reference_streamed_logged_) {
-            final_reference_streamed_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToObjectManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. target_id=%d distance=%.3f position_distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                target_adapter_->target_id(),
-                settle_distance,
-                settle_position_distance,
-                settle_yaw_error,
-                vehicle_reached_settle_target ? "true" : "false"
-            );
-        }
-        succeeded = vehicle_reached_settle_target && final_reference_streamed;
-        if (!succeeded) {
-            RCLCPP_DEBUG_THROTTLE(
-                node()->get_logger(),
-                *node()->get_clock(),
-                1000,
-                "FlyToObjectManeuverServer::hasSucceeded(): waiting for post-MPC interpolation settle. distance=%.3f position_distance=%.3f yaw_error=%.3f",
-                settle_distance,
-                settle_position_distance,
-                settle_yaw_error
-            );
-        }
-    } else {
-        // A non-MPC fly-to-object reference is recomputed continuously from
-        // the moving object.  Once the vehicle reaches that live target,
-        // querying trajectory history here is both redundant and unsafe: the
-        // reference callback may be updating the same history concurrently.
-        // The success handoff immediately installs HoverByObject, which keeps
-        // streaming an object-relative reference without releasing control.
-        first_reference_applied = first_reference_applied_ &&
-            first_reference_applied_(maneuver.requestIdentity());
-        succeeded = vehicle_reached_target && first_reference_applied;
-        if (succeeded && object_tracking_session_ && !object_hover_ready_) {
-            const auto maneuvers = registered_maneuvers();
-            const auto hover_entry = maneuvers.find(
-                MANEUVER_TYPE_HOVER_BY_OBJECT);
-            const auto binding = currentReferenceBinding();
-            object_hover_ready_ = hover_entry != maneuvers.end() &&
-                std::static_pointer_cast<HoverByObjectManeuverServer>(hover_entry->second)
-                    ->UpdateTracked(target_adapter_.Load(), object_tracking_session_,
-                        maneuver.requestIdentity(), binding.execution_id,
-                        configuration_->GetParameter(
-                            "/control/maneuver_controller/minimum_target_altitude").as_double());
-            if (!object_hover_ready_) {
-                object_tracking_session_->Fail(
-                    "object hover continuation could not validate current target");
-                succeeded = false;
-            }
+    // A fly-to-object reference is recomputed continuously from
+    // the moving object.  Once the vehicle reaches that live target,
+    // querying trajectory history here is both redundant and unsafe: the
+    // reference callback may be updating the same history concurrently.
+    // The success handoff immediately installs HoverByObject, which keeps
+    // streaming an object-relative reference without releasing control.
+    first_reference_applied = first_reference_applied_ &&
+        first_reference_applied_(maneuver.requestIdentity());
+    succeeded = vehicle_reached_target && first_reference_applied;
+    if (succeeded && object_tracking_session_ && !object_hover_ready_) {
+        const auto maneuvers = registered_maneuvers();
+        const auto hover_entry = maneuvers.find(
+            MANEUVER_TYPE_HOVER_BY_OBJECT);
+        const auto binding = currentReferenceBinding();
+        object_hover_ready_ = hover_entry != maneuvers.end() &&
+            std::static_pointer_cast<HoverByObjectManeuverServer>(hover_entry->second)
+                ->UpdateTracked(target_adapter_.Load(), object_tracking_session_,
+                    maneuver.requestIdentity(), binding.execution_id,
+                    configuration_->GetParameter(
+                        "/control/maneuver_controller/minimum_target_altitude").as_double());
+        if (!object_hover_ready_) {
+            object_tracking_session_->Fail(
+                "object hover continuation could not validate current target");
+            succeeded = false;
         }
     }
 
@@ -750,13 +634,12 @@ bool FlyToObjectManeuverServer::hasSucceeded(Maneuver & maneuver) {
         success_timing_logged_ = true;
         RCLCPP_INFO(
             node()->get_logger(),
-            "FlyToObjectManeuverServer::hasSucceeded(): timing: succeeded after %.3f s. target_id=%d distance=%.3f position_distance=%.3f yaw_error=%.3f final_reference_streamed=%s first_reference_applied=%s",
+            "FlyToObjectManeuverServer::hasSucceeded(): timing: succeeded after %.3f s. target_id=%d distance=%.3f position_distance=%.3f yaw_error=%.3f first_reference_applied=%s",
             (node()->now() - maneuver_start_time_).seconds(),
             target_adapter_->target_id(),
             distance,
             position_distance,
             yaw_error,
-            final_reference_streamed ? "true" : "false",
             first_reference_applied ? "true" : "false"
         );
     }
@@ -919,10 +802,6 @@ void FlyToObjectManeuverServer::publishResultAndFinalize(
     auto result = std::make_shared<iii_drone_interfaces::action::FlyToObject::Result>();
     auto goal_handle = std::static_pointer_cast<GoalHandleFlyToObject>(maneuver.goal_handle());
     auto set_best_known_target_reference = [&]() {
-        if (mpc_settle_active_) {
-            result->target_reference = ReferenceAdapter(mpc_settle_target_reference_.Load()).ToMsg();
-            return;
-        }
         if (active_target_reference_valid_) {
             result->target_reference = ReferenceAdapter(active_target_reference_.Load()).ToMsg();
             return;
@@ -941,9 +820,7 @@ void FlyToObjectManeuverServer::publishResultAndFinalize(
     switch (maneuver_result_type) {
         case MANEUVER_RESULT_TYPE_SUCCEED:
             result->success = true;
-            if (mpc_settle_active_) {
-                result->target_reference = ReferenceAdapter(mpc_settle_target_reference_).ToMsg();
-            } else if (active_target_reference_valid_) {
+            if (active_target_reference_valid_) {
                 result->target_reference = ReferenceAdapter(active_target_reference_.Load()).ToMsg();
             } else {
                 Reference target_reference;
@@ -1202,66 +1079,6 @@ Reference FlyToObjectManeuverServer::filterTargetPositionReference(
         raw_reference.yaw_acceleration(),
         raw_reference.stamp()
     );
-
-}
-
-bool FlyToObjectManeuverServer::interpolationFinalReferenceStreamed(
-    const iii_drone::control::Reference & target_reference
-) const {
-
-    ReferenceTrajectory trajectory;
-    try {
-        trajectory = trajectory_generator_client_->GetReferenceTrajectory();
-    } catch (const std::runtime_error & e) {
-        RCLCPP_DEBUG_THROTTLE(
-            node()->get_logger(),
-            *node()->get_clock(),
-            1000,
-            "FlyToObjectManeuverServer::interpolationFinalReferenceStreamed(): No trajectory available yet: %s",
-            e.what()
-        );
-        return false;
-    }
-
-    if (trajectory.references().empty()) {
-        return false;
-    }
-
-    const Reference streamed_reference = trajectory.references().front();
-
-    const double position_error = (streamed_reference.position() - target_reference.position()).norm();
-    const double yaw_error = std::abs(shortestCableAxisYawError(streamed_reference.yaw(), target_reference.yaw()));
-    const double velocity_norm = streamed_reference.velocity().norm();
-    const double yaw_rate_abs = std::abs(streamed_reference.yaw_rate());
-    const double acceleration_norm = streamed_reference.acceleration().norm();
-    const double yaw_acceleration_abs = std::abs(streamed_reference.yaw_acceleration());
-
-    const bool final_reference_streamed =
-        position_error <= kFinalReferencePositionToleranceM &&
-        yaw_error <= kFinalReferenceYawToleranceRad &&
-        velocity_norm <= kFinalReferenceVelocityToleranceMps &&
-        yaw_rate_abs <= kFinalReferenceYawRateToleranceRadps &&
-        acceleration_norm <= kFinalReferenceAccelerationToleranceMps2 &&
-        yaw_acceleration_abs <= kFinalReferenceYawAccelerationToleranceRadps2;
-
-    if (!final_reference_streamed) {
-        const TargetAdapter target_adapter = target_adapter_.Load();
-        RCLCPP_DEBUG_THROTTLE(
-            node()->get_logger(),
-            *node()->get_clock(),
-            1000,
-            "FlyToObjectManeuverServer::interpolationFinalReferenceStreamed(): target_id=%d position_error=%.4f yaw_error=%.4f velocity_norm=%.4f yaw_rate=%.4f acceleration_norm=%.4f yaw_acceleration=%.4f",
-            target_adapter.target_id(),
-            position_error,
-            yaw_error,
-            velocity_norm,
-            yaw_rate_abs,
-            acceleration_norm,
-            yaw_acceleration_abs
-        );
-    }
-
-    return final_reference_streamed;
 
 }
 

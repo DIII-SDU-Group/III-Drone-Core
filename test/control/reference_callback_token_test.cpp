@@ -344,12 +344,8 @@ TEST(BlendedFlyToPosition, NearTargetWaitsForCurrentAppliedStreamAck) {
                 {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
                 {"/control/maneuver_controller/fly_to_position_blend_radius", rclcpp::ParameterType::PARAMETER_DOUBLE},
                 {"/control/maneuver_controller/reached_yaw_error_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
-                {"/control/maneuver_controller/fly_to_position_use_mpc", rclcpp::ParameterType::PARAMETER_BOOL},
             },
             [](const std::string & name) {
-                if (name == "/control/maneuver_controller/fly_to_position_use_mpc") {
-                    return rclcpp::Parameter(name, false);
-                }
                 if (name == "/control/maneuver_controller/maneuver_execution_period_ms" ||
                     name == "/control/maneuver_controller/reference_stream_timeout_ms") {
                     return rclcpp::Parameter(name, 100);
@@ -458,12 +454,8 @@ TEST(BlendedFlyToPosition, InitializationUsesFreshPendingAnchorWithoutConsumingI
                 {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
                 {"/control/maneuver_controller/fly_to_position_blend_radius", rclcpp::ParameterType::PARAMETER_DOUBLE},
                 {"/control/maneuver_controller/reached_yaw_error_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
-                {"/control/maneuver_controller/fly_to_position_use_mpc", rclcpp::ParameterType::PARAMETER_BOOL},
             },
             [](const std::string & name) {
-                if (name == "/control/maneuver_controller/fly_to_position_use_mpc") {
-                    return rclcpp::Parameter(name, false);
-                }
                 if (name == "/control/maneuver_controller/maneuver_execution_period_ms" ||
                     name == "/control/maneuver_controller/reference_stream_timeout_ms") {
                     return rclcpp::Parameter(name, 100);

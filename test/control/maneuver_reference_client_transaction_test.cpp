@@ -108,7 +108,6 @@ Configuration::SharedPtr makeConfiguration(
         {"/mission/max_failed_attempts_during_maneuver", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/mission/use_nans_when_hovering", rclcpp::ParameterType::PARAMETER_BOOL},
         {"/mission/get_reference_timeout_ms", rclcpp::ParameterType::PARAMETER_INTEGER},
-        {"/control/maneuver_controller/fly_to_object_use_mpc", rclcpp::ParameterType::PARAMETER_BOOL},
         {"/control/maneuver_controller/cable_landing_controller_type", rclcpp::ParameterType::PARAMETER_STRING},
         {"/control/maneuver_controller/minimum_target_altitude", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/tf/world_frame_id", rclcpp::ParameterType::PARAMETER_STRING},
@@ -119,7 +118,6 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_target_upwards_velocity", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_max_initial_distance_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
-        {"/control/maneuver_controller/generate_trajectories_asynchronously_with_delay", rclcpp::ParameterType::PARAMETER_BOOL},
         {"/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_min_target_cable_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_max_target_cable_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -167,14 +165,8 @@ Configuration::SharedPtr makeConfiguration(
             if (name == "/mission/use_nans_when_hovering") {
                 return rclcpp::Parameter(name, false);
             }
-            if (name == "/control/maneuver_controller/fly_to_object_use_mpc") {
-                return rclcpp::Parameter(name, false);
-            }
             if (name == "/control/maneuver_controller/cable_landing_controller_type") {
                 return rclcpp::Parameter(name, "line_pid");
-            }
-            if (name == "/control/maneuver_controller/generate_trajectories_asynchronously_with_delay") {
-                return rclcpp::Parameter(name, true);
             }
             if (name == "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold") {
                 return rclcpp::Parameter(name, 0.15);
@@ -341,17 +333,16 @@ Reference upwardVelocityOnlyReference() {
     );
 }
 
-Reference mpcReferenceWithNaNYawDerivatives(
+Reference plannedReference(
     double vertical_velocity, double vertical_acceleration = 0.3
 ) {
-    const double nan = std::numeric_limits<double>::quiet_NaN();
     return Reference(
         point_t(1.0, 2.0, 3.0),
         0.25,
         vector_t(0.0, 0.0, vertical_velocity),
-        nan,
+        0.0,
         vector_t(0.1, 0.2, vertical_acceleration),
-        nan
+        0.0
     );
 }
 
@@ -688,11 +679,11 @@ TEST(ManeuverReferenceClientTransaction, OnCableReferenceAfterGuardResetIgnoresC
     EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::REFERENCE_LOSS_STOP);
 }
 
-TEST(ManeuverReferenceClientTransaction, SuccessorAcceptsFirstMpcSampleWithOrWithoutInitializationAndKeepsGuard) {
+TEST(ManeuverReferenceClientTransaction, SuccessorAcceptsFirstPlannedSampleWithOrWithoutInitializationAndKeepsGuard) {
     RclcppContext context;
     for (const bool observe_initialization : {false, true}) {
         SCOPED_TRACE(observe_initialization);
-        ClientFixture fixture("reference_transaction_mpc_first_sample", 10000, 0.5);
+        ClientFixture fixture("reference_transaction_first_planned_sample", 10000, 0.5);
         ASSERT_TRUE(waitForAckSubscriber(fixture));
         fixture.client.SetReferenceModeHover(true);
         ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestA));
@@ -714,7 +705,7 @@ TEST(ManeuverReferenceClientTransaction, SuccessorAcceptsFirstMpcSampleWithOrWit
         );
 
         // The consumer may see or skip the temporary pose-only initialization.
-        // Either way, its one startup allowance belongs to the actual MPC plan.
+        // Either way, its one startup allowance belongs to the actual plan.
         if (observe_initialization) {
             fixture.client.receiveReferenceStream(
                 stream(fixture.node, "cable_takeoff:g2", 1, initializationHold(), kRequestB));
@@ -728,7 +719,7 @@ TEST(ManeuverReferenceClientTransaction, SuccessorAcceptsFirstMpcSampleWithOrWit
                 fixture.node,
                 "cable_takeoff:g2",
                 2,
-                mpcReferenceWithNaNYawDerivatives(-0.373, -1.354),
+                plannedReference(-0.373, -1.354),
                 kRequestB
             )
         );
@@ -747,7 +738,7 @@ TEST(ManeuverReferenceClientTransaction, SuccessorAcceptsFirstMpcSampleWithOrWit
                 fixture.node,
                 "cable_takeoff:g2",
                 3,
-                mpcReferenceWithNaNYawDerivatives(-1.0, -1.354),
+                plannedReference(-1.0, -1.354),
                 kRequestB
             )
         );
@@ -804,9 +795,17 @@ TEST(ManeuverReferenceStartupPolicy, OnlyAllowsOnePlannedBaselineShapePerGenerat
     EXPECT_FALSE(policy.firstPlannedBaselinePending());
 
     policy.arm();
-    EXPECT_TRUE(policy.consumeFirstPlannedBaseline(mpcReferenceWithNaNYawDerivatives(-0.373)));
+    // A full pose with NaN yaw derivatives is not a planned shape: no current
+    // producer emits it.
+    const Reference nan_yaw_derivatives(
+        point_t(1.0, 2.0, 3.0), 0.25, vector_t(0.0, 0.0, -0.373), nan,
+        vector_t(0.1, 0.2, 0.3), nan
+    );
+    EXPECT_FALSE(policy.consumeFirstPlannedBaseline(nan_yaw_derivatives));
+    EXPECT_TRUE(policy.firstPlannedBaselinePending());
+    EXPECT_TRUE(policy.consumeFirstPlannedBaseline(plannedReference(-0.373)));
     EXPECT_FALSE(policy.firstPlannedBaselinePending());
-    EXPECT_FALSE(policy.consumeFirstPlannedBaseline(mpcReferenceWithNaNYawDerivatives(-1.0)));
+    EXPECT_FALSE(policy.consumeFirstPlannedBaseline(plannedReference(-1.0)));
 }
 
 TEST(ManeuverReferenceStartupPolicy, AcceptsHoverOnCablePushShapeAsBaseline) {
@@ -7524,7 +7523,7 @@ TEST(ManeuverReferenceClientTransaction, CableTakeoffCorrectsSettledPx4OffsetIns
     harness.takeoff->last_distance_improvement_at_ =
         std::chrono::steady_clock::now() - std::chrono::milliseconds(5000);
     harness.takeoff->best_distance_to_target_ = 0.185;
-    // The generator's cached MPC plan has converged onto the frozen target.
+    // The generator's cached plan has converged onto the frozen target.
     {
         auto history = std::make_shared<
             iii_drone::utils::History<iii_drone::adapters::ReferenceTrajectoryAdapter>>(1);
@@ -7532,7 +7531,6 @@ TEST(ManeuverReferenceClientTransaction, CableTakeoffCorrectsSettledPx4OffsetIns
             iii_drone::control::ReferenceTrajectory({frozen, frozen})));
         std::lock_guard<std::mutex> lock(harness.generator_client->trajectory_state_mutex_);
         harness.generator_client->reference_trajectory_adapter_history_ = history;
-        harness.generator_client->initial_plan_ready_ = true;
         harness.generator_client->last_request_success_ = true;
         harness.generator_client->busy_ = true;
     }

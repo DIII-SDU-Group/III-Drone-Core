@@ -11,9 +11,8 @@ namespace iii_drone::control::maneuver {
  * generation. The scheduler's initialization hold deliberately has NaN
  * derivatives, so it must not consume the allowance reserved for the first
  * planned reference. A planned reference may be fully finite, use the
- * velocity-only shape used by HoverOnCable, HoverOnCable's push shape
- * (horizontal velocity, vertical acceleration), or the MPC shape with NaN yaw
- * derivatives.
+ * velocity-only shape used by HoverOnCable, or HoverOnCable's push shape
+ * (horizontal velocity, vertical acceleration).
  */
 class ManeuverReferenceStartupPolicy {
 public:
@@ -25,8 +24,7 @@ public:
             !first_planned_baseline_pending_ ||
             (!fullyFinite(reference) &&
                 !validVelocityOnly(reference) &&
-                !validCablePush(reference) &&
-                !validMpcReference(reference))
+                !validCablePush(reference))
         ) {
             return false;
         }
@@ -76,15 +74,6 @@ private:
             std::isnan(reference.acceleration().x()) &&
             std::isnan(reference.acceleration().y()) &&
             std::isfinite(reference.acceleration().z()) &&
-            std::isnan(reference.yaw_acceleration());
-    }
-
-    static bool validMpcReference(const Reference & reference) {
-        return reference.position().allFinite() &&
-            reference.velocity().allFinite() &&
-            reference.acceleration().allFinite() &&
-            std::isfinite(reference.yaw()) &&
-            std::isnan(reference.yaw_rate()) &&
             std::isnan(reference.yaw_acceleration());
     }
 

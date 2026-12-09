@@ -27,7 +27,6 @@ These files define the lowest-level primitives in the package. If a module needs
 - `state.cpp`: the current drone state model
 - `reference.cpp`: a time-stamped reference state used by controllers and mission logic
 - `reference_trajectory.cpp`: ordered reference sequences for controllers and planners
-- `trajectory_generator.cpp`: trajectory generation helpers
 - `trajectory_generator_client.cpp`: client-side integration with trajectory generation services
 - `trajectory_interpolator.cpp`: interpolation utilities for reference trajectories
 - `combined_drone_awareness_handler.cpp`: combines state, target, and awareness data into a controller-facing view
@@ -84,7 +83,7 @@ Most perception and target-related modules pass data around as transform matrice
 
 `State`, `Reference`, and `ReferenceTrajectory` are the common language used by controllers, mission logic, and parts of the CLI/GC stack. If you need to understand how the rest of the system reasons about motion, start there.
 
-The canonical HIL/simulation profile uses a single fixed-target, jerk-bounded quintic for CableTakeoff. The legacy CableTakeoff MPC setting remains unchanged for the real profile and is not qualified against this jerk-bounded continuity contract.
+The trajectory generator interpolates: FlyToPosition, FlyToObject and a cable landing with `cable_landing_controller_type: trajectory_generator` use the jerk-bounded interpolator (`/control/trajectory_interpolator/*`; the default `line_pid` landing does not use the generator), CableTakeoff uses a single fixed-target, jerk-bounded quintic on every profile, and cable-aware flights use the A* + LLS planner.
 
 ## OptiTrack Profile (`opti_track`)
 

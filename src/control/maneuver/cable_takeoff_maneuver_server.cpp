@@ -375,10 +375,8 @@ Reference CableTakeoffManeuverServer::computeReference(const State & state) {
 
         // Cable takeoff always builds one jerk-bounded quintic from the
         // measured moving state and samples that fixed segment on subsequent
-        // ticks. The state-feedback MPC path is deliberately unavailable: it
-        // has no hard jerk bound, leaves the cable at up to ~1.4 m/s, and its
-        // restarts open at the MPC acceleration limit, which exceeds the
-        // reference continuity envelope from rest.
+        // ticks, which stays within the reference continuity envelope from
+        // rest.
         ref = trajectory_generator_client_->ComputeReference(
             Reference(state),
             target_reference,

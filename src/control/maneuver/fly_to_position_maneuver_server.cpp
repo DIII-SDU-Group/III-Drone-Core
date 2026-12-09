@@ -231,14 +231,11 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
         terminal_hold_.reset();
     }
     has_failed_ = false;
-    mpc_settle_active_ = false;
-    mpc_settle_first_iteration_ = false;
     active_blend_to_next_ = fly_to_position_maneuver_params.blend_to_next;
     active_completion_position_tolerance_m_ =
         fly_to_position_maneuver_params.completion_position_tolerance_m;
     maneuver_start_time_ = node()->now();
     threshold_reached_logged_ = false;
-    settle_threshold_reached_logged_ = false;
     final_reference_streamed_logged_ = false;
     success_timing_logged_ = false;
 
@@ -332,8 +329,6 @@ bool FlyToPositionManeuverServer::rebaseExecution(
     const Reference anchor(stopped_state);
     first_iteration_ = true;
     has_failed_ = false;
-    mpc_settle_active_ = false;
-    mpc_settle_first_iteration_ = false;
     maneuver_start_time_ = node()->now();
     {
         std::lock_guard<std::mutex> blend_lock(blend_mutex_);
@@ -353,39 +348,18 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
         if (terminal_hold_) return terminal_hold_->GetReference();
     }
 
-    const bool use_mpc = configuration_->GetParameter("/control/maneuver_controller/fly_to_position_use_mpc").as_bool();
-    bool reset, set_reference;
+    const bool reset = first_iteration_;
+    const bool set_reference = first_iteration_;
     Reference target_reference = target_reference_;
-    bool compute_with_mpc = use_mpc;
 
-    if (mpc_settle_active_) {
-        reset = set_reference = mpc_settle_first_iteration_;
-        target_reference = mpc_settle_target_reference_;
-        compute_with_mpc = false;
-        RCLCPP_DEBUG(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::computeReference(): Using post-MPC interpolation settle"
-        );
-    } else {
-        reset = set_reference = first_iteration_;
-    }
-
-    if (!mpc_settle_active_ && use_mpc) {
-        RCLCPP_DEBUG(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::computeReference(): Using MPC"
-        );
-    } else {
-        RCLCPP_DEBUG(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::computeReference(): Using interpolation"
-        );
-    }
+    RCLCPP_DEBUG(
+        node()->get_logger(),
+        "FlyToPositionManeuverServer::computeReference(): Using interpolation"
+    );
 
     Reference ref;
     
     try {
-        State computation_state = state;
         std::optional<Reference> computation_start_reference;
         {
             std::lock_guard<std::mutex> lock(blend_mutex_);
@@ -394,7 +368,7 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
                 initial_blend_start_reference_.reset();
             }
         }
-        if (computation_start_reference && !compute_with_mpc) {
+        if (computation_start_reference) {
             RCLCPP_INFO(
                 node()->get_logger(),
                 "FlyToPositionManeuverServer::computeReference(): Generating blended interpolation from full start reference. acceleration=[%.3f, %.3f, %.3f], yaw_acceleration=%.3f",
@@ -411,16 +385,12 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
                 trajectory_mode_t::positional
             );
         } else {
-            if (computation_start_reference) {
-                computation_state = stateFromReference(*computation_start_reference);
-            }
             ref = trajectory_generator_client_->ComputeReference(
-                computation_state,
+                state,
                 target_reference,
                 set_reference,
                 reset,
-                trajectory_mode_t::positional,
-                compute_with_mpc
+                trajectory_mode_t::positional
             );
         }
     } catch (std::runtime_error & e) {
@@ -441,18 +411,12 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
 
     }
 
-    if (mpc_settle_first_iteration_) {
-
-        mpc_settle_first_iteration_ = false;
-
-    }
-
     storeLatestStreamedReference(ref);
 
-    // The nominal interpolation (or post-MPC interpolation settle) must have
-    // reached its original stationary endpoint before correction begins.
+    // The nominal interpolation must have reached its original stationary
+    // endpoint before correction begins.
     // The normal FTP contract has no CableAware clearance envelope.
-    if (!has_failed_ && !active_blend_to_next_ && (!use_mpc || mpc_settle_active_) &&
+    if (!has_failed_ && !active_blend_to_next_ &&
         interpolationFinalReferenceStreamed(target_reference_) &&
         (ref.position() - target_reference_->position()).norm() <= kFinalReferencePositionToleranceM &&
         ref.velocity().norm() <= kFinalReferenceVelocityToleranceMps &&
@@ -504,7 +468,6 @@ bool FlyToPositionManeuverServer::hasSucceeded(Maneuver & maneuver) {
         distance < active_position_threshold
         && yaw_error < configuration_->GetParameter("/control/maneuver_controller/reached_yaw_error_threshold").as_double();
 
-    const bool use_mpc = configuration_->GetParameter("/control/maneuver_controller/fly_to_position_use_mpc").as_bool();
     bool succeeded = vehicle_reached_target;
     Reference final_target_reference = target_reference_;
     bool final_reference_streamed = false;
@@ -541,84 +504,24 @@ bool FlyToPositionManeuverServer::hasSucceeded(Maneuver & maneuver) {
         return true;
     }
 
-    if (use_mpc) {
-        if (!mpc_settle_active_) {
-            if (!vehicle_reached_target) {
-                return false;
-            }
-
-            mpc_settle_target_reference_ = final_target_reference;
-            mpc_settle_active_ = true;
-            mpc_settle_first_iteration_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): MPC reached threshold; entering final interpolation settle to target position=[%.3f, %.3f, %.3f], yaw=%.3f",
-                final_target_reference.position()(0),
-                final_target_reference.position()(1),
-                final_target_reference.position()(2),
-                final_target_reference.yaw()
-            );
-            return false;
-        }
-
-        final_target_reference = mpc_settle_target_reference_;
-        const double settle_distance = (state.position() - final_target_reference.position()).norm();
-        const double settle_yaw_error = std::abs(shortestYawError(state.yaw(), final_target_reference.yaw()));
-        const bool vehicle_reached_settle_target =
-            settle_distance < terminal_position_threshold
-            && settle_yaw_error < configuration_->GetParameter("/control/maneuver_controller/reached_yaw_error_threshold").as_double();
-        final_reference_streamed = interpolationFinalReferenceStreamed(final_target_reference);
-        if (vehicle_reached_settle_target && !settle_threshold_reached_logged_) {
-            settle_threshold_reached_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): timing: post-MPC settle reached threshold after %.3f s. distance=%.3f yaw_error=%.3f final_reference_streamed=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                settle_distance,
-                settle_yaw_error,
-                final_reference_streamed ? "true" : "false"
-            );
-        }
-        if (final_reference_streamed && !final_reference_streamed_logged_) {
-            final_reference_streamed_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                settle_distance,
-                settle_yaw_error,
-                vehicle_reached_settle_target ? "true" : "false"
-            );
-        }
-        succeeded = vehicle_reached_settle_target && final_reference_streamed;
-        if (!succeeded) {
-            RCLCPP_DEBUG(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): waiting for post-MPC interpolation settle. distance=%.3f yaw_error=%.3f",
-                settle_distance,
-                settle_yaw_error
-            );
-        }
-    } else {
-        final_reference_streamed = interpolationFinalReferenceStreamed(final_target_reference);
-        if (final_reference_streamed && !final_reference_streamed_logged_) {
-            final_reference_streamed_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                distance,
-                yaw_error,
-                vehicle_reached_target ? "true" : "false"
-            );
-        }
-        succeeded = vehicle_reached_target && final_reference_streamed;
-        if (vehicle_reached_target && !succeeded) {
-            RCLCPP_DEBUG(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): vehicle is within threshold, waiting for interpolation final reference to stream."
-            );
-        }
+    final_reference_streamed = interpolationFinalReferenceStreamed(final_target_reference);
+    if (final_reference_streamed && !final_reference_streamed_logged_) {
+        final_reference_streamed_logged_ = true;
+        RCLCPP_INFO(
+            node()->get_logger(),
+            "FlyToPositionManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
+            (node()->now() - maneuver_start_time_).seconds(),
+            distance,
+            yaw_error,
+            vehicle_reached_target ? "true" : "false"
+        );
+    }
+    succeeded = vehicle_reached_target && final_reference_streamed;
+    if (vehicle_reached_target && !succeeded) {
+        RCLCPP_DEBUG(
+            node()->get_logger(),
+            "FlyToPositionManeuverServer::hasSucceeded(): vehicle is within threshold, waiting for interpolation final reference to stream."
+        );
     }
 
     if (!active_blend_to_next_) {
@@ -784,14 +687,14 @@ void FlyToPositionManeuverServer::publishResultAndFinalize(
             break;
         case MANEUVER_RESULT_TYPE_ABORT:
             result->success = false;
-            result->target_reference = ReferenceAdapter(mpc_settle_active_ ? mpc_settle_target_reference_.Load() : target_reference_.Load()).ToMsg();
+            result->target_reference = ReferenceAdapter(target_reference_.Load()).ToMsg();
             goal_handle->abort(result);
             break;
         case MANEUVER_RESULT_TYPE_CANCEL:
             result->success = false;
             result->target_reference = ReferenceAdapter(
                 controlledCancellationFinalReference().value_or(
-                    mpc_settle_active_ ? mpc_settle_target_reference_.Load() : target_reference_.Load()
+                    target_reference_.Load()
                 )
             ).ToMsg();
             goal_handle->canceled(result);
@@ -917,19 +820,7 @@ Reference FlyToPositionManeuverServer::successReferenceForResult() const {
     if (blend_completion_reference_) {
         return blend_completion_reference_->CopyWithNewStamp(node()->now());
     }
-    return mpc_settle_active_ ? mpc_settle_target_reference_.Load() : target_reference_.Load();
-
-}
-
-State FlyToPositionManeuverServer::stateFromReference(const Reference & reference) const {
-
-    return State(
-        reference.position(),
-        reference.velocity(),
-        reference.yaw(),
-        vector_t(0.0, 0.0, reference.yaw_rate()),
-        reference.stamp()
-    );
+    return target_reference_.Load();
 
 }
 

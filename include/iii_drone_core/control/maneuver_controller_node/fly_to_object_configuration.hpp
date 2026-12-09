@@ -11,7 +11,6 @@ inline void ConfigureFlyToObjectManeuverServer(
     iii_drone::configuration::Configurator<rclcpp_lifecycle::LifecycleNode> & configurator)
 {
     using iii_drone::configuration::configuration_entry_t;
-    const auto bool_t = rclcpp::ParameterType::PARAMETER_BOOL;
     const auto int_t = rclcpp::ParameterType::PARAMETER_INTEGER;
     const auto double_t = rclcpp::ParameterType::PARAMETER_DOUBLE;
     const auto string_t = rclcpp::ParameterType::PARAMETER_STRING;
@@ -19,7 +18,6 @@ inline void ConfigureFlyToObjectManeuverServer(
     configurator.CreateConfiguration("fly_to_object_maneuver_server", {
         configuration_entry_t("/control/maneuver_controller/reached_position_euclidean_distance_threshold", double_t),
         configuration_entry_t("/control/maneuver_controller/minimum_target_altitude", double_t),
-        configuration_entry_t("/control/maneuver_controller/fly_to_object_use_mpc", bool_t),
         configuration_entry_t("/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", double_t),
         configuration_entry_t("/control/maneuver_controller/fly_to_object_target_loss_grace_s", double_t),
         configuration_entry_t("/control/maneuver_controller/reference_stream_timeout_ms", int_t),

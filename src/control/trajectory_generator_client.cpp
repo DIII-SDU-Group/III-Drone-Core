@@ -4,9 +4,6 @@
 
 #include <iii_drone_core/control/trajectory_generator_client.hpp>
 
-#include <cmath>
-#include <limits>
-
 using namespace iii_drone::control;
 using namespace iii_drone::adapters;
 using namespace iii_drone::utils;
@@ -72,8 +69,6 @@ void TrajectoryGeneratorClient::Reset(const State & state) {
     std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
     ++trajectory_request_generation_;
     reference_trajectory_adapter_history_ = std::move(history);
-    last_mpc_submission_stamp_ns_.reset();
-    initial_plan_ready_ = false;
     last_request_success_ = true;
     last_error_message_ = std::string();
     busy_ = false;
@@ -85,8 +80,6 @@ void TrajectoryGeneratorClient::Cancel() {
 
     std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
     ++trajectory_request_generation_;
-    last_mpc_submission_stamp_ns_.reset();
-    initial_plan_ready_ = false;
     last_request_success_ = true;
     last_error_message_ = std::string();
     busy_ = false;
@@ -99,11 +92,8 @@ Reference TrajectoryGeneratorClient::ComputeReference(
     const Reference & reference,
     bool set_reference,
     bool reset,
-    trajectory_mode_t trajectory_mode,
-    bool use_mpc
+    trajectory_mode_t trajectory_mode
 ) {
-
-    Reference ref_out;
 
     if (reset) {
 
@@ -111,119 +101,23 @@ Reference TrajectoryGeneratorClient::ComputeReference(
 
     }
 
-    if (use_mpc && configuration_->GetParameter("/control/maneuver_controller/generate_trajectories_asynchronously_with_delay").as_bool()) {
-
-        bool initial_plan_ready;
-        std::string startup_error;
-        {
-            std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
-            initial_plan_ready = initial_plan_ready_;
-            if (done_ && !last_request_success_) {
-                startup_error = last_error_message_.Load();
-            }
-            if (initial_plan_ready_) {
-                if (!reference_trajectory_adapter_history_ ||
-                    reference_trajectory_adapter_history_->empty()) {
-                    throw std::runtime_error(
-                        "TrajectoryGeneratorClient::ComputeReference(): ready trajectory history is empty"
-                    );
-                }
-                const ReferenceTrajectory latest_trajectory =
-                    (*reference_trajectory_adapter_history_)[0].reference_trajectory();
-                ref_out = latest_trajectory.references().size() > 1 ?
-                    latest_trajectory.references()[1] :
-                    latest_trajectory.references()[0];
-            } else {
-                if (!reference_trajectory_adapter_history_ ||
-                    reference_trajectory_adapter_history_->empty()) {
-                    throw std::runtime_error(
-                        "TrajectoryGeneratorClient::ComputeReference(): initialization seed is unavailable"
-                    );
-                }
-                // Keep the moving-state reset seed in history for the solver,
-                // but publish only a position/yaw hold until this generation
-                // has a successful plan. Use the seed's original pose/stamp
-                // even if a later state arrives while planning is pending.
-                const Reference seed =
-                    (*reference_trajectory_adapter_history_)[0].reference_trajectory().references()[0];
-                ref_out = seed.CopyWithNans();
-            }
-        }
-
-        if (!startup_error.empty()) {
-            throw std::runtime_error(startup_error);
-        }
-
-        if (!initial_plan_ready && !done()) {
-            RCLCPP_DEBUG(
-                node_->get_logger(),
-                "TrajectoryGeneratorClient::ComputeReference(): Asynchronous trajectory is still pending. Reusing initialization hold."
-            );
-        }
-
-        if (!busy()) {
-            if (!use_mpc || admitMpcPlanningRequest(state)) {
-                ComputeReferenceTrajectoryAsync(
-                    state,
-                    reference,
-                    set_reference,
-                    reset,
-                    trajectory_mode,
-                    use_mpc
-                );
-            } else {
-                RCLCPP_DEBUG(
-                    node_->get_logger(),
-                    "TrajectoryGeneratorClient::ComputeReference(): MPC planning is limited to the configured control step; reusing the cached trajectory."
-                );
-            }
-        } else {
-            RCLCPP_DEBUG(
-                node_->get_logger(),
-                "TrajectoryGeneratorClient::ComputeReference(): Previous asynchronous trajectory request is still busy; not submitting a new request."
-            );
-        }
-
+    if (!busy()) {
+        ComputeReferenceTrajectoryBlocking(
+            state,
+            reference,
+            set_reference,
+            reset,
+            trajectory_mode,
+            configuration_->GetParameter("/control/maneuver_controller/generate_trajectories_poll_period_ms").as_int()
+        );
     } else {
-
-        if (!busy()) {
-            if (!use_mpc || admitMpcPlanningRequest(state)) {
-                ComputeReferenceTrajectoryBlocking(
-                    state,
-                    reference,
-                    set_reference,
-                    reset,
-                    trajectory_mode,
-                    configuration_->GetParameter("/control/maneuver_controller/generate_trajectories_poll_period_ms").as_int(),
-                    use_mpc
-                );
-            } else {
-                RCLCPP_DEBUG(
-                    node_->get_logger(),
-                    "TrajectoryGeneratorClient::ComputeReference(): MPC planning is limited to the configured control step; reusing the cached trajectory."
-                );
-            }
-        } else {
-            RCLCPP_WARN(
-                node_->get_logger(),
-                "TrajectoryGeneratorClient::ComputeReference(): Previous blocking trajectory request is still busy; reusing latest reference trajectory."
-            );
-        }
-
-        ref_out = GetReferenceTrajectory().references()[0];
-
+        RCLCPP_WARN(
+            node_->get_logger(),
+            "TrajectoryGeneratorClient::ComputeReference(): Previous blocking trajectory request is still busy; reusing latest reference trajectory."
+        );
     }
 
-    // RCLCPP_DEBUG(
-    //     node_->get_logger(), 
-    //     "TrajectoryGeneratorClient::ComputeReference(): Reference computed: %f, %f, %f, %f.",
-    //     ref_out.position()[0],
-    //     ref_out.position()[1],
-    //     ref_out.position()[2],
-    //     ref_out.yaw()
-    // );
-
-    return ref_out;
+    return GetReferenceTrajectory().references()[0];
 
 }
 
@@ -241,8 +135,6 @@ Reference TrajectoryGeneratorClient::ComputeReference(
         std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
         ++trajectory_request_generation_;
         reference_trajectory_adapter_history_ = std::move(history);
-        last_mpc_submission_stamp_ns_.reset();
-        initial_plan_ready_ = false;
         last_request_success_ = true;
         last_error_message_ = std::string();
         busy_ = false;
@@ -273,46 +165,12 @@ Reference TrajectoryGeneratorClient::ComputeReference(
 
 }
 
-bool TrajectoryGeneratorClient::admitMpcPlanningRequest(const State & state) {
-    const double control_step_s = configuration_->GetParameter("/control/dt").as_double();
-    const long double control_step_ns = std::round(
-        static_cast<long double>(control_step_s) * 1.0e9L
-    );
-    if (
-        !std::isfinite(control_step_s) || control_step_s <= 0.0 ||
-        control_step_ns < 1.0L ||
-        control_step_ns > static_cast<long double>(std::numeric_limits<std::int64_t>::max())
-    ) {
-        throw std::runtime_error(
-            "TrajectoryGeneratorClient requires a positive finite /control/dt"
-        );
-    }
-
-    const std::int64_t state_stamp_ns = state.stamp().nanoseconds();
-    std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
-    if (!last_mpc_submission_stamp_ns_) {
-        last_mpc_submission_stamp_ns_ = state_stamp_ns;
-        return true;
-    }
-
-    const long double elapsed_ns = static_cast<long double>(state_stamp_ns)
-        - static_cast<long double>(*last_mpc_submission_stamp_ns_);
-    if (elapsed_ns < 0.0L || elapsed_ns >= control_step_ns) {
-        // A backwards source-clock jump establishes a fresh timeline rather
-        // than blocking submissions until the old clock value is reached.
-        last_mpc_submission_stamp_ns_ = state_stamp_ns;
-        return true;
-    }
-    return false;
-}
-
 void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     const State & state,
     const Reference & reference,
     bool set_reference,
     bool reset,
-    trajectory_mode_t trajectory_mode,
-    bool use_mpc
+    trajectory_mode_t trajectory_mode
 ) {
 
     std::uint64_t request_generation;
@@ -348,8 +206,6 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     request->reset = reset;
 
     request->trajectory_mode.mode = trajectory_mode;
-
-    request->use_mpc = use_mpc;
 
     // Send request
     auto future = client_->async_send_request(
@@ -416,7 +272,6 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     request->set_reference = set_reference;
     request->reset = reset;
     request->trajectory_mode.mode = trajectory_mode;
-    request->use_mpc = false;
 
     auto future = client_->async_send_request(
         request,
@@ -444,8 +299,7 @@ bool TrajectoryGeneratorClient::ComputeReferenceTrajectoryBlocking(
     bool set_reference,
     bool reset,
     trajectory_mode_t trajectory_mode,
-    unsigned int poll_period_ms,
-    bool use_mpc
+    unsigned int poll_period_ms
 ) {
 
     ComputeReferenceTrajectoryAsync(
@@ -453,8 +307,7 @@ bool TrajectoryGeneratorClient::ComputeReferenceTrajectoryBlocking(
         reference, 
         set_reference, 
         reset, 
-        trajectory_mode,
-        use_mpc
+        trajectory_mode
     );
 
     rclcpp::Time wait_start_time = node_->now();
@@ -609,8 +462,6 @@ void TrajectoryGeneratorClient::serviceResultCallback(
             "TrajectoryGeneratorClient::serviceResultCallback(): Trajectory generation failed." :
             response->error_message);
     if (response_success) {
-        initial_plan_ready_ = true;
-
         // A failed or empty replan must not overwrite this generation's last
         // usable trajectory.
         ReferenceTrajectoryAdapter reference_trajectory_adapter(response->reference_trajectory);

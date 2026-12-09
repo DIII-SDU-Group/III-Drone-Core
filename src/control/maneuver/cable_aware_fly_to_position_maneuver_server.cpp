@@ -244,8 +244,7 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 target_reference_,
                 true,
                 true,
-                trajectory_mode_t::cable_aware,
-                false
+                trajectory_mode_t::cable_aware
             );
             first_iteration_ = false;
             waiting_for_initial_plan_ = true;
@@ -345,8 +344,7 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 target_reference_,
                 false,
                 false,
-                trajectory_mode_t::cable_aware,
-                false
+                trajectory_mode_t::cable_aware
             );
         } else {
             RCLCPP_DEBUG(

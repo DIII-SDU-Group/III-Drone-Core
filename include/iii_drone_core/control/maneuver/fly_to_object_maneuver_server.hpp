@@ -294,31 +294,9 @@ namespace maneuver {
          */
         rclcpp::Time last_target_position_filter_update_time_;
 
-        /**
-         * @brief Whether an MPC maneuver has entered its final interpolation
-         * settle phase.
-         */
-        iii_drone::utils::Atomic<bool> mpc_settle_active_ = false;
-
-        /**
-         * @brief Whether the final interpolation settle trajectory needs a
-         * reset on the next reference computation.
-         */
-        iii_drone::utils::Atomic<bool> mpc_settle_first_iteration_ = false;
-
-        /**
-         * @brief Frozen target streamed during the final post-MPC interpolation
-         * settle phase.
-         */
-        iii_drone::utils::Atomic<iii_drone::control::Reference> mpc_settle_target_reference_;
-
         rclcpp::Time maneuver_start_time_;
 
         bool threshold_reached_logged_ = false;
-
-        bool settle_threshold_reached_logged_ = false;
-
-        bool final_reference_streamed_logged_ = false;
 
         bool success_timing_logged_ = false;
 
@@ -369,16 +347,6 @@ namespace maneuver {
          */
         iii_drone::control::Reference enforceMinimumTargetAltitude(
             const iii_drone::control::Reference & reference
-        ) const;
-
-        /**
-         * @brief True when the latest streamed interpolation reference is the
-         * final target reference used by the active trajectory. MPC maneuvers
-         * intentionally do not use this gate because their current reference is
-         * not guaranteed to terminate exactly at the target.
-         */
-        bool interpolationFinalReferenceStreamed(
-            const iii_drone::control::Reference & target_reference
         ) const;
 
         /**

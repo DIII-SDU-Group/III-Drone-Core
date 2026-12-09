@@ -39,7 +39,7 @@
 /*****************************************************************************/
 // III-Drone-Core:
 
-#include <iii_drone_core/control/trajectory_generator.hpp>
+#include <iii_drone_core/control/trajectory_mode.hpp>
 #include <iii_drone_core/control/trajectory_interpolator.hpp>
 #include <iii_drone_core/control/cable_aware_trajectory_planner.hpp>
 
@@ -149,11 +149,6 @@ namespace trajectory_generator_node {
 		 * @brief The configurator
 		 */
 		iii_drone::configuration::Configurator<rclcpp_lifecycle::LifecycleNode>::SharedPtr configurator_;
-
-        /**
-         * @brief The trajectory generator object
-         */
-        TrajectoryGenerator::SharedPtr trajectory_generator_;
 
         TrajectoryInterpolator::SharedPtr trajectory_interpolator_;
 
