@@ -85,10 +85,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_gripper_v_gate_center_y", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_gripper_v_gate_violation_grace_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_gripper_capture_z", double_t);
-    configurator.DeclareParameter("/control/maneuver_controller/cable_landing_reference_truncate_radius", double_t);
-    configurator.DeclareParameter("/control/maneuver_controller/cable_landing_target_upwards_velocity", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_reached_position_euclidean_distance_threshold", double_t);
-    configurator.DeclareParameter("/control/maneuver_controller/cable_landing_controller_type", string_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_line_pid_ascent_velocity", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_line_pid_max_along_velocity", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_line_pid_max_cross_velocity", double_t);
@@ -199,7 +196,6 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     iii_drone::control::maneuver_controller_node::detail::ConfigureFlyToObjectManeuverServer(
         configurator);
     configurator.CreateConfiguration("cable_landing_maneuver_server", {
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_target_upwards_velocity", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_min_z_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_max_z_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_max_initial_distance_error", double_t),
@@ -223,9 +219,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_v_gate_center_y", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_v_gate_violation_grace_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_capture_z", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_reference_truncate_radius", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_reached_position_euclidean_distance_threshold", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_controller_type", string_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_ascent_velocity", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_max_along_velocity", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_max_cross_velocity", double_t),
@@ -747,8 +741,7 @@ void ManeuverControllerNode::registerManeuverServers() {
         "cable_landing",
         configurator_->GetParameter("/control/maneuver_controller/maneuver_wait_for_execute_poll_ms").as_int(),
         configurator_->GetParameter("/control/maneuver_controller/maneuver_evaluate_done_poll_ms").as_int(),
-        configurator_->GetConfiguration("cable_landing_maneuver_server"),
-        trajectory_generator_client_
+        configurator_->GetConfiguration("cable_landing_maneuver_server")
     );
 
     RCLCPP_DEBUG(get_logger(), "ManeuverControllerNode::registerManeuverServers(): Registering cable landing maneuver server");

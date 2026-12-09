@@ -39,7 +39,7 @@ void DeclareFlyToObjectParameters(
     iii_drone::control::maneuver_controller_node::detail::LifecycleConfigurator & configurator)
 {
     using Type = rclcpp::ParameterType;
-    const std::array<std::pair<const char *, Type>, 15> parameters{{
+    const std::array<std::pair<const char *, Type>, 14> parameters{{
         {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/minimum_target_altitude", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", Type::PARAMETER_DOUBLE},
@@ -47,7 +47,6 @@ void DeclareFlyToObjectParameters(
         {"/control/maneuver_controller/reference_stream_timeout_ms", Type::PARAMETER_INTEGER},
         {"/control/maneuver_controller/maneuver_execution_period_ms", Type::PARAMETER_INTEGER},
         {"/tf/world_frame_id", Type::PARAMETER_STRING},
-        {"/control/maneuver_controller/cable_landing_controller_type", Type::PARAMETER_STRING},
         {"/control/maneuver_controller/controlled_cancel_max_deceleration_m_s2", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/controlled_cancel_max_jerk_m_s3", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/controlled_cancel_max_yaw_deceleration_rad_s2", Type::PARAMETER_DOUBLE},
@@ -88,45 +87,29 @@ TEST(ManeuverControllerConfigurationTest, TrajectoryClientViewDeclaresEveryRequi
     }
 }
 
-TEST(ManeuverControllerConfigurationTest, FlyToObjectViewCarriesLandingCapabilitySelector) {
+TEST(ManeuverControllerConfigurationTest, NoConfigurationSelectsACableLandingController) {
+    // Cable landing always runs the line PID. A stale parameter file that still
+    // names another controller is not declared and reaches no configuration view.
     RclcppContext context;
-    struct Case {
-        const char * landing_controller;
-        bool object_tracking_capable;
-    };
-    const std::array<Case, 2> cases{{
-        {"line_pid", true},
-        {"trajectory_generator", false},
-    }};
-    for (std::size_t i = 0; i < cases.size(); ++i) {
-        const auto & scenario = cases[i];
-        SCOPED_TRACE(scenario.landing_controller);
+    for (const char * stale : {"trajectory_generator", "mpc", "line_pid"}) {
+        SCOPED_TRACE(stale);
         rclcpp::NodeOptions options;
         options.parameter_overrides({
-            rclcpp::Parameter(
-                "/control/maneuver_controller/cable_landing_controller_type",
-                scenario.landing_controller),
-            rclcpp::Parameter(
-                "/control/maneuver_controller/reference_stream_timeout_ms", 1473),
+            rclcpp::Parameter("/control/maneuver_controller/cable_landing_controller_type", stale),
+            rclcpp::Parameter("/control/maneuver_controller/reference_stream_timeout_ms", 1473),
         });
         rclcpp_lifecycle::LifecycleNode node(
-            "fly_to_object_configuration_test_" + std::to_string(i), "/", options);
+            std::string("no_landing_selector_test_") + stale, "/", options);
         iii_drone::control::maneuver_controller_node::detail::LifecycleConfigurator configurator(
             &node, "maneuver_controller");
         DeclareFlyToObjectParameters(configurator);
         iii_drone::control::maneuver_controller_node::detail::ConfigureFlyToObjectManeuverServer(
             configurator);
         const auto configuration = configurator.GetConfiguration("fly_to_object_maneuver_server");
-        ASSERT_TRUE(configuration->HasParameter(
+        EXPECT_FALSE(configuration->HasParameter(
             "/control/maneuver_controller/cable_landing_controller_type"));
-        const auto selector = configuration->GetParameter(
-            "/control/maneuver_controller/cable_landing_controller_type");
-        EXPECT_EQ(selector.get_type(), rclcpp::ParameterType::PARAMETER_STRING);
-        EXPECT_EQ(selector.as_string(), scenario.landing_controller);
-        const bool supports_tracking = selector.as_string() == "line_pid";
-        EXPECT_EQ(supports_tracking, scenario.object_tracking_capable);
-        ASSERT_TRUE(configuration->HasParameter(
-            "/control/maneuver_controller/reference_stream_timeout_ms"));
+        EXPECT_FALSE(node.has_parameter(
+            "/control/maneuver_controller/cable_landing_controller_type"));
         EXPECT_EQ(configuration->GetParameter(
             "/control/maneuver_controller/reference_stream_timeout_ms").as_int(), 1473);
     }
@@ -147,8 +130,6 @@ TEST(ManeuverControllerConfigurationTest, FlyToObjectViewFeedsConfiguredCancella
     for (const auto & [name, value] : values) {
         overrides.emplace_back(name, value);
     }
-    overrides.emplace_back(
-        "/control/maneuver_controller/cable_landing_controller_type", "line_pid");
     rclcpp::NodeOptions options;
     options.parameter_overrides(overrides);
     rclcpp_lifecycle::LifecycleNode node("fly_to_object_cancellation_configuration_test", "/", options);

@@ -83,7 +83,7 @@ Most perception and target-related modules pass data around as transform matrice
 
 `State`, `Reference`, and `ReferenceTrajectory` are the common language used by controllers, mission logic, and parts of the CLI/GC stack. If you need to understand how the rest of the system reasons about motion, start there.
 
-The trajectory generator interpolates: FlyToPosition, FlyToObject and a cable landing with `cable_landing_controller_type: trajectory_generator` use the jerk-bounded interpolator (`/control/trajectory_interpolator/*`; the default `line_pid` landing does not use the generator), CableTakeoff uses a single fixed-target, jerk-bounded quintic on every profile, and cable-aware flights use the A* + LLS planner.
+The trajectory generator interpolates: FlyToPosition and FlyToObject use the jerk-bounded interpolator (`/control/trajectory_interpolator/*`), CableTakeoff uses a single fixed-target, jerk-bounded quintic on every profile, and cable-aware flights use the A* + LLS planner. Cable landing never uses the generator: it always runs the line PID (`cable_landing_line_pid_*`).
 
 ## OptiTrack Profile (`opti_track`)
 

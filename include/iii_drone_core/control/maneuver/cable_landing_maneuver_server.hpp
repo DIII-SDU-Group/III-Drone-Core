@@ -46,8 +46,6 @@
 #include <iii_drone_core/control/maneuver/hover_on_cable_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/cable_landing_latch_deadline.hpp>
 
-#include <iii_drone_core/control/trajectory_generator_client.hpp>
-
 #include <iii_drone_core/adapters/state_adapter.hpp>
 #include <iii_drone_core/adapters/reference_trajectory_adapter.hpp>
 
@@ -276,7 +274,6 @@ namespace maneuver {
          * @param wait_for_execute_poll_ms Wait for execute poll milliseconds
          * @param evaluate_done_poll_ms Evaluate done poll milliseconds
          * @param cable_landing_maneuver_server_parameters Cable landing maneuver server parameters
-         * @param trajectory_generator_client Trajectory generator client shared pointer
          */
         CableLandingManeuverServer(
             rclcpp_lifecycle::LifecycleNode * node,
@@ -284,8 +281,7 @@ namespace maneuver {
             const std::string & action_name,
             unsigned int wait_for_execute_poll_ms,
             unsigned int evaluate_done_poll_ms,
-            iii_drone::configuration::Configuration::SharedPtr cable_landing_maneuver_server_parameters,
-            iii_drone::control::TrajectoryGeneratorClient::SharedPtr trajectory_generator_client
+            iii_drone::configuration::Configuration::SharedPtr cable_landing_maneuver_server_parameters
         );
 
         /**
@@ -405,11 +401,6 @@ namespace maneuver {
         iii_drone::configuration::Configuration::SharedPtr configuration_;
 
         /**
-         * @brief The trajectory generator client shared pointer.
-         */
-        iii_drone::control::TrajectoryGeneratorClient::SharedPtr trajectory_generator_client_;
-
-        /**
          * @brief The target adapter.
          */
         iii_drone::utils::Atomic<iii_drone::adapters::TargetAdapter> target_adapter_;
@@ -507,8 +498,7 @@ namespace maneuver {
         ) const;
 
         /**
-         * @brief Whether the drone is within the safety zone where the safety margins apply
-         * and the reference is truncated.
+         * @brief Whether the drone is within the safety zone where the safety margins apply.
          * 
          * @param state The state.
          * @param target_reference The target reference.
@@ -574,21 +564,6 @@ namespace maneuver {
          * the estimate is frozen.
          */
         double gateHeight(double target_z_gripper) const;
-
-        /**
-         * @brief Truncates the reference to only velocity (sets position to nans).
-         * 
-         * @param reference The reference.
-         * @param state The state.
-         * @param target_reference The target reference.
-         * 
-         * @return truncated reference.
-         */
-        iii_drone::control::Reference truncateReferenceWithinSafetyZone(
-            const iii_drone::control::Reference & reference,
-            const iii_drone::control::State & state,
-            const iii_drone::control::Reference & target_reference
-        ) const;
 
     };
 

@@ -12,7 +12,7 @@ namespace control {
 	 */
 	enum trajectory_mode_t {
 		positional = 0,
-		cable_landing = 1,
+		// 1 was cable_landing: cable landing runs the line PID, never the generator.
 		cable_takeoff = 2,
 		cable_aware = 3,
 		bounded_positional = 4

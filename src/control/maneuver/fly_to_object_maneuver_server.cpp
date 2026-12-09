@@ -178,7 +178,7 @@ void FlyToObjectManeuverServer::startExecution(Maneuver & maneuver) {
 
     cda_handler->SetTarget(target_adapter_);
 
-    if (supportsObjectTracking()) {
+    {
         const auto binding = currentReferenceBinding();
         if (binding.request_identity != maneuver.requestIdentity() ||
             binding.execution_id == 0 || binding.reference_provider_name != action_name()) {
@@ -203,12 +203,6 @@ void FlyToObjectManeuverServer::startExecution(Maneuver & maneuver) {
         PrimeOwnedManagedReference(seed);
     }
 
-}
-
-bool FlyToObjectManeuverServer::supportsObjectTracking() const {
-    return configuration_->GetParameter(
-        "/control/maneuver_controller/cable_landing_controller_type").as_string() ==
-            "line_pid";
 }
 
 bool FlyToObjectManeuverServer::RetainsTrackedSource(
@@ -259,24 +253,18 @@ std::optional<Reference> FlyToObjectManeuverServer::TrackedTransitionRest(
 
 Reference FlyToObjectManeuverServer::initializationReference(const State & state) const {
     const auto binding = currentReferenceBinding();
-    if (supportsObjectTracking()) {
-        const Reference seed = terminalStartReferenceFor(binding.request_identity)
-            .value_or(Reference(state)).CopyWithNewStamp(node()->now());
-        const double minimum_altitude_m = awareness_handler()->ground_altitude_estimate() +
-            configuration_->GetParameter(
-                "/control/maneuver_controller/minimum_target_altitude").as_double();
-        std::string reason;
-        if (!ObjectTrackingSession::CanCertifyInitialSeed(seed,
-                std::min(static_cast<double>(seed.position()(2)), minimum_altitude_m),
-                controlledCancellationConfigFrom(configuration_), reason)) {
-            throw std::runtime_error("fly-to-object startup seed rejected: " + reason);
-        }
-        return seed;
+    const Reference seed = terminalStartReferenceFor(binding.request_identity)
+        .value_or(Reference(state)).CopyWithNewStamp(node()->now());
+    const double minimum_altitude_m = awareness_handler()->ground_altitude_estimate() +
+        configuration_->GetParameter(
+            "/control/maneuver_controller/minimum_target_altitude").as_double();
+    std::string reason;
+    if (!ObjectTrackingSession::CanCertifyInitialSeed(seed,
+            std::min(static_cast<double>(seed.position()(2)), minimum_altitude_m),
+            controlledCancellationConfigFrom(configuration_), reason)) {
+        throw std::runtime_error("fly-to-object startup seed rejected: " + reason);
     }
-    if (const auto seed = terminalStartReferenceFor(binding.request_identity)) {
-        return seed->CopyWithNewStamp(node()->now());
-    }
-    return ManeuverServer::initializationReference(state);
+    return seed;
 }
 
 bool FlyToObjectManeuverServer::canCancel() {

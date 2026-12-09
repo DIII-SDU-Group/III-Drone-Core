@@ -108,7 +108,6 @@ Configuration::SharedPtr makeConfiguration(
         {"/mission/max_failed_attempts_during_maneuver", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/mission/use_nans_when_hovering", rclcpp::ParameterType::PARAMETER_BOOL},
         {"/mission/get_reference_timeout_ms", rclcpp::ParameterType::PARAMETER_INTEGER},
-        {"/control/maneuver_controller/cable_landing_controller_type", rclcpp::ParameterType::PARAMETER_STRING},
         {"/control/maneuver_controller/minimum_target_altitude", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/tf/world_frame_id", rclcpp::ParameterType::PARAMETER_STRING},
         {"/tf/drone_frame_id", rclcpp::ParameterType::PARAMETER_STRING},
@@ -116,7 +115,6 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/fly_to_object_target_loss_grace_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
-        {"/control/maneuver_controller/cable_landing_target_upwards_velocity", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_max_initial_distance_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_min_target_cable_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -165,9 +163,6 @@ Configuration::SharedPtr makeConfiguration(
             if (name == "/mission/use_nans_when_hovering") {
                 return rclcpp::Parameter(name, false);
             }
-            if (name == "/control/maneuver_controller/cable_landing_controller_type") {
-                return rclcpp::Parameter(name, "line_pid");
-            }
             if (name == "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold") {
                 return rclcpp::Parameter(name, 0.15);
             }
@@ -184,8 +179,7 @@ Configuration::SharedPtr makeConfiguration(
                 return rclcpp::Parameter(name, 0.03);
             }
             if (name.find("/cable_landing_line_pid_") != std::string::npos ||
-                name.find("/cable_landing_gripper_v_gate_") != std::string::npos ||
-                name == "/control/maneuver_controller/cable_landing_target_upwards_velocity") {
+                name.find("/cable_landing_gripper_v_gate_") != std::string::npos) {
                 if (name == "/control/maneuver_controller/cable_landing_line_pid_max_dt_s") {
                     return rclcpp::Parameter(name, 0.2);
                 }
@@ -4245,19 +4239,10 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectSuccessKeepsFallbackForExp
     EXPECT_TRUE(fixture.scheduler.reference_stream_state_.valid);
     EXPECT_EQ(fixture.scheduler.reference_stream_state_.stream_id, hover_stream_id);
     EXPECT_GT(fixture.scheduler.reference_stream_state_.sequence, hover_sequence);
-    auto generator_service = fixture.node.create_service<
-        iii_drone_interfaces::srv::ComputeReferenceTrajectory>(
-            "/control/trajectory_generator/compute_reference_trajectory",
-            [](const std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Request>,
-               std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Response>) {});
-    auto generator_group = fixture.node.create_callback_group(
-        rclcpp::CallbackGroupType::MutuallyExclusive);
-    auto generator_client = std::make_shared<iii_drone::control::TrajectoryGeneratorClient>(
-        &fixture.node, fixture.config, generator_group);
     auto landing = std::make_shared<
         iii_drone::control::maneuver::CableLandingManeuverServer>(
             &fixture.node, fixture.awareness, "cable_landing", 1, 1,
-            fixture.config, generator_client);
+            fixture.config);
     fixture.scheduler.RegisterManeuverServer(
         iii_drone::control::maneuver::MANEUVER_TYPE_CABLE_LANDING, landing);
     AcceptedLandingGoal landing_goal("tracked_object_full_landing");
@@ -5411,19 +5396,10 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectStopSeedsLandingAfterAppli
     auto object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
             &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 1.0);
-    auto generator_service = fixture.node.create_service<
-        iii_drone_interfaces::srv::ComputeReferenceTrajectory>(
-            "/control/trajectory_generator/compute_reference_trajectory",
-            [](const std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Request>,
-               std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Response>) {});
-    auto generator_group = fixture.node.create_callback_group(
-        rclcpp::CallbackGroupType::MutuallyExclusive);
-    auto generator_client = std::make_shared<iii_drone::control::TrajectoryGeneratorClient>(
-        &fixture.node, fixture.config, generator_group);
     auto landing = std::make_shared<
         iii_drone::control::maneuver::CableLandingManeuverServer>(
             &fixture.node, fixture.awareness, "cable_landing", 1, 1,
-            fixture.config, generator_client);
+            fixture.config);
     fixture.scheduler.RegisterManeuverServer(
         iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT, object);
     fixture.scheduler.RegisterManeuverServer(
@@ -7190,17 +7166,9 @@ struct CableLandingLockHarness {
       goal_client_node(std::make_shared<rclcpp::Node>(name + "_goal_client")) {
         fixture.awareness->powerline_adapter_history_ = std::make_shared<
             iii_drone::utils::History<iii_drone::adapters::PowerlineAdapter>>(1);
-        generator_service = fixture.node.create_service<
-            iii_drone_interfaces::srv::ComputeReferenceTrajectory>(
-                "/control/trajectory_generator/compute_reference_trajectory",
-                [](const std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Request>,
-                   std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Response>) {});
-        generator_client = std::make_shared<iii_drone::control::TrajectoryGeneratorClient>(
-            &fixture.node, fixture.config,
-            fixture.node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive));
         landing = std::make_shared<iii_drone::control::maneuver::CableLandingManeuverServer>(
             &fixture.node, fixture.awareness, name + "_cable_landing", 1, 1,
-            fixture.config, generator_client);
+            fixture.config);
         const std::string action_name = "/" + name + "/accepted_cable_landing";
         goal_server = rclcpp_action::create_server<Action>(goal_server_node, action_name,
             [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Action::Goal>) {
@@ -7282,9 +7250,6 @@ struct CableLandingLockHarness {
     TerminalCompletionFixture fixture;
     rclcpp::Node::SharedPtr goal_server_node;
     rclcpp::Node::SharedPtr goal_client_node;
-    rclcpp::Service<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedPtr
-        generator_service;
-    iii_drone::control::TrajectoryGeneratorClient::SharedPtr generator_client;
     std::shared_ptr<iii_drone::control::maneuver::CableLandingManeuverServer> landing;
     rclcpp_action::Server<Action>::SharedPtr goal_server;
     rclcpp_action::Client<Action>::SharedPtr goal_client;

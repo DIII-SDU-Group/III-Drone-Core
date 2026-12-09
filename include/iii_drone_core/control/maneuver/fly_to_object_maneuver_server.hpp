@@ -141,7 +141,6 @@ namespace maneuver {
          * @return void
          */
         void startExecution(Maneuver & maneuver) override;
-        bool supportsObjectTracking() const;
 
         /**
          * @brief Whether the maneuver can be canceled, always returns true.

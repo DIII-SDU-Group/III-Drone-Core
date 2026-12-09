@@ -50,16 +50,14 @@ CableLandingManeuverServer::CableLandingManeuverServer(
     const std::string & action_name,
     unsigned int wait_for_execute_poll_ms,
     unsigned int evaluate_done_poll_ms,
-    iii_drone::configuration::Configuration::SharedPtr parameters,
-    iii_drone::control::TrajectoryGeneratorClient::SharedPtr trajectory_generator_client
+    iii_drone::configuration::Configuration::SharedPtr parameters
 ) : ManeuverServer(
     node,
     combined_drone_awareness_handler,
     action_name,
     wait_for_execute_poll_ms,
     evaluate_done_poll_ms
-),  configuration_(parameters),
-    trajectory_generator_client_(trajectory_generator_client) {
+),  configuration_(parameters) {
 
     createServer<iii_drone_interfaces::action::CableLanding>();
 
@@ -448,16 +446,6 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         target_adapter_->reference_frame_id().c_str()
     );
 
-    if (trajectory_generator_client_->busy()) {
-
-        std::string error_message = "CableLandingManeuverServer::startExecution(): Trajectory generator client is busy, cannot start execution of maneuver.";
-
-        RCLCPP_FATAL(node()->get_logger(), error_message.c_str());
-
-        throw std::runtime_error(error_message);
-
-    }
-
     const bool had_locked_pose = retry_after_abort && line_pid_has_last_cable_pose_;
     const pose_t previous_locked_pose = line_pid_last_cable_pose_world_;
 
@@ -517,71 +505,9 @@ bool CableLandingManeuverServer::canCancel() {
 
 Reference CableLandingManeuverServer::computeReference(const State & state) {
 
-    const std::string controller_type = configuration_->GetParameter(
-        "/control/maneuver_controller/cable_landing_controller_type"
-    ).as_string();
+    // The line PID is the only cable-landing controller.
+    return computeLinePidReference(state);
 
-    if (controller_type == "line_pid") {
-        return computeLinePidReference(state);
-    }
-
-    if (controller_type != "trajectory_generator") {
-        RCLCPP_WARN_THROTTLE(
-            node()->get_logger(),
-            *node()->get_clock(),
-            1000,
-            "CableLandingManeuverServer::computeReference(): Unknown controller_type='%s', falling back to trajectory generator.",
-            controller_type.c_str()
-        );
-    }
-
-    Reference target_reference = getUpdatedTargetReference(
-        state,
-        true
-    );
-
-    bool reset = first_iteration_;
-    bool set_reference = true;
-
-    first_iteration_ = false;
-
-    Reference ref;
-
-    try {
-
-        ref = trajectory_generator_client_->ComputeReference(
-            state,
-            target_reference,
-            set_reference,
-            reset,
-            trajectory_mode_t::cable_landing
-        );
-
-        Reference truncated_ref = truncateReferenceWithinSafetyZone(
-            ref,
-            state,
-            target_reference
-        );
-
-        return truncated_ref;
-
-    } catch (const std::runtime_error &e) {
-
-        RCLCPP_WARN(
-            node()->get_logger(),
-            "CableLandingManeuverServer::computeReference(): Could not compute reference."
-        );
-
-        has_failed_ = true;
-
-        return Reference(
-            state,
-            true,
-            true
-        );
-
-    }
-    
 }
 
 ReferenceStreamRecoveryDisposition CableLandingManeuverServer::referenceLossRecoveryDisposition(
@@ -1340,23 +1266,15 @@ std::shared_ptr<void> CableLandingManeuverServer::getFeedback(Maneuver &) {
 
     auto feedback = std::make_shared<iii_drone_interfaces::action::CableLanding::Feedback>();
 
-    ReferenceTrajectory reference_trajectory;
-
-    try {
-        reference_trajectory = trajectory_generator_client_->GetReferenceTrajectory();
-    } catch (const std::runtime_error &e) {
-        return std::static_pointer_cast<void>(feedback);
-    }
-
-    ReferenceTrajectoryAdapter reference_trajectory_adapter(reference_trajectory);
-
     State state = awareness_handler()->GetState();
 
     Reference target_reference = getUpdatedTargetReference(state);
 
     std::string world_frame_id = configuration_->GetParameter("/tf/world_frame_id").as_string();
 
-    feedback->planned_path = reference_trajectory_adapter.ToPathMsg(world_frame_id);
+    // The line PID plans no trajectory: planned_path carries only its frame.
+    feedback->planned_path.header.frame_id = world_frame_id;
+    feedback->planned_path.header.stamp = node()->now();
     feedback->vehicle_pose = StateAdapter(awareness_handler()->GetState()).ToPoseStampedMsg(world_frame_id);
     feedback->distance_vehicle_to_cable = (state.position() - target_reference.position()).norm();
 
@@ -1578,22 +1496,20 @@ Reference CableLandingManeuverServer::getUpdatedTargetReference(
 
         target_reference = Reference(
             target_transform.block<3, 1>(0, 3),
-            target_yaw,
-            vector_t(0,0,configuration_->GetParameter("/control/maneuver_controller/cable_landing_target_upwards_velocity").as_double())
+            target_yaw
         );
 
         RCLCPP_DEBUG_THROTTLE(
             node()->get_logger(),
             *node()->get_clock(),
             1000,
-            "CableLandingManeuverServer::getUpdatedTargetReference(): target_id=%d reference=[%.3f, %.3f, %.3f, raw_yaw=%.3f, axis_yaw=%.3f] upwards_velocity=%.3f",
+            "CableLandingManeuverServer::getUpdatedTargetReference(): target_id=%d reference=[%.3f, %.3f, %.3f, raw_yaw=%.3f, axis_yaw=%.3f]",
             target_adapter_->target_id(),
             target_reference->position()(0),
             target_reference->position()(1),
             target_reference->position()(2),
             raw_target_yaw,
-            target_reference->yaw(),
-            target_reference->velocity()(2)
+            target_reference->yaw()
         );
 
     }
@@ -2021,30 +1937,3 @@ bool CableLandingManeuverServer::isTargetWithinGripperVGate(
 
 }
 
-Reference CableLandingManeuverServer::truncateReferenceWithinSafetyZone(
-    const iii_drone::control::Reference & reference,
-    const iii_drone::control::State & state,
-    const iii_drone::control::Reference & target_reference
-) const {
-
-    if ((state.position() - target_reference.position()).norm() > configuration_->GetParameter("/control/maneuver_controller/cable_landing_reference_truncate_radius").as_double()) {
-
-        return reference;
-
-    }
-
-    return Reference(
-        point_t::Constant(NAN),
-        // The near-cable controller intentionally drops absolute position so
-        // PX4 follows its velocity channels.  Keep the trajectory yaw,
-        // however: clearing both yaw and yaw-rate creates an invalid Reference
-        // that the mission-side safety guard must reject.
-        reference.yaw(),
-        reference.velocity(),
-        reference.yaw_rate(),
-        reference.acceleration(),
-        reference.yaw_acceleration(),
-        reference.stamp()
-    );
-
-}
