@@ -11,7 +11,8 @@ here (docs/charger-gripper-safety.md):
   a latched gripper.
 - CLOSE (with the magnetic gripper: "arm"; the board reports OPEN until a
   conducting cable enters and latches) is always accepted.
-- OPEN is refused unless the board reports OPEN already (fresh frame), or PX4
+- OPEN is refused unless the board reports OPEN already (two consecutive
+  fresh frames over a board period: one frame is not trusted), or PX4
   reports the aircraft armed and airborne (not landed, maybe_landed,
   ground_contact or in free fall) with upward thrust of at least
   MIN_HOVER_THRUST_FRACTION of PX4's hover thrust, all from fresh samples, or
@@ -57,6 +58,12 @@ RESPONSE_REFUSED = 4
 # The board reports its status once per second; one late or lost frame
 # must not make it unknown.
 BOARD_FRAME_MAX_AGE_S = 2.5
+# The board's OPEN counts for the OPEN gate only when confirmed: this many
+# consecutive OPEN frames, no CLOSED frame or longer gap between them, over at
+# least this span (2026-12-08: the board's status flickers; one frame is not
+# trusted, in either direction).
+BOARD_OPEN_CONFIRM_FRAMES = 2
+BOARD_OPEN_CONFIRM_SPAN_S = 0.9
 # An accepted OPEN must read OPEN on the board within this time.
 OPEN_CONFIRM_TIMEOUT_S = 2.5
 # PX4 republishes vehicle_status and vehicle_land_detected at least at 1 Hz
@@ -241,6 +248,8 @@ class GripperController:
         self.last_command_time: Optional[float] = None
         self.board_status: Optional[int] = None
         self.last_frame_time: Optional[float] = None
+        self.open_run_since: Optional[float] = None
+        self.open_run_frames = 0
         self.link_up = False
         self.frame_since_link = False
         self.open_requested_at: Optional[float] = None
@@ -285,10 +294,28 @@ class GripperController:
     def board_fresh_status(self, now: float) -> Optional[int]:
         return self.board_status if self.board_fresh(now) else None
 
+    def board_open_confirmed(self, now: float) -> bool:
+        """The board reports OPEN in BOARD_OPEN_CONFIRM_FRAMES consecutive
+        fresh frames over at least BOARD_OPEN_CONFIRM_SPAN_S."""
+        return (self.board_fresh_status(now) == GRIPPER_STATUS_OPEN
+                and self.open_run_since is not None
+                and self.open_run_frames >= BOARD_OPEN_CONFIRM_FRAMES
+                and self.last_frame_time is not None
+                and self.last_frame_time - self.open_run_since >= BOARD_OPEN_CONFIRM_SPAN_S)
+
     def board_frame(self, status: int, now: float) -> None:
         """A valid status frame from the board."""
         status = int(status)
         changed = status != self.board_status or not self.frame_since_link
+        gap = self.last_frame_time is None or now - self.last_frame_time > BOARD_FRAME_MAX_AGE_S
+        if status == GRIPPER_STATUS_OPEN:
+            if gap or self.board_status != GRIPPER_STATUS_OPEN or self.open_run_since is None:
+                self.open_run_since = now
+                self.open_run_frames = 0
+            self.open_run_frames += 1
+        else:
+            self.open_run_since = None
+            self.open_run_frames = 0
         self.board_status = status
         self.last_frame_time = now
         self.frame_since_link = True
@@ -339,11 +366,14 @@ class GripperController:
             return f"the board's last status is {age:.1f} s old"
         if self.board_status == GRIPPER_STATUS_CLOSED:
             return "the board reports the gripper CLOSED (latched)"
+        if self.board_status == GRIPPER_STATUS_OPEN:
+            return (f"the board reports OPEN in {self.open_run_frames} frame(s), not yet confirmed "
+                    f"({BOARD_OPEN_CONFIRM_FRAMES} frames over {BOARD_OPEN_CONFIRM_SPAN_S:.1f} s)")
         return f"the board reports status {self.board_status}"
 
     def open_gate_problem(self, now: float, *, include_bench: bool = False) -> Optional[str]:
         """None when OPEN may be commanded now, else why not."""
-        if self.board_fresh_status(now) == GRIPPER_STATUS_OPEN:
+        if self.board_open_confirmed(now):
             return None
         if include_bench and self.bench_until is not None and now <= self.bench_until:
             return None

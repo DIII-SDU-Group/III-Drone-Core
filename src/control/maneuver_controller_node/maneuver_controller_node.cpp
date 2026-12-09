@@ -101,6 +101,18 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_line_pid_yaw_integral_limit", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_target_lock_max_orthogonal_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/use_gripper_status_condition", bool_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_latch_confirm_min_frames", int_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_latch_confirm_min_duration_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_latch_require_charging", bool_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_latch_min_charging_power_w", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_latch_charging_plateau_tolerance", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_landing_latch_push_timeout_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_hold_check_stages", int_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_hold_check_min_thrust_fraction", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_hold_check_stage_duration_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_hold_check_final_hold_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_hold_check_max_sink_m", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_hold_check_max_sink_velocity_m_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", double_t);
@@ -126,6 +138,11 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/cable_landing_reached_position_euclidean_distance_threshold", double_t),
         ConfigurationEntry("/control/maneuver_controller/combined_drone_awareness_pub_period_ms", int_t),
         ConfigurationEntry("/control/maneuver_controller/use_gripper_status_condition", bool_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_latch_confirm_min_frames", int_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_latch_confirm_min_duration_s", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_latch_require_charging", bool_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_latch_min_charging_power_w", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_latch_charging_plateau_tolerance", double_t),
         ConfigurationEntry("/tf/cable_gripper_frame_id", string_t),
         ConfigurationEntry("/tf/drone_frame_id", string_t),
         ConfigurationEntry("/tf/world_frame_id", string_t),
@@ -244,6 +261,17 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/cable_landing_target_lock_max_orthogonal_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/maneuver_execution_period_ms", int_t),
         ConfigurationEntry("/control/maneuver_controller/use_gripper_status_condition", bool_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_push_takeoff_request_acceleration", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_push_jerk", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_push_thrust_over_hover", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_push_max_thrust", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_stages", int_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_landing_latch_push_timeout_s", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_min_thrust_fraction", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_stage_duration_s", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_final_hold_s", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_max_sink_m", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_max_sink_velocity_m_s", double_t),
     });
     configurator.CreateConfiguration("cable_takeoff_maneuver_server", {
         ConfigurationEntry("/control/maneuver_controller/cable_takeoff_min_target_cable_distance", double_t),

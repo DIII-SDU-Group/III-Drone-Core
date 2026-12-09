@@ -197,6 +197,7 @@ set(III_DRONE_LIBRARY_SOURCES
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/object_tracking_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/fly_to_object_maneuver_server.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/cable_landing_maneuver_server.cpp"
+  "${PROJECT_SOURCE_DIR}/src/control/maneuver/cable_landing_latch_phase.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/cable_takeoff_maneuver_server.cpp"
 
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/maneuver_reference_client.cpp"
@@ -437,6 +438,9 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_gripper_landing_safety_test
     test/control/gripper_landing_safety_test.cpp
   )
+  iii_drone_core_add_isolated_gtest(iii_drone_core_cable_latch_confirmation_test
+    test/control/cable_latch_confirmation_test.cpp
+  )
   iii_drone_core_add_isolated_gtest(iii_drone_core_hover_thrust_meter_test
     test/control/hover_thrust_meter_test.cpp
   )
@@ -576,6 +580,9 @@ if (BUILD_TESTING)
   endif()
   if(TARGET iii_drone_core_gripper_landing_safety_test)
     target_include_directories(iii_drone_core_gripper_landing_safety_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+  endif()
+  if(TARGET iii_drone_core_cable_latch_confirmation_test)
+    target_include_directories(iii_drone_core_cable_latch_confirmation_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
   endif()
   if(TARGET iii_drone_core_hover_thrust_meter_test)
     target_include_directories(iii_drone_core_hover_thrust_meter_test PRIVATE ${III_DRONE_INCLUDE_DIRS})

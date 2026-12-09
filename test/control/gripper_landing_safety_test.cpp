@@ -28,18 +28,19 @@ GripperEvidence CommandedClose(GripperEvidence::Clock::time_point at) {
 
 }  // namespace
 
-// Latched is a fresh CLOSED frame: the board reports at 1 Hz, a frame older
-// than 2.5 s is unknown and never latched.
-TEST(GripperEvidence, LatchedOnlyOnAFreshClosedFrame) {
+// One fresh CLOSED frame is not a latch (2026-12-08); a frame older than
+// 2.5 s is unknown and never latched.
+TEST(GripperEvidence, OneClosedFrameIsNotALatch) {
     GripperEvidence evidence;
     EXPECT_FALSE(evidence.Latched(t0));
     EXPECT_FALSE(evidence.StatusFresh(t0));
     EXPECT_DOUBLE_EQ(evidence.StatusAgeS(t0), -1.0);
 
     evidence.OnStatus(true, t0);
-    EXPECT_TRUE(evidence.Latched(t0));
-    EXPECT_TRUE(evidence.Latched(t0 + 2500ms));
-    EXPECT_FALSE(evidence.Latched(t0 + 2501ms));
+    EXPECT_FALSE(evidence.Latched(t0));
+    EXPECT_TRUE(evidence.ClosedFrameFresh(t0 + 2500ms));
+    EXPECT_TRUE(evidence.LatchPending(t0 + 2500ms));
+    EXPECT_FALSE(evidence.ClosedFrameFresh(t0 + 2501ms));
     EXPECT_FALSE(evidence.FreshOpen(t0 + 2501ms));
     EXPECT_TRUE(evidence.LastStatusClosed());
     EXPECT_NEAR(evidence.StatusAgeS(t0 + 3s), 3.0, 1e-9);
