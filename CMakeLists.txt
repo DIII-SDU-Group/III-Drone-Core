@@ -391,7 +391,6 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}
 )
 
-# If building tests, merge the test/launch directory with the main launch directory
 if (BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   # Each test gets its own ROS domain: tests that serve the same services or
@@ -762,10 +761,6 @@ if (BUILD_TESTING)
     ament_target_dependencies(iii_drone_core_powerline_association_test ${dependencies})
   endif()
 
-  install(DIRECTORY
-    test/launch
-    DESTINATION share/${PROJECT_NAME}
-  )
 endif()
 
 ament_package()

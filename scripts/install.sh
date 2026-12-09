@@ -15,7 +15,7 @@ if [ "$1" != "--drone" ] && [ "$1" != "" ]; then
     exit 1
 fi
 
-sudo apt install -y tmux tmuxinator
+sudo apt install -y tmux
 
 # If $1 is equal to "--drone", install udev rules
 if [ "$1" = "--drone" ]; then
