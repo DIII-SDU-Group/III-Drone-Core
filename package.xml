@@ -39,6 +39,9 @@
 
   <depend>px4_msgs</depend>
 
+  <!-- flight_recorder (Supervision's per-flight bag) -->
+  <depend>rosbag2_transport</depend>
+
   <exec_depend>rclpy</exec_depend>
   <exec_depend>iwr6843aop_pub</exec_depend>
   <exec_depend>usb_cam</exec_depend>

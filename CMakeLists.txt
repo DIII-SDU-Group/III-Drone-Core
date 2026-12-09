@@ -346,6 +346,18 @@ custom_cpp_target(maneuver_controller
   "${PROJECT_SOURCE_DIR}/src/control/maneuver_controller_node/maneuver_controller_node.cpp"
 )
 
+# Flight recorder: Supervision's per-flight bag, rosbag2's recorder on the
+# events executor (src/utils/flight_recorder/flight_recorder_main.cpp). It
+# needs nothing of iii_drone_lib.
+find_package(rosbag2_transport REQUIRED)
+add_executable(flight_recorder
+  "${PROJECT_SOURCE_DIR}/src/utils/flight_recorder/flight_recorder_main.cpp"
+)
+ament_target_dependencies(flight_recorder rclcpp rosbag2_transport)
+install(TARGETS flight_recorder
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ############
 # Install ##
 ############
