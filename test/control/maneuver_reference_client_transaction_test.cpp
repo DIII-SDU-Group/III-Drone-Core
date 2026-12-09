@@ -154,6 +154,12 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/trajectory_interpolator/interpolation_max_yaw_acceleration_rad_s2", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/trajectory_interpolator/reference_trajectory_length_N", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/control/dt", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/use_gripper_status_condition", rclcpp::ParameterType::PARAMETER_BOOL},
+        {"/control/maneuver_controller/cable_latch_confirm_min_frames", rclcpp::ParameterType::PARAMETER_INTEGER},
+        {"/control/maneuver_controller/cable_latch_confirm_min_duration_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_latch_require_charging", rclcpp::ParameterType::PARAMETER_BOOL},
+        {"/control/maneuver_controller/cable_latch_min_charging_power_w", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_latch_charging_plateau_tolerance", rclcpp::ParameterType::PARAMETER_DOUBLE},
     };
     return std::make_shared<Configuration>(
         "maneuver-reference-client-transaction-test",
@@ -165,6 +171,24 @@ Configuration::SharedPtr makeConfiguration(
         ) -> rclcpp::Parameter {
             if (name == "/mission/use_nans_when_hovering") {
                 return rclcpp::Parameter(name, false);
+            }
+            // The cable landing's gripper end is covered by
+            // cable_latch_confirmation_test; these tests drive the line PID.
+            if (name == "/control/maneuver_controller/use_gripper_status_condition" ||
+                name == "/control/maneuver_controller/cable_latch_require_charging") {
+                return rclcpp::Parameter(name, false);
+            }
+            if (name == "/control/maneuver_controller/cable_latch_confirm_min_frames") {
+                return rclcpp::Parameter(name, 4);
+            }
+            if (name == "/control/maneuver_controller/cable_latch_confirm_min_duration_s") {
+                return rclcpp::Parameter(name, 2.5);
+            }
+            if (name == "/control/maneuver_controller/cable_latch_min_charging_power_w") {
+                return rclcpp::Parameter(name, 5.0);
+            }
+            if (name == "/control/maneuver_controller/cable_latch_charging_plateau_tolerance") {
+                return rclcpp::Parameter(name, 0.2);
             }
             if (name == "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold") {
                 return rclcpp::Parameter(name, 0.15);

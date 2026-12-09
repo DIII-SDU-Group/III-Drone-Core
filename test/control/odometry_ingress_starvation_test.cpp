@@ -24,6 +24,9 @@ namespace {
 
 rclcpp::Parameter awarenessParameter(const std::string & name) {
     if (name.rfind("/tf/", 0) == 0) return rclcpp::Parameter(name, std::string("frame"));
+    if (name.find("cable_latch_confirm_min_frames") != std::string::npos) return rclcpp::Parameter(name, 4);
+    if (name.find("cable_latch_confirm_min_duration_s") != std::string::npos) return rclcpp::Parameter(name, 2.5);
+    if (name.find("cable_latch_require_charging") != std::string::npos) return rclcpp::Parameter(name, false);
     if (name.find("use_gripper_status_condition") != std::string::npos) {
         return rclcpp::Parameter(name, false);
     }
@@ -54,6 +57,11 @@ TEST(OdometryIngress, StaysContinuousWhileTheDefaultCallbackGroupIsBlocked) {
                 "/control/maneuver_controller/landed_altitude_threshold",
                 "/control/maneuver_controller/on_cable_max_euc_distance",
                 "/control/maneuver_controller/use_gripper_status_condition",
+                "/control/maneuver_controller/cable_latch_confirm_min_frames",
+                "/control/maneuver_controller/cable_latch_confirm_min_duration_s",
+                "/control/maneuver_controller/cable_latch_require_charging",
+                "/control/maneuver_controller/cable_latch_min_charging_power_w",
+                "/control/maneuver_controller/cable_latch_charging_plateau_tolerance",
                 "/tf/cable_gripper_frame_id", "/tf/drone_frame_id",
                 "/tf/ground_frame_id", "/tf/world_frame_id"}) {
             entries.push_back({name, awarenessParameter(name).get_type()});

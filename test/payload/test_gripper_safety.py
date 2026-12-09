@@ -257,9 +257,30 @@ def test_open_on_a_board_that_reports_open_is_allowed_on_the_ground():
     controller.link_opened(0.0)
     controller.board_frame(OPEN, 0.0)
     assert controller.request("close", 0.2) == (RESPONSE_SUCCESS, "")
-    assert controller.request("open", 0.4) == (RESPONSE_SUCCESS, "")
+    controller.board_frame(OPEN, 1.0)
+    on_ground(px4, 1.0)
+    assert controller.request("open", 1.2) == (RESPONSE_SUCCESS, "")
     assert board.writes == ["close", "open"]
     assert controller.command == COMMAND_OPEN and controller.command_source == "command"
+
+
+def test_one_open_frame_is_not_trusted_by_the_open_gate():
+    """2026-12-08: the board's status flickers; one OPEN frame between CLOSED
+    frames must not let an OPEN through to a latched gripper."""
+    controller, board, px4 = make()
+    perched(px4, 0.0)
+    controller.link_opened(0.0)
+    controller.board_frame(CLOSED, 0.0)
+    controller.board_frame(OPEN, 1.0)  # a flicker
+    perched(px4, 1.1)
+    code, message = controller.request("open", 1.1)
+    assert code == RESPONSE_REFUSED and "not yet confirmed" in message
+    controller.board_frame(CLOSED, 2.0)
+    controller.board_frame(OPEN, 3.0)
+    controller.board_frame(OPEN, 4.0)
+    perched(px4, 4.1)
+    assert controller.request("open", 4.1) == (RESPONSE_SUCCESS, "")
+    assert board.writes.count("open") == 1
 
 
 def test_open_is_accepted_in_flight_with_upward_thrust_and_confirmed_by_the_board():
@@ -659,7 +680,9 @@ def test_an_operator_open_the_gate_allows_logs_no_override():
     on_ground(px4, 0.0)
     controller.link_opened(0.0)
     controller.board_frame(OPEN, 0.1)
-    code, message = controller.request("open", 0.2, operator_override=True)
+    controller.board_frame(OPEN, 1.1)
+    on_ground(px4, 1.1)
+    code, message = controller.request("open", 1.2, operator_override=True)
     assert code == RESPONSE_SUCCESS and message.endswith("the OPEN gate holds")
     assert not [text for level, text in logs.lines if level == "warn"]
 

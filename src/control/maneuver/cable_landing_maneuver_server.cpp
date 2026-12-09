@@ -481,6 +481,25 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         latch_deadline_failure_logged_ = false;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        latch_phase_ = LatchPhase::kApproach;
+        latch_push_.reset();
+        latch_push_rise_guard_ = CablePushRiseGuard();
+        stall_since_.reset();
+        hold_check_ = CableHoldCheck();
+        latch_phase_failure_.clear();
+        latch_phase_failure_logged_ = false;
+        latch_phase_success_logged_ = false;
+        // The hold check refers its thrust stages to the hover thrust of the
+        // free flight before the landing (PX4's estimate drifts against the
+        // conductor, and nothing is measured while pressed against it).
+        const auto measured = cda_handler->measured_hover_thrust();
+        landing_hover_thrust_ = measured
+            ? std::optional<double>(measured->hover_thrust) : std::nullopt;
+    }
+    cda_handler->SetCableContact(false);
+
     cda_handler->SetTarget(target_adapter_);
 
 }
@@ -503,7 +522,7 @@ bool CableLandingManeuverServer::canCancel() {
     );
 }
 
-Reference CableLandingManeuverServer::computeReference(const State & state) {
+Reference CableLandingManeuverServer::computeApproachReference(const State & state) {
 
     // The line PID is the only cable-landing controller.
     return computeLinePidReference(state);
@@ -1084,13 +1103,21 @@ bool CableLandingManeuverServer::hasSucceeded(Maneuver &) {
 
     if (configuration_->GetParameter("/control/maneuver_controller/use_gripper_status_condition").as_bool()) {
 
-        // Only a fresh CLOSED frame: a status the board stopped refreshing
-        // is unknown, never latched.
-        if (cda_handler->gripper_latched()) {
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "CableLandingManeuverServer::hasSucceeded(): Gripper reports latched (fresh CLOSED), succeeded."
-            );
+        // Only a confirmed latch whose conductor was seen carrying the
+        // aircraft (CableHoldCheck), with the latch still confirmed now.
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        if (latch_phase_ == LatchPhase::kPassed && cda_handler->gripper_latched(now)) {
+            if (!latch_phase_success_logged_) {
+                latch_phase_success_logged_ = true;
+                RCLCPP_INFO(
+                    node()->get_logger(),
+                    "CableLandingManeuverServer::hasSucceeded(): latch confirmed (%s) and the conductor carries the "
+                    "aircraft (thrust down to %.2f x hover thrust %.3f, largest sink %.3f m): succeeded.",
+                    cda_handler->gripper_evidence().DescribeStatus(now).c_str(),
+                    hold_check_.StageFraction(), hold_check_.hover_thrust(), hold_check_.max_sink_seen()
+                );
+            }
             return true;
         }
 
@@ -1122,13 +1149,33 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
 
     auto cda_handler = awareness_handler();
 
+    {
+        std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        if (latch_phase_ == LatchPhase::kFailed) {
+            if (!latch_phase_failure_logged_) {
+                latch_phase_failure_logged_ = true;
+                RCLCPP_ERROR(
+                    node()->get_logger(),
+                    "CableLandingManeuverServer::hasFailed(): %s; holding position, no landing on the cable.",
+                    latch_phase_failure_.c_str()
+                );
+            }
+            return true;
+        }
+    }
+
     // The landing must end in a latched gripper within a bounded time: an
     // unarmed gripper (or one that never latches) would keep the vehicle
     // climbing into the conductor, also while the geometric on-cable test
     // below passes.
     {
         const auto now = std::chrono::steady_clock::now();
-        const bool latched = cda_handler->gripper_latched(now);
+        // From contact the latch push bounds the landing itself.
+        bool latched = cda_handler->gripper_latched(now);
+        {
+            std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+            latched = latched || latch_phase_ != LatchPhase::kApproach;
+        }
         // Contact as Core sees it: the (frozen) conductor estimate at the
         // gripper's capture height. The landing keeps ascending against the
         // conductor until the latch; only then does the window start.
@@ -1293,6 +1340,8 @@ void CableLandingManeuverServer::publishResultAndFinalize(
         maneuver_result_type == MANEUVER_RESULT_TYPE_ABORT &&
         line_pid_lock_owned_by_execution_.Load() && line_pid_has_last_cable_pose_;
     line_pid_lock_owned_by_execution_ = false;
+
+    awareness_handler()->SetCableContact(false);
 
     auto result = std::make_shared<iii_drone_interfaces::action::CableLanding::Result>();
     auto goal_handle = std::static_pointer_cast<GoalHandleCableLanding>(maneuver.goal_handle());

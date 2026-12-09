@@ -45,6 +45,8 @@
 
 #include <iii_drone_core/control/maneuver/hover_on_cable_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/cable_landing_latch_deadline.hpp>
+#include <iii_drone_core/control/maneuver/cable_hold_check.hpp>
+#include <iii_drone_core/control/maneuver/cable_push_profile.hpp>
 
 #include <iii_drone_core/adapters/state_adapter.hpp>
 #include <iii_drone_core/adapters/reference_trajectory_adapter.hpp>
@@ -449,6 +451,59 @@ namespace maneuver {
         CableLandingLatchDeadline latch_deadline_;
         bool latch_deadline_failure_logged_ = false;
         mutable rclcpp::Time gripper_v_gate_violation_started_;
+
+        /**
+         * @brief The landing's end (with use_gripper_status_condition),
+         * after the 2026-12-08 false cable landings:
+         * - kApproach: the line PID ascends to the conductor;
+         * - kPush: contact (a CLOSED frame, the gripper at capture height, or
+         *   the ascent stalled near the conductor): a bounded upward push
+         *   (cable_push_thrust_over_hover x the measured hover thrust, capped
+         *   at cable_push_max_thrust) presses the gripper onto the conductor
+         *   until the latch is confirmed (GripperEvidence::Latched), for at
+         *   most cable_landing_latch_push_timeout_s without a CLOSED frame;
+         *   the line PID's velocity setpoint pushed only about 1.1 x hover in
+         *   the field, too little to latch;
+         * - kHoldCheck: CableHoldCheck, a staged thrust reduction below
+         *   hover: the conductor must carry the aircraft;
+         * - kPassed: the landing succeeds while the latch stays confirmed;
+         * - kFailed: a latch lost after confirmation, a hold check that
+         *   failed, a push that timed out or rose off the conductor: hold
+         *   position (hover) and fail the landing. Never a Land.
+         */
+        enum class LatchPhase { kApproach, kPush, kHoldCheck, kPassed, kFailed };
+
+        /** The approach reference (the line PID). */
+        Reference computeApproachReference(const State & state);
+
+        /** Advances the latch phases and returns the reference; latch_phase_mutex_ held. */
+        Reference latchPhaseReference(const State & state, const Reference & approach_reference,
+            std::chrono::steady_clock::time_point now);
+
+        /** Contact with the conductor during the approach; latch_phase_mutex_ held. */
+        bool contactDetected(const State & state, const Reference & approach_reference,
+            std::chrono::steady_clock::time_point now);
+
+        void startLatchPush(const State & state, std::chrono::steady_clock::time_point now,
+            const char * cause);
+        Reference latchPushReference(const State & state, std::chrono::steady_clock::time_point now);
+        Reference holdCheckReference(const State & state, std::chrono::steady_clock::time_point now);
+        void failLatchPhase(const State & state, const std::string & reason);
+        CableHoldCheck::Config holdCheckConfig() const;
+
+        mutable std::mutex latch_phase_mutex_;
+        LatchPhase latch_phase_ = LatchPhase::kApproach;
+        std::optional<CablePushProfile> latch_push_;
+        CablePushRiseGuard latch_push_rise_guard_;
+        std::chrono::steady_clock::time_point latch_push_started_at_{};
+        std::optional<std::chrono::steady_clock::time_point> stall_since_;
+        CableHoldCheck hold_check_;
+        std::string latch_phase_failure_;
+        bool latch_phase_failure_logged_ = false;
+        bool latch_phase_success_logged_ = false;
+        Reference latch_failure_hold_;
+        // The hover thrust measured in free flight before this landing.
+        std::optional<double> landing_hover_thrust_;
 
         /**
          * @brief Get updated target reference. 

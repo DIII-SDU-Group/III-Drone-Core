@@ -49,6 +49,8 @@
 #include <iii_drone_interfaces/msg/powerline.hpp>
 #include <iii_drone_interfaces/msg/gripper_status.hpp>
 #include <iii_drone_interfaces/msg/gripper_command_state.hpp>
+#include <iii_drone_interfaces/msg/charger_status.hpp>
+#include <std_msgs/msg/float32.hpp>
 #include <iii_drone_interfaces/msg/target.hpp>
 #include <iii_drone_interfaces/msg/combined_drone_awareness.hpp>
 #include <iii_drone_interfaces/msg/state.hpp>
@@ -422,9 +424,12 @@ namespace control {
         bool gripper_open() const;
 
         /**
-         * @brief The board reported CLOSED (latched on a conductor) in a frame
-         * received at most GripperEvidence::kStatusMaxAge ago. A missing or
-         * older status is unknown, never latched.
+         * @brief The board's CLOSED is confirmed as a latch
+         * (GripperEvidence::Latched: a run of consecutive CLOSED frames per
+         * cable_latch_confirm_min_frames / _min_duration_s) and its last frame
+         * was received at most GripperEvidence::kStatusMaxAge ago. A single
+         * CLOSED frame, an OPEN frame or a missing or older status is never
+         * latched.
          */
         bool gripper_latched(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
 
@@ -438,6 +443,18 @@ namespace control {
          * @brief A fresh board frame reports the gripper OPEN (not latched).
          */
         bool gripper_fresh_open(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
+        /**
+         * @brief The board's OPEN is confirmed (GripperEvidence::ReleaseConfirmed:
+         * two consecutive fresh OPEN frames over a board period).
+         */
+        bool gripper_release_confirmed(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+
+        /**
+         * @brief The cable landing reports that it pushes against the
+         * conductor: the hover thrust is not measured meanwhile.
+         */
+        void SetCableContact(bool contact) { cable_contact_.store(contact); }
 
         /**
          * @brief The charger/gripper node commands CLOSE (the gripper is
@@ -636,6 +653,7 @@ namespace control {
 		rclcpp::Subscription<px4_msgs::msg::VehicleLocalPositionSetpoint>::SharedPtr vehicle_local_position_setpoint_sub_;
 		iii_drone::utils::Atomic<std::optional<Px4ThrustSetpoint>> px4_thrust_setpoint_;
 		HoverThrustMeter hover_thrust_meter_;
+		std::atomic<bool> cable_contact_{false};
 		mutable std::mutex hover_thrust_meter_mutex_;
 
         /**
@@ -837,6 +855,10 @@ namespace control {
          * (/payload/charger_gripper/gripper_commanded).
          */
         rclcpp::Subscription<iii_drone_interfaces::msg::GripperCommandState>::SharedPtr gripper_commanded_sub_;
+
+        /** The charger's status and power (latch evidence with require_charging). */
+        rclcpp::Subscription<iii_drone_interfaces::msg::ChargerStatus>::SharedPtr charger_status_sub_;
+        rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr charging_power_sub_;
 
         /**
          * @brief Updates the combined drone awareness from the gripper status.
