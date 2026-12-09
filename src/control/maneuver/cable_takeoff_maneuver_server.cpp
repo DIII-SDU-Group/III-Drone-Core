@@ -390,7 +390,7 @@ Reference CableTakeoffManeuverServer::computeReference(const State & state) {
 
     } catch (const std::runtime_error &e) {
 
-        RCLCPP_ERROR(node()->get_logger(), "CableTakeoffManeuverServer::computeReference(): %s", e.what());
+        RCLCPP_ERROR(node()->get_logger(), "CableTakeoffManeuverServer::computeReference(): %s", e.what());  // log: once-per-goal (the maneuver fails)
 
         has_failed_ = true;
 
@@ -441,7 +441,7 @@ Reference CableTakeoffManeuverServer::computeReference(const State & state) {
         auto hover = std::static_pointer_cast<HoverManeuverServer>(
             registered_maneuvers().at(MANEUVER_TYPE_HOVER));
         hover->AdoptTerminalHold(hold, current_maneuver().Load().requestIdentity());
-        RCLCPP_INFO(node()->get_logger(),
+        RCLCPP_INFO(node()->get_logger(),  // log: once-per-goal (terminal tracking starts once)
             "CableTakeoff terminal tracking started: pose error %.3f, correction authority %.3f m",
             CableTakeoffPoseNorm(state, target_reference), limits.max_offset_m);
         return hold->GetReference();

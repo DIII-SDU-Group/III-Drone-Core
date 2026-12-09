@@ -253,7 +253,7 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
                 seeded = terminal_seed_.has_value();
             }
-            RCLCPP_INFO(
+            RCLCPP_INFO(  // log: once-per-goal (first iteration)
                 node()->get_logger(),
                 "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request; holding %s until trajectory is available.",
                 seeded ? "the predecessor's terminal rest command" : "current position"
@@ -280,7 +280,7 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
                 terminal_seed_.reset();
             }
-            RCLCPP_INFO(
+            RCLCPP_INFO(  // log: edge waiting_for_initial_plan_
                 node()->get_logger(),
                 "CableAwareFlyToPositionManeuverServer::computeReference(): Initial cable-aware trajectory ready; streaming planned references."
             );
@@ -360,7 +360,7 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
 
         return ref;
     } catch (std::runtime_error & e) {
-        RCLCPP_ERROR(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::computeReference(): %s", e.what());
+        RCLCPP_ERROR(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::computeReference(): %s", e.what());  // log: once-per-goal (the maneuver fails)
         has_failed_ = true;
         return Reference(state);
     }

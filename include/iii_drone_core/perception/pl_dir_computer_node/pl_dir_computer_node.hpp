@@ -11,6 +11,8 @@
 #include <iostream>
 #include <chrono>
 #include <mutex>
+
+#include <iii_drone_core/utils/sustained_condition.hpp>
 #include <fstream>
 
 /*****************************************************************************/
@@ -157,6 +159,9 @@ namespace pl_dir_computer_node {
         );
 
     private:
+        // A missing world->drone transform that lasts (logged once, and its return).
+        iii_drone::utils::SustainedCondition tf_missing_{std::chrono::seconds(2)};
+
         /**
          * @brief Configurator object
          */

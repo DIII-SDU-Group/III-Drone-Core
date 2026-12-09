@@ -625,9 +625,11 @@ Reference CableLandingManeuverServer::computeLinePidReference(const State & stat
             gripper_y_axis_world.normalize();
         }
     } catch (const tf2::TransformException & e) {
-        RCLCPP_WARN(
+        RCLCPP_WARN_THROTTLE(
             node()->get_logger(),
-            "CableLandingManeuverServer::computeLinePidReference(): Could not transform gripper axis to world: %s",
+            *node()->get_clock(),
+            1000,
+            "CableLanding: could not transform the gripper axis to world: %s; the landing fails",
             e.what()
         );
         has_failed_ = true;
@@ -847,9 +849,11 @@ bool CableLandingManeuverServer::getGripperPositionInWorld(
         gripper_position_world = vectorFromTransformMsg(world_T_gripper.transform);
         return true;
     } catch (const tf2::TransformException & e) {
-        RCLCPP_WARN(
+        RCLCPP_WARN_THROTTLE(
             node()->get_logger(),
-            "CableLandingManeuverServer::getGripperPositionInWorld(): Could not transform gripper to world: %s",
+            *node()->get_clock(),
+            1000,
+            "CableLanding: could not transform the gripper to world: %s",
             e.what()
         );
         return false;
@@ -1904,9 +1908,13 @@ bool CableLandingManeuverServer::isTargetWithinGripperVGate(
 
     const double height = reference_z - apex_z;
     if (height <= 0.0 || half_width_at_reference_z <= 0.0) {
-        RCLCPP_WARN(
+        // A configuration fault, checked on every call: ERROR, once per 5 s.
+        RCLCPP_ERROR_THROTTLE(
             node()->get_logger(),
-            "CableLandingManeuverServer::isTargetWithinGripperVGate(): Invalid V gate configuration: apex_z=%.4f reference_z=%.4f half_width_at_reference_z=%.4f",
+            *node()->get_clock(),
+            5000,
+            "CableLanding: invalid V gate configuration: apex_z=%.4f reference_z=%.4f half_width_at_reference_z=%.4f; "
+            "the target counts as outside the gate",
             apex_z,
             reference_z,
             half_width_at_reference_z

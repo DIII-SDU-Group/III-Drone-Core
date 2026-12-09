@@ -1317,6 +1317,7 @@ void ManeuverScheduler::getReferenceServiceCallback(
 
 }
 
+// log: per-request
 void ManeuverScheduler::clearManeuverQueueServiceCallback(
     const std::shared_ptr<iii_drone_interfaces::srv::ClearManeuverQueue::Request> request,
     std::shared_ptr<iii_drone_interfaces::srv::ClearManeuverQueue::Response> response
@@ -2240,7 +2241,7 @@ void ManeuverScheduler::acknowledgeReferenceStream(
                     reference_stream_state_.paused = false;
                     reference_stream_state_.generation_started =
                         std::chrono::steady_clock::now();
-                    RCLCPP_INFO(
+                    RCLCPP_INFO(  // log: edge committed_waiting_for_applied
                         node_->get_logger(),
                         "Reference stream %s received first applied acknowledgement at "
                         "sequence %lu; releasing rebased maneuver.",

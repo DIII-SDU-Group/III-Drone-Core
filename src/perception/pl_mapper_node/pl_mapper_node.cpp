@@ -2,6 +2,7 @@
 // Includes
 /*****************************************************************************/
 
+#include <algorithm>
 #include "iii_drone_core/perception/pl_mapper_node/pl_mapper_node.hpp"
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
 
@@ -190,10 +191,43 @@ PowerlineMapperNode::PowerlineMapperNode(
             }
 
             if (state_pub_->is_activated()) state_pub_->publish(std::move(msg));
+
+            checkMmWaveStall();
         }
     );
 
     RCLCPP_INFO(this->get_logger(), "PowerlineMapperNode::PowerlineMapperNode(): PL mapper ready");
+
+}
+
+void PowerlineMapperNode::checkMmWaveStall() {
+
+    // Runs on the 1 Hz state timer: a radar stream that stops while RUNNING
+    // is logged once, its return once.
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool running = pl_mapper_state_ == pl_mapper_state_running;
+    if (!running) {
+        mmwave_was_running_ = false;
+        mmwave_stall_reported_ = false;
+        return;
+    }
+    if (!mmwave_was_running_) {
+        mmwave_was_running_ = true;
+        mmwave_running_since_steady_ns_ = now_ns;
+        waiting_for_direction_reported_ = false;
+    }
+    const int64_t last_ns = std::max<int64_t>(last_mmwave_receipt_steady_ns_, mmwave_running_since_steady_ns_);
+    const double age_s = static_cast<double>(now_ns - last_ns) * 1e-9;
+    if (age_s > 2.0 && !mmwave_stall_reported_) {
+        mmwave_stall_reported_ = true;
+        RCLCPP_WARN(  // log: edge mmwave_stall_reported_
+            this->get_logger(), "pl_mapper: no mmWave point cloud for %.1f s while running", age_s);
+    } else if (age_s <= 2.0 && mmwave_stall_reported_) {
+        mmwave_stall_reported_ = false;
+        RCLCPP_INFO(  // log: edge mmwave_stall_reported_
+            this->get_logger(), "pl_mapper: mmWave point cloud resumed");
+    }
 
 }
 
@@ -602,12 +636,17 @@ PowerlineMapperNode::on_shutdown(const rclcpp_lifecycle::State & state) {
 
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
 PowerlineMapperNode::on_error(const rclcpp_lifecycle::State & state) {
-    RCLCPP_FATAL(this->get_logger(), "PowerlineMapperNode::on_error(): Lifecycle transition failed.");
+    // ERROR, not FATAL: the process lives on (FATAL is for a process end).
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "PowerlineMapperNode: lifecycle error from state %s; see the preceding error",
+        state.label().c_str());
 
     return rclcpp_lifecycle::LifecycleNode::on_error(state);
 
 }
 
+// log: per-request (the PL mapper command service)
 void PowerlineMapperNode::plMapperCommandCallback(
     const std::shared_ptr<iii_drone_interfaces::srv::PLMapperCommand::Request> request,
     std::shared_ptr<iii_drone_interfaces::srv::PLMapperCommand::Response> response
@@ -788,13 +827,28 @@ void PowerlineMapperNode::predictCallback() {
 
             } catch(tf2::TransformException & ex) {
 
-                RCLCPP_DEBUG(
-                    this->get_logger(), 
-                    "Could not get odometry transform, frame drone to world"
-                );
+                double missing_s = 0.0;
+                if (
+                    tf_missing_.Observe(true, std::chrono::steady_clock::now(), missing_s)
+                    == iii_drone::utils::SustainedCondition::Edge::Began
+                ) {
+                    RCLCPP_WARN(  // log: edge tf_missing_
+                        this->get_logger(),
+                        "pl_mapper: TF world->drone unavailable for %.1f s: %s; lines not predicted",
+                        missing_s, ex.what());
+                }
 
                 return;
 
+            }
+
+            double missing_s = 0.0;
+            if (
+                tf_missing_.Observe(false, std::chrono::steady_clock::now(), missing_s)
+                == iii_drone::utils::SustainedCondition::Edge::Ended
+            ) {
+                RCLCPP_INFO(  // log: edge tf_missing_
+                    this->get_logger(), "pl_mapper: TF world->drone available again after %.1f s", missing_s);
             }
 
             pose_t drone_pose = poseFromTransformMsg(tf.transform);
@@ -826,7 +880,14 @@ void PowerlineMapperNode::mmWaveCallback(const sensor_msgs::msg::PointCloud2::Sh
 
     }
 
+    last_mmwave_receipt_steady_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+
     if (!pl_direction_ready_) {
+        if (!waiting_for_direction_reported_.exchange(true)) {
+            RCLCPP_INFO(  // log: edge waiting_for_direction_reported_
+                this->get_logger(), "pl_mapper: waiting for the powerline direction before using mmWave data");
+        }
         RCLCPP_DEBUG(this->get_logger(), "Ignoring mmWave data until powerline direction is initialized");
         return;
     }
@@ -916,7 +977,9 @@ void PowerlineMapperNode::mmWaveCallback(const sensor_msgs::msg::PointCloud2::Sh
 
     last_measurement_ns_ = rclcpp::Time(msg->header.stamp).nanoseconds();
 
-    // RCLCPP_INFO(this->get_logger(), "PowerlineMapperNode::mmWaveCallback(): Skipped %d points", n_skipped);
+    RCLCPP_DEBUG(
+        this->get_logger(), "skipped %d/%u points (out of FOV, aircraft body or untransformable)",
+        n_skipped, msg->width * msg->height);
 
     powerline_->CleanupLines();
 

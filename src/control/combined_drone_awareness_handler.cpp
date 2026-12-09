@@ -1794,9 +1794,58 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
 
 }
 
+namespace {
+
+const char * droneLocationName(int location) {
+    switch (location) {
+        case DRONE_LOCATION_ON_GROUND: return "on ground";
+        case DRONE_LOCATION_IN_FLIGHT: return "in flight";
+        case DRONE_LOCATION_ON_CABLE: return "on cable";
+        default: return "unknown";
+    }
+}
+
+}  // namespace
+
+void CombinedDroneAwarenessHandler::logDroneLocationChange(const CombinedDroneAwarenessAdapter & adapter) {
+    const int location = static_cast<int>(adapter.drone_location());
+    const int on_cable_id = adapter.on_cable_id();
+    std::lock_guard<std::mutex> lock(location_log_mutex_);
+    if (location == logged_location_ && on_cable_id == logged_on_cable_id_) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (logged_location_ >= 0 && now - last_location_log_ < std::chrono::seconds(1)) {
+        ++suppressed_location_changes_;
+        return;
+    }
+    const std::string suppressed = suppressed_location_changes_ > 0
+        ? " after " + std::to_string(suppressed_location_changes_) + " change(s) within 1 s"
+        : "";
+    RCLCPP_INFO(  // log: edge logged_location_ (at most 1/s)
+        node_->get_logger(),
+        "drone location %s -> %s (on_cable_id %d)%s",
+        droneLocationName(logged_location_),
+        droneLocationName(location),
+        on_cable_id,
+        suppressed.c_str()
+    );
+    logged_location_ = location;
+    logged_on_cable_id_ = on_cable_id;
+    last_location_log_ = now;
+    suppressed_location_changes_ = 0;
+}
+
 void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAdapter & adapter) {
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::updateDroneLocation(): Updating drone location");
+
+    // Logs a location change on every return below.
+    struct LocationLog {
+        CombinedDroneAwarenessHandler * handler;
+        CombinedDroneAwarenessAdapter & adapter;
+        ~LocationLog() { handler->logDroneLocationChange(adapter); }
+    } location_log{this, adapter};
 
     if (vehicle_odometry_adapter_history_->empty() || vehicle_status_adapter_history_->empty()) {
         adapter.drone_location() = DRONE_LOCATION_UNKNOWN;
@@ -1865,9 +1914,21 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
             );
 
             could_transform = true;
+            if (gripper_tf_missing_.exchange(false)) {
+                RCLCPP_INFO(  // log: edge gripper_tf_missing_
+                    node_->get_logger(),
+                    "CombinedDroneAwarenessHandler: gripper transform available again");
+            }
 
         } catch (tf2::TransformException & e) {
-            RCLCPP_WARN(node_->get_logger(), "CombinedDroneAwarenessHandler::updateDroneLocation(): Could not transform drone to gripper frame: %s", e.what());
+            if (!gripper_tf_missing_.exchange(true)) {
+                RCLCPP_WARN(  // log: edge gripper_tf_missing_
+                    node_->get_logger(),
+                    "CombinedDroneAwarenessHandler: no transform %s -> %s: %s; the on-cable check is skipped until it returns",
+                    configuration_->GetParameter("/tf/drone_frame_id").as_string().c_str(),
+                    configuration_->GetParameter("/tf/cable_gripper_frame_id").as_string().c_str(),
+                    e.what());
+            }
             could_transform = false;
         }
 
@@ -1887,6 +1948,10 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
                 closest_line = powerline_adapter.GetClosestLine(gripper_position);
                 found_closest_line = true;
             } catch (std::exception & e) {
+                // Matters only when the location then falls back.
+                RCLCPP_DEBUG_THROTTLE(
+                    node_->get_logger(), *node_->get_clock(), 5000,
+                    "CombinedDroneAwarenessHandler: no closest line: %s", e.what());
                 found_closest_line = false;
             }
 
@@ -1906,8 +1971,21 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
                         configuration_->GetParameter("/tf/drone_frame_id").as_string()
                     );
                     could_transform = true;
+                    if (closest_line_tf_missing_.exchange(false)) {
+                        RCLCPP_INFO(  // log: edge closest_line_tf_missing_
+                            node_->get_logger(),
+                            "CombinedDroneAwarenessHandler: closest-line transform available again");
+                    }
                 } catch (tf2::TransformException & e) {
-                    RCLCPP_WARN(node_->get_logger(), "CombinedDroneAwarenessHandler::updateDroneLocation(): Could not transform closest line position to drone frame: %s", e.what());
+                    if (!closest_line_tf_missing_.exchange(true)) {
+                        RCLCPP_WARN(  // log: edge closest_line_tf_missing_
+                            node_->get_logger(),
+                            "CombinedDroneAwarenessHandler: no transform %s -> %s for the closest line: %s; "
+                            "the on-cable check is skipped until it returns",
+                            closest_line_position_stamped.header.frame_id.c_str(),
+                            configuration_->GetParameter("/tf/drone_frame_id").as_string().c_str(),
+                            e.what());
+                    }
                     could_transform = false;
                 }
 
@@ -1976,9 +2054,21 @@ void CombinedDroneAwarenessHandler::publishMembers() {
         target_pose_stamped.pose = poseMsgFromPose(target_pose);
 
         target_pose_pub_->publish(target_pose_stamped);
+        if (target_pose_unavailable_.exchange(false)) {
+            RCLCPP_INFO(  // log: edge target_pose_unavailable_
+                node_->get_logger(), "CombinedDroneAwarenessHandler: pose of target cable %d available again",
+                target_adapter.target_id());
+        }
 
     } catch (std::runtime_error & e) {
-        
+        if (!target_pose_unavailable_.exchange(true)) {
+            RCLCPP_INFO(  // log: edge target_pose_unavailable_
+                node_->get_logger(), "CombinedDroneAwarenessHandler: pose of target cable %d unavailable: %s",
+                target_adapter.target_id(), e.what());
+        }
+        RCLCPP_DEBUG_THROTTLE(
+            node_->get_logger(), *node_->get_clock(), 5000,
+            "CombinedDroneAwarenessHandler: target pose not published: %s", e.what());
     }
 
     try {
@@ -1994,7 +2084,9 @@ void CombinedDroneAwarenessHandler::publishMembers() {
         target_drone_pose_pub_->publish(target_pose_world_to_drone_stamped);
 
     } catch (std::runtime_error & e) {
-        
+        RCLCPP_DEBUG_THROTTLE(
+            node_->get_logger(), *node_->get_clock(), 5000,
+            "CombinedDroneAwarenessHandler: target drone pose not published: %s", e.what());
     }
 
 }

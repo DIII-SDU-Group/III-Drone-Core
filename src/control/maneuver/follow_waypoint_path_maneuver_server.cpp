@@ -360,13 +360,13 @@ Reference FollowWaypointPathManeuverServer::computeReference(const State & state
             try {
                 terminal_hold_ = createTerminalHold(
                     nominal, current_maneuver().Load().requestIdentity(), false);
-                RCLCPP_INFO(node()->get_logger(),
+                RCLCPP_INFO(node()->get_logger(),  // log: once-per-goal (terminal tracking starts once)
                     "FollowWaypointPath terminal tracking started: nominal error %.3f m, correction authority 0.4 m",
                     (state.position() - nominal.position()).norm());
                 return terminal_hold_->GetReference();
             } catch (const std::exception & error) {
                 has_failed_ = true;
-                RCLCPP_ERROR(node()->get_logger(),
+                RCLCPP_ERROR(node()->get_logger(),  // log: once-per-goal (the maneuver fails)
                     "FollowWaypointPath terminal tracking failed to start: %s", error.what());
             }
         }

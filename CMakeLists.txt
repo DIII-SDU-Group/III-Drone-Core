@@ -411,6 +411,11 @@ if (BUILD_TESTING)
     test/test_tf_launch_profile.py
   )
 
+  # The workspace logging lint (docs/logging-conventions.md).
+  ament_add_pytest_test(iii_drone_core_logging_lint_test
+    test/test_logging_lint.py
+  )
+
   ament_add_pytest_test(iii_drone_core_charger_gripper_framing_test
     test/payload/test_charger_gripper_framing.py
   )

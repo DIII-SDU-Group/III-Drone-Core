@@ -445,15 +445,17 @@ PowerlineDirectionComputerNode::on_shutdown(const rclcpp_lifecycle::State & stat
 
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
 PowerlineDirectionComputerNode::on_error(const rclcpp_lifecycle::State & state) {
-    RCLCPP_FATAL(
-		this->get_logger(), 
-		"PowerlineDirectionComputerNode::on_error(): Lifecycle transition failed."
-	);
+    // ERROR, not FATAL: the process lives on (FATAL is for a process end).
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "PowerlineDirectionComputerNode: lifecycle error from state %s; see the preceding error",
+        state.label().c_str());
 
 	return rclcpp_lifecycle::LifecycleNode::on_error(state);
 
 }
 
+// log: per-request (the system command service)
 void PowerlineDirectionComputerNode::commandCallback(
 	const std::shared_ptr<iii_drone_interfaces::srv::SystemCommand::Request> request,
 	std::shared_ptr<iii_drone_interfaces::srv::SystemCommand::Response> response
@@ -551,9 +553,27 @@ void PowerlineDirectionComputerNode::odometryCallback() {
 
     } catch(tf2::TransformException & ex) {
 
-        RCLCPP_DEBUG(this->get_logger(), "Could not get odometry transform, frame world to drone");
+        double missing_s = 0.0;
+        if (
+            tf_missing_.Observe(true, std::chrono::steady_clock::now(), missing_s)
+            == iii_drone::utils::SustainedCondition::Edge::Began
+        ) {
+            RCLCPP_WARN(  // log: edge tf_missing_
+                this->get_logger(),
+                "pl_dir_computer: TF world->drone unavailable for %.1f s: %s; direction not updated",
+                missing_s, ex.what());
+        }
         return;
 
+    }
+
+    double missing_s = 0.0;
+    if (
+        tf_missing_.Observe(false, std::chrono::steady_clock::now(), missing_s)
+        == iii_drone::utils::SustainedCondition::Edge::Ended
+    ) {
+        RCLCPP_INFO(  // log: edge tf_missing_
+            this->get_logger(), "pl_dir_computer: TF world->drone available again after %.1f s", missing_s);
     }
 
     quaternion_t quat = quaternionFromTransformMsg(tf.transform);

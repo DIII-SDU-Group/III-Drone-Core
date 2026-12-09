@@ -107,11 +107,10 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
                 params.target_cable_id
             );
         } else {
-            RCLCPP_WARN(
-                node()->get_logger(),
-                "HoverOnCableManeuverServer::CanExecuteManeuver(): validateAwareness failed."
-            );
-            iii_drone::control::maneuver::NoteGoalRejectionReason("validateAwareness failed");
+            // One decision, one line: handleGoal logs the rejection with this reason.
+            iii_drone::control::maneuver::NoteGoalRejectionReason(
+                "the drone is not on target cable %d (awareness target %d)",
+                params.target_cable_id, drone_awareness.target_adapter().target_id());
             return false;
         }
     }

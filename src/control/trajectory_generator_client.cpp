@@ -423,6 +423,7 @@ std::string TrajectoryGeneratorClient::lastErrorMessage() const {
 
 }
 
+// log: per-request (one trajectory request)
 void TrajectoryGeneratorClient::serviceResultCallback(
     rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture future,
     std::uint64_t request_generation
