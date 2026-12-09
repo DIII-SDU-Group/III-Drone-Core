@@ -30,11 +30,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
 
     configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_window_size", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_update_period_ms", int_t);
-    configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_initial_delay_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/landed_altitude_threshold", double_t);
-    configurator.DeclareParameter("/control/maneuver_controller/landed_altitude_threshold_on_start", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/on_cable_max_euc_distance", double_t);
-    configurator.DeclareParameter("/control/maneuver_controller/fail_on_unable_to_locate", bool_t);
     configurator.DeclareParameter("/control/maneuver_controller/combined_drone_awareness_pub_period_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_publish_period_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_register_update_timeout_s", double_t);
@@ -42,7 +39,6 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_queue_size", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_execution_period_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/reference_stream_timeout_ms", int_t);
-    configurator.DeclareParameter("/control/maneuver_controller/reference_callback_provider_publish_period_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_completion_token_acquisition_timeout_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/use_nans_when_hovering", bool_t);
     configurator.DeclareParameter("/control/maneuver_controller/no_maneuver_idle_cnt_s", double_t);
@@ -122,12 +118,9 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.CreateConfiguration("combined_drone_awareness_handler", {
         ConfigurationEntry("/control/maneuver_controller/ground_estimate_window_size", int_t),
         ConfigurationEntry("/control/maneuver_controller/ground_estimate_update_period_ms", int_t),
-        ConfigurationEntry("/control/maneuver_controller/ground_estimate_initial_delay_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/landed_altitude_threshold", double_t),
-        ConfigurationEntry("/control/maneuver_controller/landed_altitude_threshold_on_start", double_t),
         ConfigurationEntry("/control/maneuver_controller/on_cable_max_euc_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_reached_position_euclidean_distance_threshold", double_t),
-        ConfigurationEntry("/control/maneuver_controller/fail_on_unable_to_locate", bool_t),
         ConfigurationEntry("/control/maneuver_controller/combined_drone_awareness_pub_period_ms", int_t),
         ConfigurationEntry("/control/maneuver_controller/use_gripper_status_condition", bool_t),
         ConfigurationEntry("/tf/cable_gripper_frame_id", string_t),
@@ -142,7 +135,6 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/maneuver_queue_size", int_t),
         ConfigurationEntry("/control/maneuver_controller/maneuver_execution_period_ms", int_t),
         ConfigurationEntry("/control/maneuver_controller/reference_stream_timeout_ms", int_t),
-        ConfigurationEntry("/control/maneuver_controller/reference_callback_provider_publish_period_ms", int_t),
         ConfigurationEntry("/control/maneuver_controller/maneuver_completion_token_acquisition_timeout_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/use_nans_when_hovering", bool_t),
         ConfigurationEntry("/control/maneuver_controller/no_maneuver_idle_cnt_s", double_t),

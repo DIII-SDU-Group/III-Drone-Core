@@ -29,8 +29,7 @@ namespace {
 
 rclcpp::Parameter awarenessParameter(const std::string & name) {
     if (name.rfind("/tf/", 0) == 0) return rclcpp::Parameter(name, std::string("frame"));
-    if (name.find("fail_on_unable_to_locate") != std::string::npos ||
-        name.find("use_gripper_status_condition") != std::string::npos) {
+    if (name.find("use_gripper_status_condition") != std::string::npos) {
         return rclcpp::Parameter(name, false);
     }
     if (name.find("_ms") != std::string::npos) return rclcpp::Parameter(name, 100);
@@ -47,12 +46,9 @@ public:
         std::vector<iii_drone::configuration::configuration_entry_t> entries;
         for (const char * parameter : {
                 "/control/maneuver_controller/combined_drone_awareness_pub_period_ms",
-                "/control/maneuver_controller/fail_on_unable_to_locate",
                 "/control/maneuver_controller/ground_estimate_update_period_ms",
                 "/control/maneuver_controller/ground_estimate_window_size",
-                "/control/maneuver_controller/ground_estimate_initial_delay_s",
                 "/control/maneuver_controller/landed_altitude_threshold",
-                "/control/maneuver_controller/landed_altitude_threshold_on_start",
                 "/control/maneuver_controller/on_cable_max_euc_distance",
                 "/control/maneuver_controller/use_gripper_status_condition",
                 "/tf/cable_gripper_frame_id", "/tf/drone_frame_id",
