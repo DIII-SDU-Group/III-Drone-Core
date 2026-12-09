@@ -12,6 +12,8 @@
 /*****************************************************************************/
 // III-Drone-Core:
 
+#include <iii_drone_configuration/configuration.hpp>
+
 #include <iii_drone_core/utils/types.hpp>
 #include <iii_drone_core/utils/atomic.hpp>
 
@@ -66,7 +68,10 @@ namespace maneuver {
          * @param wait_for_execute_poll_ms Wait for execute poll milliseconds
          * @param evaluate_done_poll_ms Evaluate done poll milliseconds
          * @param use_nans Whether to use NaNs for velocity and acceleration, otherwise uses zeros
-         * @param max_euc_dist The maximum euclidean distance to the object before the fail callback is called.
+         * @param configuration Read at use: hover_by_object_max_euc_dist (the
+         * maximum euclidean distance to the object before the fail callback is
+         * called) and minimum_target_altitude (the tracked hover's floor above
+         * the ground estimate).
          */
         HoverByObjectManeuverServer(
             rclcpp_lifecycle::LifecycleNode * node,
@@ -75,7 +80,7 @@ namespace maneuver {
             unsigned int wait_for_execute_poll_ms,
             unsigned int evaluate_done_poll_ms,
             bool use_nans,
-            double max_euc_dist
+            iii_drone::configuration::Configuration::SharedPtr configuration
         );
 
         /**
@@ -121,8 +126,7 @@ namespace maneuver {
             const iii_drone::adapters::TargetAdapter & target_adapter,
             std::shared_ptr<ObjectTrackingSession> session,
             std::string source_request_identity,
-            uint64_t source_execution_id,
-            double minimum_altitude_above_ground_m);
+            uint64_t source_execution_id);
 
         bool CanAdoptTrackedSession(const Maneuver & successor,
             const ReferenceCallbackBinding & predecessor) const;
@@ -270,9 +274,11 @@ namespace maneuver {
         bool use_nans_;
 
         /**
-         * @brief The maximum euclidean distance to the object before the fail callback is called.
+         * @brief hover_by_object_max_euc_dist and minimum_target_altitude, read at use.
          */
-        double max_euc_dist_;
+        iii_drone::configuration::Configuration::SharedPtr configuration_;
+
+        double maxEucDist() const;
 
        /**
          * @brief Validates that the target transform and the drone state are within the maximum euclidean distance.
@@ -320,7 +326,6 @@ namespace maneuver {
         std::shared_ptr<TerminalTrackingHold> object_failure_hold_;
         std::string object_owner_request_identity_;
         uint64_t object_owner_execution_id_ = 0;
-        double object_minimum_altitude_above_ground_m_ = 0.0;
         std::function<bool(const std::string &)> first_reference_applied_;
         std::function<bool(const std::string &, const Reference &)> applied_rest_reference_;
 

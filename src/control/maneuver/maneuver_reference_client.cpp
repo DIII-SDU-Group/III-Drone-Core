@@ -704,7 +704,10 @@ ControlledCancellationConfig ManeuverReferenceClient::referenceLossStopConfig() 
 
 void ManeuverReferenceClient::resetReferenceSafety() {
     std::lock_guard<std::mutex> lock(reference_safety_mutex_);
-    reference_safety_guard_.emplace(referenceSafetyConfig());
+    // The guard reads the continuity tolerances, jerk bounds and loss
+    // timeout at every evaluation (a change applies to the running stream).
+    reference_safety_guard_.emplace(
+        ManeuverReferenceSafetyGuard::ConfigSource([this] { return referenceSafetyConfig(); }));
     reference_loss_stop_trajectory_.reset();
     reference_loss_below_threshold_since_.reset();
     reference_loss_failure_reported_ = false;
@@ -756,6 +759,9 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
     double stop_duration_s = 0.0;
     {
         std::lock_guard<std::mutex> safety_lock(reference_safety_mutex_);
+        // A reference-loss stop is planned once, with the limits current when
+        // it begins, and flown to completion; the next stop reads them again.
+        // iii-parameter-snapshot: /control/maneuver_controller/controlled_cancel_* the stop is planned with the limits current when it begins and flown unchanged; a mid-stop change must not reshape a stop in progress
         reference_loss_stop_trajectory_.emplace(initial, stop_config.limits);
         stop_duration_s = reference_loss_stop_trajectory_->durationS();
         const double ground = ground_altitude_estimate_.load();

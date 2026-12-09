@@ -153,8 +153,14 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     iii_drone::control::maneuver_controller_node::detail::ConfigureTrajectoryGeneratorClient(
         configurator
     );
+    configurator.CreateConfiguration("hover_by_object_maneuver_server", {
+        ConfigurationEntry("/control/maneuver_controller/hover_by_object_max_euc_dist", double_t),
+        ConfigurationEntry("/control/maneuver_controller/minimum_target_altitude", double_t),
+    });
     configurator.CreateConfiguration("hover_on_cable_maneuver_server", {
         ConfigurationEntry("/tf/cable_gripper_frame_id", string_t),
+        ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_z_velocity", double_t),
+        ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_yaw_rate", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_push_takeoff_request_acceleration", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_push_jerk", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_push_start_timeout_s", double_t),
@@ -635,7 +641,7 @@ void ManeuverControllerNode::registerManeuverServers() {
         configurator_->GetParameter("/control/maneuver_controller/maneuver_wait_for_execute_poll_ms").as_int(),
         configurator_->GetParameter("/control/maneuver_controller/maneuver_evaluate_done_poll_ms").as_int(),
         configurator_->GetParameter("/control/maneuver_controller/use_nans_when_hovering").as_bool(),
-        configurator_->GetParameter("/control/maneuver_controller/hover_by_object_max_euc_dist").as_double()
+        configurator_->GetConfiguration("hover_by_object_maneuver_server")
     );
 
     RCLCPP_DEBUG(get_logger(), "ManeuverControllerNode::registerManeuverServers(): Registering hover by object maneuver server");

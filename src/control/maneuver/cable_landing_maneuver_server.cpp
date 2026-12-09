@@ -1322,11 +1322,8 @@ void CableLandingManeuverServer::registerReferenceCallbackOnSuccess(const Maneuv
     std::shared_ptr<HoverOnCableManeuverServer> hover_on_cable_maneuver_server = std::static_pointer_cast<HoverOnCableManeuverServer>(
         registered_maneuvers().at(MANEUVER_TYPE_HOVER_ON_CABLE));
 
-    hover_on_cable_maneuver_server->Update(
-        target_adapter_->target_id(),
-        configuration_->GetParameter("/control/maneuver_controller/hover_on_cable_default_z_velocity").as_double(),
-        configuration_->GetParameter("/control/maneuver_controller/hover_on_cable_default_yaw_rate").as_double()
-    );
+    // HoverOnCable reads the default rates at every reference.
+    hover_on_cable_maneuver_server->UpdateWithDefaultRates(target_adapter_->target_id());
 
     registerCallback(
         std::bind(

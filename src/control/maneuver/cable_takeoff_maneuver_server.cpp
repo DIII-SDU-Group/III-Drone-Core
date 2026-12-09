@@ -413,8 +413,6 @@ Reference CableTakeoffManeuverServer::computeReference(const State & state) {
         ref.acceleration().allFinite() &&
         ref.acceleration().norm() <= kFinalReferenceAccelerationToleranceMps2) {
         auto limits = TerminalPositionTrackingController::Limits{};
-        limits.arrival_tolerance_m = configuration_->GetParameter(
-            "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold").as_double();
         {
             std::lock_guard<std::mutex> lock(departure_target_mutex_);
             if (execution_departure_target_) {
@@ -422,9 +420,17 @@ Reference CableTakeoffManeuverServer::computeReference(const State & state) {
                     0.5 * execution_departure_target_->target_cable_distance);
             }
         }
+        // The hold (and the Hover that adopts it) reads the arrival tolerance
+        // at every evaluation.
+        const auto configuration = configuration_;
         auto hold = std::make_shared<TerminalTrackingHold>(
             target_reference, awareness_handler(), node()->get_clock(),
-            TerminalTrackingHold::Clearance{}, 0.0, limits);
+            TerminalTrackingHold::Clearance{}, TerminalTrackingHold::ParameterSource{},
+            [configuration] {
+                return configuration->GetParameter(
+                    "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold").as_double();
+            },
+            limits);
         {
             std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
             terminal_hold_ = hold;

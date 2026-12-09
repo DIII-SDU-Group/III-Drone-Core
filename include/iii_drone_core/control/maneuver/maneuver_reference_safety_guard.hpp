@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -50,7 +51,20 @@ public:
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
 
+    using ConfigSource = std::function<ManeuverReferenceSafetyConfig()>;
+
     explicit ManeuverReferenceSafetyGuard(ManeuverReferenceSafetyConfig config);
+    /**
+     * The tolerances, jerk bounds and loss timeout are read from the source
+     * at every evaluation, so an operator change applies to the running
+     * stream. They only decide whether a reference is accepted: a change
+     * never moves a reference, and a tightened envelope (or a shorter
+     * timeout the current reference age already exceeds) latches the fault
+     * and begins the bounded stop, as any violation does. A source that
+     * throws or returns an invalid configuration latches the fault too.
+     * The source is read once here and must give a valid configuration.
+     */
+    explicit ManeuverReferenceSafetyGuard(ConfigSource config_source);
 
     void reset();
     ManeuverReferenceSafetyEvaluation observeReference(
@@ -67,6 +81,10 @@ private:
         std::string reason
     );
 
+    // The configuration of the current evaluation; false when it is invalid.
+    bool loadConfig(std::string & reason);
+
+    ConfigSource config_source_;
     ManeuverReferenceSafetyConfig config_;
     std::optional<Reference> last_reference_;
     std::optional<TimePoint> last_reference_received_at_;

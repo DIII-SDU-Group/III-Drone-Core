@@ -532,6 +532,9 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_follow_waypoint_path_stop_proof_test
     test/control/follow_waypoint_path_stop_proof_test.cpp
   )
+  iii_drone_core_add_isolated_gtest(iii_drone_core_parameter_freshness_test
+    test/control/parameter_freshness_test.cpp
+  )
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_cable_aware_trajectory_planner_test
     test/control/cable_aware_trajectory_planner_test.cpp
@@ -710,6 +713,11 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_follow_waypoint_path_stop_proof_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_follow_waypoint_path_stop_proof_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_follow_waypoint_path_stop_proof_test ${dependencies})
+  endif()
+  if(TARGET iii_drone_core_parameter_freshness_test)
+    target_include_directories(iii_drone_core_parameter_freshness_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_parameter_freshness_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_parameter_freshness_test ${dependencies})
   endif()
 
   if(TARGET iii_drone_core_cable_aware_trajectory_planner_test)

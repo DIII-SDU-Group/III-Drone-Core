@@ -273,6 +273,24 @@ Configuration::SharedPtr makeConfiguration(
     );
 }
 
+// The hover-by-object view: both values are read at use.
+Configuration::SharedPtr hoverByObjectConfiguration(
+    double max_euc_dist, double minimum_target_altitude = 0.0
+) {
+    return std::make_shared<Configuration>(
+        "hover-by-object-test",
+        std::vector<configuration_entry_t>{
+            {"/control/maneuver_controller/hover_by_object_max_euc_dist", rclcpp::ParameterType::PARAMETER_DOUBLE},
+            {"/control/maneuver_controller/minimum_target_altitude", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        },
+        [max_euc_dist, minimum_target_altitude](const std::string & name) {
+            return name == "/control/maneuver_controller/hover_by_object_max_euc_dist"
+                ? rclcpp::Parameter(name, max_euc_dist)
+                : rclcpp::Parameter(name, minimum_target_altitude);
+        }
+    );
+}
+
 Stream::SharedPtr stream(
     rclcpp_lifecycle::LifecycleNode & node,
     const std::string & stream_id,
@@ -3486,7 +3504,7 @@ TEST(ManeuverReferenceClientTransaction, NearTargetObjectCannotFinishBeforeItsGe
     auto hover_by_object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
             &fixture.node, fixture.awareness, "hover_by_object_fallback", 1, 1,
-            false, 0.25);
+            false, hoverByObjectConfiguration(0.25));
     fixture.scheduler.registered_maneuvers_[
         iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT] = hover_by_object;
     fixture.scheduler.RegisterManeuverServer(
@@ -3677,7 +3695,7 @@ TEST(ManeuverReferenceClientTransaction, FilteredObjectTargetCannotCompleteBefor
     fixture.scheduler.maneuver_execution_timer_->cancel();
     auto hover_by_object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
-            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 0.25);
+            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, hoverByObjectConfiguration(0.25));
     fixture.scheduler.RegisterManeuverServer(
         iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT,
         hover_by_object);
@@ -3965,7 +3983,7 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectSuccessKeepsFallbackForExp
             fixture.config, nullptr);
     auto hover_by_object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
-            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 1.0);
+            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, hoverByObjectConfiguration(1.0));
     fixture.scheduler.RegisterManeuverServer(
         iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT,
         hover_by_object);
@@ -4364,7 +4382,7 @@ TEST(ManeuverReferenceClientTransaction, ObjectIdleRetentionRejectsWrongGenerati
         auto object = std::make_shared<
             iii_drone::control::maneuver::HoverByObjectManeuverServer>(
                 &fixture.node, fixture.awareness, "hover_by_object_idle", 1, 1,
-                false, 1.0);
+                false, hoverByObjectConfiguration(1.0));
         fixture.scheduler.registered_maneuvers_[
             iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT] = object;
         iii_drone::control::maneuver::Maneuver completed(
@@ -4454,7 +4472,7 @@ TEST(ManeuverReferenceClientTransaction, ReleasedFtoManagedCallbackCannotPoisonT
     fixture.scheduler.maneuver_execution_timer_->cancel();
     auto hover_by_object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
-            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 1.0);
+            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, hoverByObjectConfiguration(1.0));
     fixture.scheduler.RegisterManeuverServer(
         iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT,
         hover_by_object);
@@ -4486,7 +4504,7 @@ TEST(ManeuverReferenceClientTransaction, ReleasedFtoManagedCallbackCannotPoisonT
     object->active_target_reference_valid_ = true;
     object->markTargetObserved();
     ASSERT_TRUE(hover_by_object->UpdateTracked(target, tracking, kRequestB,
-        execution, 0.0));
+        execution));
     object->object_hover_ready_ = true;
 
     iii_drone::control::maneuver::Maneuver completed(
@@ -4880,7 +4898,7 @@ TEST(ManeuverReferenceClientTransaction, FailedFallbackDuringDrainKeepsOldStopAn
     fixture.scheduler.maneuver_execution_timer_->cancel();
     auto hover_by_object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
-            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 1.0);
+            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, hoverByObjectConfiguration(1.0));
     fixture.scheduler.RegisterManeuverServer(
         iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT,
         hover_by_object);
@@ -4900,7 +4918,7 @@ TEST(ManeuverReferenceClientTransaction, FailedFallbackDuringDrainKeepsOldStopAn
             seed, kRequestB, execution, fixture.node.now(), 0.0,
             iii_drone::control::maneuver::ObjectTrackingSession::Limits{});
     ASSERT_TRUE(hover_by_object->UpdateTracked(target, tracking, kRequestB,
-        execution, 0.0));
+        execution));
     fixture.scheduler.reference_callback_struct_->set(
         [tracking](const iii_drone::control::State &) {
             return tracking->lastCommand();
@@ -5063,7 +5081,7 @@ TEST(ManeuverReferenceClientTransaction, ExpiredEnteredObjectFallbackRejectsPend
         fixture.scheduler.maneuver_execution_timer_->cancel();
         auto hover_by_object = std::make_shared<
             iii_drone::control::maneuver::HoverByObjectManeuverServer>(
-                &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 1.0);
+                &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, hoverByObjectConfiguration(1.0));
         fixture.scheduler.RegisterManeuverServer(
             iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT,
             hover_by_object);
@@ -5093,7 +5111,7 @@ TEST(ManeuverReferenceClientTransaction, ExpiredEnteredObjectFallbackRejectsPend
                 }, seed, kRequestB, execution, fixture.node.now(), 0.0,
                 iii_drone::control::maneuver::ObjectTrackingSession::Limits{});
         ASSERT_TRUE(hover_by_object->UpdateTracked(
-            target, tracking, kRequestB, execution, 0.0));
+            target, tracking, kRequestB, execution));
         fixture.scheduler.reference_callback_struct_->set(
             [tracking](const iii_drone::control::State &) {
                 return tracking->lastCommand();
@@ -5395,7 +5413,7 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectStopSeedsLandingAfterAppli
     fixture.scheduler.maneuver_execution_timer_->cancel();
     auto object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
-            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 1.0);
+            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, hoverByObjectConfiguration(1.0));
     auto landing = std::make_shared<
         iii_drone::control::maneuver::CableLandingManeuverServer>(
             &fixture.node, fixture.awareness, "cable_landing", 1, 1,
@@ -5882,7 +5900,7 @@ TEST(ManeuverReferenceClientTransaction, ObjectStopRequestUsesMarkedAppliedGener
     fixture.scheduler.maneuver_execution_timer_->cancel();
     auto object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
-            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, 1.0);
+            &fixture.node, fixture.awareness, "hover_by_object", 1, 1, false, hoverByObjectConfiguration(1.0));
     fixture.scheduler.RegisterManeuverServer(
         iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT, object);
     iii_drone::control::maneuver::Maneuver maneuver(
@@ -6505,7 +6523,7 @@ TEST(ManeuverReferenceClientTransaction, CableTakeoffSuccessorRetiresAnObjectSes
     auto object = std::make_shared<
         iii_drone::control::maneuver::HoverByObjectManeuverServer>(
             &fixture.node, fixture.awareness, "hover_by_object_retire", 1, 1,
-            false, 1.0);
+            false, hoverByObjectConfiguration(1.0));
     const Reference command(point_t(0.24F, 0.0F, 1.5F), 0.0,
         vector_t::Zero(), 0.0, vector_t::Zero(), 0.0, fixture.node.now());
     fixture.scheduler.beginReferenceExecution(object->action_name(), kRequestB, command);
@@ -6537,7 +6555,7 @@ TEST(ManeuverReferenceClientTransaction, NativeHoldRetiresOnlyExactCompletedObje
         auto object = std::make_shared<
             iii_drone::control::maneuver::HoverByObjectManeuverServer>(
                 &fixture.node, fixture.awareness, "hover_by_object_native", 1, 1,
-                false, 1.0);
+                false, hoverByObjectConfiguration(1.0));
         fixture.scheduler.registered_maneuvers_[
             iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT] = object;
         iii_drone::control::maneuver::Maneuver active(

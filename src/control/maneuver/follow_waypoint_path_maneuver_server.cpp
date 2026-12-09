@@ -90,13 +90,17 @@ void FollowWaypointPathManeuverServer::RegisterAppliedRestReferenceCallback(
 std::shared_ptr<TerminalTrackingHold> FollowWaypointPathManeuverServer::createTerminalHold(
     const Reference & nominal, const std::string & request_identity, bool quiescent
 ) {
-    TerminalPositionTrackingController::Limits limits;
-    limits.arrival_tolerance_m = configuration_->GetParameter(
-        "/control/maneuver_controller/reached_position_euclidean_distance_threshold"
-    ).as_double();
+    // The hold (and the Hover that adopts it) reads the arrival tolerance at
+    // every evaluation.
+    const auto configuration = configuration_;
     auto hold = std::make_shared<TerminalTrackingHold>(
         nominal, awareness_handler(), node()->get_clock(),
-        TerminalTrackingHold::Clearance{}, 0.0, limits);
+        TerminalTrackingHold::Clearance{}, TerminalTrackingHold::ParameterSource{},
+        [configuration] {
+            return configuration->GetParameter(
+                "/control/maneuver_controller/reached_position_euclidean_distance_threshold"
+            ).as_double();
+        });
     if (quiescent && !hold->RequestQuiescence()) {
         throw std::runtime_error("waypoint terminal hold could not be frozen at its rest endpoint");
     }
@@ -163,7 +167,8 @@ void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
     const auto terminal_seed = consumeTerminalStartReference(maneuver.requestIdentity());
     try {
         const auto waypoints = transformWaypoints(params);
-        const auto constraints = resolveConstraints(params);
+        const auto requested_constraints = requestedConstraints(params);
+        const auto constraints = resolveConstraints(requested_constraints);
         WaypointPathPlan new_plan = planner_.plan(
             terminal_seed.value_or(Reference(state)),
             waypoints,
@@ -174,7 +179,7 @@ void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
         std::lock_guard<std::mutex> lock(plan_mutex_);
         plan_ = std::move(new_plan);
         active_waypoints_ = waypoints;
-        active_constraints_ = constraints;
+        active_requested_constraints_ = requested_constraints;
         active_repeat_ = params.repeat;
         active_repeat_from_index_ = params.repeat_from_index;
         active_sample_ = plan_.sample(0.0);
@@ -293,7 +298,8 @@ bool FollowWaypointPathManeuverServer::rebaseExecution(
 
     try {
         plan_ = planner_.plan(
-            Reference(stopped_state), remaining, repeat, repeat_from, active_constraints_
+            Reference(stopped_state), remaining, repeat, repeat_from,
+            resolveConstraints(active_requested_constraints_)
         );
         active_waypoints_ = std::move(remaining);
         active_repeat_ = repeat;
@@ -571,7 +577,7 @@ bool FollowWaypointPathManeuverServer::validateManeuverParameters(
             RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath repeat seam must be blended");
             return false;
         }
-        (void)resolveConstraints(params);
+        (void)resolveConstraints(requestedConstraints(params));
     } catch (const std::exception & error) {
         RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath parameters invalid: %s", error.what());
         return false;
@@ -626,25 +632,35 @@ std::vector<WaypointPathWaypoint> FollowWaypointPathManeuverServer::transformWay
     return result;
 }
 
-WaypointPathConstraints FollowWaypointPathManeuverServer::resolveConstraints(
+WaypointPathConstraints FollowWaypointPathManeuverServer::requestedConstraints(
     const follow_waypoint_path_maneuver_params_t & params
+) {
+    WaypointPathConstraints requested;
+    requested.nominal_speed_m_s = params.nominal_speed_m_s;
+    requested.max_acceleration_m_s2 = params.max_acceleration_m_s2;
+    requested.max_jerk_m_s3 = params.max_jerk_m_s3;
+    return requested;
+}
+
+WaypointPathConstraints FollowWaypointPathManeuverServer::resolveConstraints(
+    const WaypointPathConstraints & requested
 ) const {
-    WaypointPathConstraints result;
-    result.nominal_speed_m_s = params.nominal_speed_m_s > 0.0F
-        ? params.nominal_speed_m_s
-        : configuration_->GetParameter(
+    WaypointPathConstraints result = requested;
+    if (!(requested.nominal_speed_m_s > 0.0F)) {
+        result.nominal_speed_m_s = configuration_->GetParameter(
             "/control/trajectory_interpolator/interpolation_max_velocity_m_s"
         ).as_double();
-    result.max_acceleration_m_s2 = params.max_acceleration_m_s2 > 0.0F
-        ? params.max_acceleration_m_s2
-        : configuration_->GetParameter(
+    }
+    if (!(requested.max_acceleration_m_s2 > 0.0F)) {
+        result.max_acceleration_m_s2 = configuration_->GetParameter(
             "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2"
         ).as_double();
-    result.max_jerk_m_s3 = params.max_jerk_m_s3 > 0.0F
-        ? params.max_jerk_m_s3
-        : configuration_->GetParameter(
+    }
+    if (!(requested.max_jerk_m_s3 > 0.0F)) {
+        result.max_jerk_m_s3 = configuration_->GetParameter(
             "/control/trajectory_interpolator/interpolation_max_jerk_m_s3"
         ).as_double();
+    }
     if (
         result.nominal_speed_m_s <= 0.0 ||
         result.max_acceleration_m_s2 <= 0.0 ||

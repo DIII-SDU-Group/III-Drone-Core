@@ -44,7 +44,7 @@ HoverByObjectManeuverServer::HoverByObjectManeuverServer(
     unsigned int wait_for_execute_poll_ms,
     unsigned int evaluate_done_poll_ms,
     bool use_nans,
-    double max_euc_dist
+    iii_drone::configuration::Configuration::SharedPtr configuration
 ) : ManeuverServer(
     node, 
     combined_drone_awareness_handler, 
@@ -54,7 +54,11 @@ HoverByObjectManeuverServer::HoverByObjectManeuverServer(
 ),  has_target_(false),
     has_on_fail_callback_(false),
     use_nans_(use_nans), 
-    max_euc_dist_(max_euc_dist) {
+    configuration_(std::move(configuration)) {
+
+    if (!configuration_) {
+        throw std::invalid_argument("HoverByObjectManeuverServer requires a configuration");
+    }
 
     createServer<HoverByObject>();
 
@@ -161,17 +165,14 @@ bool HoverByObjectManeuverServer::UpdateTracked(
     const TargetAdapter & target_adapter,
     std::shared_ptr<ObjectTrackingSession> session,
     std::string source_request_identity,
-    uint64_t source_execution_id,
-    double minimum_altitude_above_ground_m) {
+    uint64_t source_execution_id) {
     if (!session || source_request_identity.empty() || source_execution_id == 0 ||
-        !std::isfinite(minimum_altitude_above_ground_m) ||
         !session->owns(source_request_identity, source_execution_id) ||
         !Update(target_adapter)) return false;
     std::lock_guard<std::mutex> lock(object_tracking_mutex_);
     object_tracking_session_ = std::move(session);
     object_owner_request_identity_ = std::move(source_request_identity);
     object_owner_execution_id_ = source_execution_id;
-    object_minimum_altitude_above_ground_m_ = minimum_altitude_above_ground_m;
     return true;
 }
 
@@ -418,13 +419,11 @@ iii_drone::control::Reference HoverByObjectManeuverServer::GetReference(const ii
     std::shared_ptr<ObjectTrackingSession> tracking;
     std::string owner_request;
     uint64_t owner_execution = 0;
-    double minimum_altitude_above_ground = 0.0;
     {
         std::lock_guard<std::mutex> lock(object_tracking_mutex_);
         tracking = object_tracking_session_;
         owner_request = object_owner_request_identity_;
         owner_execution = object_owner_execution_id_;
-        minimum_altitude_above_ground = object_minimum_altitude_above_ground_m_;
     }
     if (tracking) {
         if (!tracking->owns(owner_request, owner_execution)) {
@@ -450,8 +449,12 @@ iii_drone::control::Reference HoverByObjectManeuverServer::GetReference(const ii
         }
         Reference output;
         std::string reason;
+        // Read at every reference. A raised floor moves only the corrected
+        // target, which the bounded planner follows smoothly; a floor above
+        // the correction authority fails into the certified stop.
         const double minimum_altitude_m = awareness_handler()->ground_altitude_estimate() +
-            minimum_altitude_above_ground;
+            configuration_->GetParameter(
+                "/control/maneuver_controller/minimum_target_altitude").as_double();
         if (!tracking->Compute(nominal, *measured, node()->now(), owner_request,
                 owner_execution, minimum_altitude_m, 0.4, output, reason)) {
             if (!tracking->owns(owner_request, owner_execution)) return output;
@@ -776,6 +779,11 @@ void HoverByObjectManeuverServer::registerReferenceCallbackOnSuccess(const Maneu
 
 }
 
+double HoverByObjectManeuverServer::maxEucDist() const {
+    return configuration_->GetParameter(
+        "/control/maneuver_controller/hover_by_object_max_euc_dist").as_double();
+}
+
 bool HoverByObjectManeuverServer::validateTargetTransform(
     const iii_drone::types::transform_matrix_t &target_transform, 
     const iii_drone::control::State &state
@@ -784,7 +792,7 @@ bool HoverByObjectManeuverServer::validateTargetTransform(
     vector_t target_position = poseFromTransformMatrix(target_transform).position;
     vector_t drone_position = state.position();
 
-    if ((target_position - drone_position).norm() > max_euc_dist_) {
+    if ((target_position - drone_position).norm() > maxEucDist()) {
 
         return false;
 
@@ -864,7 +872,7 @@ bool HoverByObjectManeuverServer::validateAwareness(
             drone_awareness.state().position()).norm();
         RCLCPP_WARN_THROTTLE(node()->get_logger(), *node()->get_clock(), 1000,
             "HoverByObjectManeuverServer::validateAwareness(): target_id=%d raw_target_distance_m=%.3f max_m=%.3f",
-            target_adapter.target_id(), distance, max_euc_dist_);
+            target_adapter.target_id(), distance, maxEucDist());
         return false;
 
     }

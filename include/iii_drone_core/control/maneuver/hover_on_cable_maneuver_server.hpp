@@ -13,6 +13,7 @@
 /*****************************************************************************/
 // Std:
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -133,6 +134,20 @@ namespace maneuver {
         );
 
         /**
+         * @brief Updates the hover on cable reference without a goal (after a
+         * cable landing): the z velocity and yaw rate are the configured
+         * defaults (/control/maneuver_controller/hover_on_cable_default_*),
+         * read at every reference so an operator change applies to the
+         * running hover. Ends any push.
+         *
+         * @param target_cable_id The target cable id.
+         *
+         * @return bool Whether the update was successful (false, as for
+         * Update(), when the default z velocity is negative now).
+         */
+        bool UpdateWithDefaultRates(int target_cable_id);
+
+        /**
          * @brief Gets the hover on cable reference. Will call the on fail callback if the drone is not on the cable.
          * During a push the vertical axis is an upward acceleration and its
          * velocity is NaN.
@@ -245,6 +260,21 @@ namespace maneuver {
          * @brief The target yaw rate.
          */
         double target_yaw_rate_;
+
+        /**
+         * @brief Whether the rates are the configured defaults, read at use,
+         * instead of a goal's target_z_velocity_ and target_yaw_rate_.
+         */
+        std::atomic<bool> use_default_rates_{false};
+
+        /**
+         * @brief The z velocity and yaw rate of the reference now: the goal's,
+         * or the configured defaults read now. A default that is not finite
+         * (or a negative z velocity) gives 0.0, a zero-rate hold.
+         */
+        void currentRates(double & z_velocity, double & yaw_rate) const;
+
+        bool updateTarget(int target_cable_id);
 
         /**
          * @brief Validates that the drone is on the cable.

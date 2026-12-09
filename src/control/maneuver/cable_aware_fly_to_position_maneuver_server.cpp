@@ -310,9 +310,6 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
             std::abs(ref.yaw_acceleration()) <= 1.0e-5;
         if (terminal_reference && execution_powerline_) {
             const auto powerline = *execution_powerline_;
-            const double clearance_m = getDoubleParameter(
-                configuration_, "/control/trajectory_generator/cable_aware_clearance_m", 1.0
-            );
             auto clearance = [this, powerline](const point_t & point) {
                 double minimum = std::numeric_limits<double>::infinity();
                 for (const auto & line : powerline.single_line_adapters()) {
@@ -320,13 +317,21 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 }
                 return minimum;
             };
-            TerminalPositionTrackingController::Limits limits;
-            limits.arrival_tolerance_m = configuration_->GetParameter(
-                "/control/maneuver_controller/reached_position_euclidean_distance_threshold"
-            ).as_double();
+            // The hold (and the Hover that adopts it) reads the clearance and
+            // the arrival tolerance at every evaluation.
+            const auto configuration = configuration_;
             auto hold = std::make_shared<TerminalTrackingHold>(
                 target_reference_, awareness_handler(), node()->get_clock(),
-                std::move(clearance), clearance_m, limits
+                std::move(clearance),
+                [configuration] {
+                    return getDoubleParameter(configuration,
+                        "/control/trajectory_generator/cable_aware_clearance_m", 1.0);
+                },
+                [configuration] {
+                    return configuration->GetParameter(
+                        "/control/maneuver_controller/reached_position_euclidean_distance_threshold"
+                    ).as_double();
+                }
             );
             {
                 std::lock_guard<std::mutex> lock(terminal_hold_mutex_);

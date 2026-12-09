@@ -197,6 +197,58 @@ bool HoverOnCableManeuverServer::Update(
         return false;
     }
 
+    if (!updateTarget(target_cable_id)) {
+        return false;
+    }
+
+    target_z_velocity_ = target_z_velocity;
+    target_yaw_rate_ = target_yaw_rate;
+    use_default_rates_ = false;
+
+    return true;
+
+}
+
+bool HoverOnCableManeuverServer::UpdateWithDefaultRates(int target_cable_id) {
+
+    if (configuration_->GetParameter(
+            "/control/maneuver_controller/hover_on_cable_default_z_velocity").as_double() < 0.0) {
+        return false;
+    }
+
+    if (!updateTarget(target_cable_id)) {
+        return false;
+    }
+
+    use_default_rates_ = true;
+
+    return true;
+
+}
+
+void HoverOnCableManeuverServer::currentRates(double & z_velocity, double & yaw_rate) const {
+
+    if (!use_default_rates_) {
+        z_velocity = target_z_velocity_;
+        yaw_rate = target_yaw_rate_;
+        return;
+    }
+
+    z_velocity = configuration_->GetParameter(
+        "/control/maneuver_controller/hover_on_cable_default_z_velocity").as_double();
+    yaw_rate = configuration_->GetParameter(
+        "/control/maneuver_controller/hover_on_cable_default_yaw_rate").as_double();
+    if (!std::isfinite(z_velocity) || z_velocity < 0.0) {
+        z_velocity = 0.0;
+    }
+    if (!std::isfinite(yaw_rate)) {
+        yaw_rate = 0.0;
+    }
+
+}
+
+bool HoverOnCableManeuverServer::updateTarget(int target_cable_id) {
+
     auto current_awareness = awareness_handler()->adapter();
     int effective_target_cable_id = target_cable_id;
 
@@ -228,8 +280,6 @@ bool HoverOnCableManeuverServer::Update(
     awareness_handler()->SetTarget(target_adapter);
     
     target_cable_id_ = effective_target_cable_id;
-    target_z_velocity_ = target_z_velocity;
-    target_yaw_rate_ = target_yaw_rate;
     {
         std::lock_guard<std::mutex> lock(push_mutex_);
         push_.reset();
@@ -240,6 +290,10 @@ bool HoverOnCableManeuverServer::Update(
 }
 
 Reference HoverOnCableManeuverServer::GetReference(const State & state) {
+
+    double target_z_velocity = 0.0;
+    double target_yaw_rate = 0.0;
+    currentRates(target_z_velocity, target_yaw_rate);
 
     // Only an executing HoverOnCable goal owns the on-cable failure check. A
     // callback retained after completion (or installed by CableLanding) has
@@ -275,7 +329,7 @@ Reference HoverOnCableManeuverServer::GetReference(const State & state) {
                     {NAN,NAN,NAN},
                     NAN,
                     vector_t(0.0, 0.0, 0.0),
-                    target_yaw_rate_,
+                    target_yaw_rate,
                     {NAN,NAN,NAN},
                     NAN
                 );
@@ -292,7 +346,7 @@ Reference HoverOnCableManeuverServer::GetReference(const State & state) {
                 {NAN,NAN,NAN},
                 NAN,
                 vector_t(0.0, 0.0, NAN),
-                target_yaw_rate_,
+                target_yaw_rate,
                 vector_t(NAN, NAN, acceleration),
                 NAN
             );
@@ -302,8 +356,8 @@ Reference HoverOnCableManeuverServer::GetReference(const State & state) {
     return Reference(
         {NAN,NAN,NAN},
         NAN,
-        vector_t(0.0, 0.0, target_z_velocity_),
-        target_yaw_rate_,
+        vector_t(0.0, 0.0, target_z_velocity),
+        target_yaw_rate,
         {NAN,NAN,NAN},
         NAN
     );

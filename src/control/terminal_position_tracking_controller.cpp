@@ -90,6 +90,16 @@ TerminalPositionTrackingController::TerminalPositionTrackingController(
     }
 }
 
+bool TerminalPositionTrackingController::SetArrivalTolerance(double arrival_tolerance_m) {
+    if (!nonnegativeFinite(arrival_tolerance_m)) return false;
+    limits_.arrival_tolerance_m = arrival_tolerance_m;
+    return true;
+}
+
+double TerminalPositionTrackingController::arrivalTolerance() const {
+    return limits_.arrival_tolerance_m;
+}
+
 bool TerminalPositionTrackingController::Update(
     const State & state,
     const rclcpp::Time & odometry_stamp,

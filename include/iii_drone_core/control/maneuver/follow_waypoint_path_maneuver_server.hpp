@@ -82,8 +82,12 @@ private:
     std::vector<WaypointPathWaypoint> transformWaypoints(
         const follow_waypoint_path_maneuver_params_t & params
     ) const;
+    // The goal's own limits; a field <= 0 takes the interpolator default.
+    static WaypointPathConstraints requestedConstraints(
+        const follow_waypoint_path_maneuver_params_t & params);
+    // Fills the defaulted fields from the configuration as it is now.
     WaypointPathConstraints resolveConstraints(
-        const follow_waypoint_path_maneuver_params_t & params
+        const WaypointPathConstraints & requested
     ) const;
     std::shared_ptr<TerminalTrackingHold> createTerminalHold(
         const Reference & nominal, const std::string & request_identity, bool quiescent);
@@ -110,7 +114,9 @@ private:
     std::optional<std::chrono::steady_clock::time_point> cancellation_proof_started_;
     bool cancellation_proof_failed_ = false;
     std::vector<WaypointPathWaypoint> active_waypoints_;
-    WaypointPathConstraints active_constraints_;
+    // The goal's requested limits, resolved again when a stop replans the
+    // rest of the path, so the interpolator defaults apply as they are then.
+    WaypointPathConstraints active_requested_constraints_;
     bool active_repeat_ = false;
     uint32_t active_repeat_from_index_ = 0;
 };

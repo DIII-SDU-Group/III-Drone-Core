@@ -190,7 +190,11 @@ void FlyToObjectManeuverServer::startExecution(Maneuver & maneuver) {
             configuration_->GetParameter(
                 "/control/maneuver_controller/minimum_target_altitude").as_double();
         ObjectTrackingSession::Limits tracking_limits;
-        tracking_limits.cancellation_config = controlledCancellationConfigFrom(configuration_);
+        // The session reads the cancellation limits at each use (each
+        // certified stop, and a cancellation or failure stop when it starts).
+        tracking_limits.cancellation_config_source = [configuration = configuration_] {
+            return controlledCancellationConfigFrom(configuration);
+        };
         object_tracking_session_ = std::make_shared<ObjectTrackingSession>(
             [client = trajectory_generator_client_](
                 const Reference & start, const Reference & target, bool reset) {
@@ -608,9 +612,7 @@ bool FlyToObjectManeuverServer::hasSucceeded(Maneuver & maneuver) {
         object_hover_ready_ = hover_entry != maneuvers.end() &&
             std::static_pointer_cast<HoverByObjectManeuverServer>(hover_entry->second)
                 ->UpdateTracked(target_adapter_.Load(), object_tracking_session_,
-                    maneuver.requestIdentity(), binding.execution_id,
-                    configuration_->GetParameter(
-                        "/control/maneuver_controller/minimum_target_altitude").as_double());
+                    maneuver.requestIdentity(), binding.execution_id);
         if (!object_hover_ready_) {
             object_tracking_session_->Fail(
                 "object hover continuation could not validate current target");

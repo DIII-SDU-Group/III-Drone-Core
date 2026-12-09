@@ -65,6 +65,15 @@ public:
         std::string & failure_reason
     );
 
+    /**
+     * Replace the arrival tolerance (it gates only the non-convergence and
+     * authority-exhaustion timers, never the commanded offset). Returns false
+     * and keeps the current value when the new one is not finite and
+     * non-negative.
+     */
+    bool SetArrivalTolerance(double arrival_tolerance_m);
+    double arrivalTolerance() const;
+
     /** Freeze correction growth and finish any already-started segment. */
     void RequestQuiescence();
     /** True only after requested quiescence has reached a full-rest reference. */

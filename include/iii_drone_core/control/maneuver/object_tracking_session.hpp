@@ -33,6 +33,11 @@ public:
         double tracking_tolerance_m = 0.1;
         double maximum_uncorrected_error_time_s = 90.0;
         iii_drone::control::ControlledCancellationConfig cancellation_config;
+        /** When set, the cancellation limits are read from it at each use
+         * instead of cancellation_config: each command's certified stop, the
+         * stop a cancellation or failure flies, and the stop proof. A stop
+         * once started keeps the plan it started with. */
+        std::function<iii_drone::control::ControlledCancellationConfig()> cancellation_config_source;
     };
 
     using Planner = std::function<Reference(
@@ -107,6 +112,7 @@ private:
     bool certifiedStopAboveFloor(const iii_drone::control::KinematicStopTrajectory & stop,
         const Reference & initial) const;
     static bool finiteCommand(const Reference & command);
+    iii_drone::control::ControlledCancellationConfig currentCancellationConfig() const;
 
     mutable std::mutex mutex_;
     Planner planner_;

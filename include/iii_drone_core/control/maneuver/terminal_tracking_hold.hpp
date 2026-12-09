@@ -19,6 +19,8 @@ class TerminalTrackingHold {
 public:
     enum class Phase { Tracking, Stopping, Degraded, Unrecoverable };
     using Clearance = std::function<double(const iii_drone::types::point_t &)>;
+    /** A runtime-editable parameter, read through the Configuration view. */
+    using ParameterSource = std::function<double()>;
 
     TerminalTrackingHold(
         Reference nominal,
@@ -26,6 +28,28 @@ public:
         rclcpp::Clock::SharedPtr clock,
         Clearance minimum_cable_distance,
         double required_clearance_m,
+        TerminalPositionTrackingController::Limits limits = {}
+    );
+
+    /**
+     * The required cable clearance and the arrival tolerance are read from
+     * their sources at every tracking evaluation, so an operator change
+     * applies to a running hold (and to the Hover that adopted it). Neither
+     * moves the commanded reference by itself: the clearance bounds the
+     * correction ball (a smaller ball, or a measured clearance below the new
+     * requirement, fails the hold into its committed stop, as a shrinking
+     * clearance always has), and the arrival tolerance gates only the
+     * non-convergence and authority-exhaustion timers. An empty arrival
+     * source keeps limits.arrival_tolerance_m; a source that throws or
+     * returns an invalid value fails the hold into its committed stop.
+     */
+    TerminalTrackingHold(
+        Reference nominal,
+        CombinedDroneAwarenessHandler::SharedPtr awareness,
+        rclcpp::Clock::SharedPtr clock,
+        Clearance minimum_cable_distance,
+        ParameterSource required_clearance_m,
+        ParameterSource arrival_tolerance_m,
         TerminalPositionTrackingController::Limits limits = {}
     );
 
@@ -50,7 +74,8 @@ private:
     CombinedDroneAwarenessHandler::SharedPtr awareness_;
     rclcpp::Clock::SharedPtr clock_;
     Clearance minimum_cable_distance_;
-    double required_clearance_m_;
+    ParameterSource required_clearance_m_;
+    ParameterSource arrival_tolerance_m_;
     TerminalPositionTrackingController controller_;
     Reference last_command_;
     Phase phase_ = Phase::Tracking;

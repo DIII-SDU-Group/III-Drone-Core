@@ -68,26 +68,59 @@ double angleError(double actual, double expected) {
     return std::abs(std::remainder(actual - expected, kTwoPi));
 }
 
+
+bool validConfig(const ManeuverReferenceSafetyConfig & config, std::string & reason) {
+    if (config.loss_timeout.count() <= 0) {
+        reason = "reference loss timeout must be positive";
+        return false;
+    }
+    if (
+        !nonNegativeFinite(config.max_jerk_m_s3) ||
+        !nonNegativeFinite(config.max_yaw_jerk_rad_s3) ||
+        !nonNegativeFinite(config.position_tolerance_m) ||
+        !nonNegativeFinite(config.velocity_tolerance_m_s) ||
+        !nonNegativeFinite(config.acceleration_tolerance_m_s2) ||
+        !nonNegativeFinite(config.yaw_tolerance_rad) ||
+        !nonNegativeFinite(config.yaw_rate_tolerance_rad_s) ||
+        !nonNegativeFinite(config.yaw_acceleration_tolerance_rad_s2)
+    ) {
+        reason = "reference continuity limits must be finite and non-negative";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 ManeuverReferenceSafetyGuard::ManeuverReferenceSafetyGuard(
     ManeuverReferenceSafetyConfig config
-) : config_(std::move(config)) {
-    if (config_.loss_timeout.count() <= 0) {
-        throw std::invalid_argument("reference loss timeout must be positive");
+) : ManeuverReferenceSafetyGuard(ConfigSource([config] { return config; })) {}
+
+ManeuverReferenceSafetyGuard::ManeuverReferenceSafetyGuard(
+    ConfigSource config_source
+) : config_source_(std::move(config_source)) {
+    if (!config_source_) {
+        throw std::invalid_argument("reference safety guard requires a configuration source");
     }
-    if (
-        !nonNegativeFinite(config_.max_jerk_m_s3) ||
-        !nonNegativeFinite(config_.max_yaw_jerk_rad_s3) ||
-        !nonNegativeFinite(config_.position_tolerance_m) ||
-        !nonNegativeFinite(config_.velocity_tolerance_m_s) ||
-        !nonNegativeFinite(config_.acceleration_tolerance_m_s2) ||
-        !nonNegativeFinite(config_.yaw_tolerance_rad) ||
-        !nonNegativeFinite(config_.yaw_rate_tolerance_rad_s) ||
-        !nonNegativeFinite(config_.yaw_acceleration_tolerance_rad_s2)
-    ) {
-        throw std::invalid_argument("reference continuity limits must be finite and non-negative");
+    config_ = config_source_();
+    std::string reason;
+    if (!validConfig(config_, reason)) {
+        throw std::invalid_argument(reason);
     }
+}
+
+bool ManeuverReferenceSafetyGuard::loadConfig(std::string & reason) {
+    try {
+        config_ = config_source_();
+    } catch (const std::exception & error) {
+        reason = std::string("reference safety configuration unavailable: ") + error.what();
+        return false;
+    }
+    if (!validConfig(config_, reason)) {
+        reason = "reference safety configuration is invalid: " + reason;
+        return false;
+    }
+    return true;
 }
 
 void ManeuverReferenceSafetyGuard::reset() {
@@ -105,6 +138,14 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference
         evaluation.decision = ManeuverReferenceSafetyDecision::REJECT_LATCHED;
         evaluation.reason = "reference safety fault is latched";
         return evaluation;
+    }
+    std::string config_reason;
+    if (!loadConfig(config_reason)) {
+        auto event = iii_drone::diagnostics::HilTrace::event("reference_continuity_evaluation");
+        event.text("decision", "begin_stop");
+        event.text("reason", config_reason);
+        event.commit();
+        return latchFault(std::move(evaluation), config_reason);
     }
     if (!validReference(reference)) {
         auto event = iii_drone::diagnostics::HilTrace::event("reference_continuity_evaluation");
@@ -247,6 +288,10 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeMiss(Time
         evaluation.decision = ManeuverReferenceSafetyDecision::HOLD_LAST;
         evaluation.reason = "waiting for first maneuver reference";
         return evaluation;
+    }
+    std::string config_reason;
+    if (!loadConfig(config_reason)) {
+        return latchFault(std::move(evaluation), config_reason);
     }
     evaluation.reference_age_s = std::max(
         0.0,

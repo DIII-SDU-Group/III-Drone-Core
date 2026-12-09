@@ -65,7 +65,7 @@ ObjectTrackingSession::ObjectTrackingSession(
         limits_.maximum_uncorrected_error_time_s <= 0.0) {
         throw std::invalid_argument("object tracking requires a finite seed, owner, planner and limits");
     }
-    certified_stop_.emplace(initial_command_, limits_.cancellation_config.limits);
+    certified_stop_.emplace(initial_command_, currentCancellationConfig().limits);
     if (!certifiedStopAboveFloor(*certified_stop_, initial_command_)) {
         throw std::invalid_argument("object tracking initial command lacks a safe bounded stop");
     }
@@ -362,7 +362,7 @@ bool ObjectTrackingSession::Compute(
         }
         const auto certification_started = std::chrono::steady_clock::now();
         iii_drone::control::KinematicStopTrajectory proposed_stop(
-            command, limits_.cancellation_config.limits);
+            command, currentCancellationConfig().limits);
         if (!certifiedStopAboveFloor(proposed_stop, command)) {
             return failLocked("object tracking command lacks a safe bounded stop",
                 emission_stamp, output, reason);
@@ -407,7 +407,7 @@ bool ObjectTrackingSession::Adopt(
     }
     std::optional<iii_drone::control::KinematicStopTrajectory> adopted_stop;
     try {
-        adopted_stop.emplace(applied_command, limits_.cancellation_config.limits);
+        adopted_stop.emplace(applied_command, currentCancellationConfig().limits);
         if (!certifiedStopAboveFloor(*adopted_stop, applied_command)) {
             reason = "object tracking applied seed lacks a safe bounded stop";
             return false;
@@ -496,7 +496,13 @@ bool ObjectTrackingSession::owns(const std::string & request_identity, uint64_t 
 
 iii_drone::control::ControlledCancellationConfig
 ObjectTrackingSession::cancellationConfig() const {
-    return limits_.cancellation_config;
+    return currentCancellationConfig();
+}
+
+iii_drone::control::ControlledCancellationConfig
+ObjectTrackingSession::currentCancellationConfig() const {
+    return limits_.cancellation_config_source
+        ? limits_.cancellation_config_source() : limits_.cancellation_config;
 }
 
 bool ObjectTrackingSession::CertifiesCancellationStop(
@@ -544,7 +550,7 @@ bool ObjectTrackingSession::ObserveCancellationProof(
         cancellation_proof_started_ = std::chrono::steady_clock::now();
     }
     if (exact_applied_rest && measured && cancellation_motion_proof_.observe(
-            true, *measured, limits_.cancellation_config, now)) return true;
+            true, *measured, currentCancellationConfig(), now)) return true;
     if (!exact_applied_rest || !measured) cancellation_motion_proof_.reset();
     if (std::chrono::steady_clock::now() - *cancellation_proof_started_ >
         std::chrono::seconds(10)) {

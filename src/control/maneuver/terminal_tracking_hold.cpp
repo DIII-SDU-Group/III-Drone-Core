@@ -15,14 +15,35 @@ TerminalTrackingHold::TerminalTrackingHold(
     Clearance minimum_cable_distance,
     double required_clearance_m,
     iii_drone::control::TerminalPositionTrackingController::Limits limits
+) : TerminalTrackingHold(
+        std::move(nominal), std::move(awareness), std::move(clock),
+        std::move(minimum_cable_distance),
+        [required_clearance_m] { return required_clearance_m; }, ParameterSource{}, limits) {}
+
+TerminalTrackingHold::TerminalTrackingHold(
+    Reference nominal,
+    iii_drone::control::CombinedDroneAwarenessHandler::SharedPtr awareness,
+    rclcpp::Clock::SharedPtr clock,
+    Clearance minimum_cable_distance,
+    ParameterSource required_clearance_m,
+    ParameterSource arrival_tolerance_m,
+    iii_drone::control::TerminalPositionTrackingController::Limits limits
 ) : nominal_(std::move(nominal)), awareness_(std::move(awareness)),
     clock_(std::move(clock)), minimum_cable_distance_(std::move(minimum_cable_distance)),
-    required_clearance_m_(required_clearance_m), controller_(nominal_, limits),
-    last_command_(nominal_) {
-    if (!awareness_ || !clock_ ||
-        (minimum_cable_distance_ &&
-         (!std::isfinite(required_clearance_m_) || required_clearance_m_ <= 0.0))) {
+    required_clearance_m_(std::move(required_clearance_m)),
+    arrival_tolerance_m_(std::move(arrival_tolerance_m)),
+    controller_(nominal_, limits), last_command_(nominal_) {
+    if (!awareness_ || !clock_ || (minimum_cable_distance_ && !required_clearance_m_)) {
         throw std::invalid_argument("terminal hold requires measured odometry and valid geometry policy");
+    }
+    if (minimum_cable_distance_) {
+        const double required = required_clearance_m_();
+        if (!std::isfinite(required) || required <= 0.0) {
+            throw std::invalid_argument("terminal hold requires measured odometry and valid geometry policy");
+        }
+    }
+    if (arrival_tolerance_m_ && !controller_.SetArrivalTolerance(arrival_tolerance_m_())) {
+        throw std::invalid_argument("terminal hold arrival tolerance must be finite and non-negative");
     }
 }
 
@@ -58,18 +79,38 @@ Reference TerminalTrackingHold::GetReference() {
         beginFailure("measured odometry unavailable", now);
         return last_command_;
     }
+    // The runtime-editable policy is read at every evaluation. A value
+    // that cannot be read, or is invalid, ends tracking in the committed
+    // stop: the hold never runs on a policy it cannot confirm.
+    double required_clearance_m = 0.0;
+    try {
+        if (arrival_tolerance_m_ && !controller_.SetArrivalTolerance(arrival_tolerance_m_())) {
+            beginFailure("terminal hold arrival tolerance is invalid", now);
+            return last_command_;
+        }
+        if (minimum_cable_distance_) {
+            required_clearance_m = required_clearance_m_();
+            if (!std::isfinite(required_clearance_m) || required_clearance_m <= 0.0) {
+                beginFailure("terminal hold required cable clearance is invalid", now);
+                return last_command_;
+            }
+        }
+    } catch (const std::exception & error) {
+        beginFailure(std::string("terminal hold policy unavailable: ") + error.what(), now);
+        return last_command_;
+    }
     double radius_m = 0.4;
     if (minimum_cable_distance_) {
         constexpr double numeric_margin_m = 1.0e-3;
         const double nominal_clearance_m = minimum_cable_distance_(nominal_.position());
         const double measured_clearance_m = minimum_cable_distance_(measured->state.position());
         if (!std::isfinite(nominal_clearance_m) || !std::isfinite(measured_clearance_m) ||
-            measured_clearance_m < required_clearance_m_ + numeric_margin_m) {
+            measured_clearance_m < required_clearance_m + numeric_margin_m) {
             beginFailure("measured cable clearance is invalid or exhausted", now);
             return last_command_;
         }
         radius_m = std::min(
-            radius_m, nominal_clearance_m - required_clearance_m_ - numeric_margin_m
+            radius_m, nominal_clearance_m - required_clearance_m - numeric_margin_m
         );
     }
     Reference command;
