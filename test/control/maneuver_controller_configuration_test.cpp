@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <iii_drone_core/control/maneuver/maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/object_yaw_guard.hpp>
 #include <iii_drone_core/control/maneuver_controller_node/fly_to_object_configuration.hpp>
 #include <iii_drone_core/control/maneuver_controller_node/trajectory_generator_client_configuration.hpp>
 #include "../ros_test_isolation.hpp"
@@ -39,7 +40,7 @@ void DeclareFlyToObjectParameters(
     iii_drone::control::maneuver_controller_node::detail::LifecycleConfigurator & configurator)
 {
     using Type = rclcpp::ParameterType;
-    const std::array<std::pair<const char *, Type>, 14> parameters{{
+    const std::array<std::pair<const char *, Type>, 17> parameters{{
         {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/minimum_target_altitude", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", Type::PARAMETER_DOUBLE},
@@ -54,6 +55,9 @@ void DeclareFlyToObjectParameters(
         {"/control/maneuver_controller/controlled_cancel_velocity_threshold_m_s", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/controlled_cancel_yaw_rate_threshold_rad_s", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/controlled_cancel_settle_time_s", Type::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/object_yaw_max_correction_rad", Type::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/object_yaw_max_correction_rate_rad_s", Type::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/object_yaw_consistency_tolerance_rad", Type::PARAMETER_DOUBLE},
     }};
     for (const auto & [name, type] : parameters) {
         configurator.DeclareParameter(name, type);
@@ -153,6 +157,27 @@ TEST(ManeuverControllerConfigurationTest, FlyToObjectViewFeedsConfiguredCancella
     EXPECT_DOUBLE_EQ(cancellation.velocity_threshold_m_s, values[4].second);
     EXPECT_DOUBLE_EQ(cancellation.yaw_rate_threshold_rad_s, values[5].second);
     EXPECT_DOUBLE_EQ(cancellation.settle_time_s, values[6].second);
+}
+
+TEST(ManeuverControllerConfigurationTest, FlyToObjectViewFeedsObjectYawLimits) {
+    RclcppContext context;
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({
+        rclcpp::Parameter("/control/maneuver_controller/object_yaw_max_correction_rad", 0.12),
+        rclcpp::Parameter("/control/maneuver_controller/object_yaw_max_correction_rate_rad_s", 0.021),
+        rclcpp::Parameter("/control/maneuver_controller/object_yaw_consistency_tolerance_rad", 0.27),
+    });
+    rclcpp_lifecycle::LifecycleNode node("fly_to_object_yaw_limits_configuration_test", "/", options);
+    iii_drone::control::maneuver_controller_node::detail::LifecycleConfigurator configurator(
+        &node, "maneuver_controller");
+    DeclareFlyToObjectParameters(configurator);
+    iii_drone::control::maneuver_controller_node::detail::ConfigureFlyToObjectManeuverServer(
+        configurator);
+    const auto limits = iii_drone::control::maneuver::ObjectYawGuard::LimitsFrom(
+        configurator.GetConfiguration("fly_to_object_maneuver_server"));
+    EXPECT_DOUBLE_EQ(limits.max_correction_rad, 0.12);
+    EXPECT_DOUBLE_EQ(limits.max_correction_rate_rad_s, 0.021);
+    EXPECT_DOUBLE_EQ(limits.consistency_tolerance_rad, 0.27);
 }
 
 }  // namespace

@@ -26,6 +26,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/perception/pl_dir_computer/kf_r", double_t);
     configurator.DeclareParameter("/perception/pl_dir_computer/kf_q", double_t);
     configurator.DeclareParameter("/perception/pl_dir_computer/odometry_callback_period_ms", int_t);
+    configurator.DeclareParameter("/perception/pl_dir_computer/corridor_axis_tolerance_rad", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/min_point_dist", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/max_point_dist", double_t);
     configurator.DeclareParameter("/perception/pl_mapper/view_cone_slope", double_t);
@@ -39,6 +40,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/tf/drone_frame_id", string_t),
         ConfigurationEntry("/perception/pl_dir_computer/kf_r", double_t),
         ConfigurationEntry("/perception/pl_dir_computer/kf_q", double_t),
+        ConfigurationEntry("/perception/pl_dir_computer/corridor_axis_tolerance_rad", double_t),
     });
 }
 
@@ -106,6 +108,11 @@ PowerlineDirectionComputerNode::PowerlineDirectionComputerNode(
         10
     );
 
+    camera_direction_status_pub_ = this->create_publisher<iii_drone_interfaces::msg::StringStamped>(
+        "camera_direction_status",
+        10
+    );
+
     status_timer_ = this->create_wall_timer(
         std::chrono::seconds(1), 
         [this]() {
@@ -113,6 +120,9 @@ PowerlineDirectionComputerNode::PowerlineDirectionComputerNode(
             status_stamped_msg.stamp = this->now();
             status_stamped_msg.data = running_ ? "Running" : "Stopped";
             if (status_pub_->is_activated()) status_pub_->publish(status_stamped_msg);
+            if (running_) {
+                publishCameraDirectionStatus();
+            }
         }
     );
 
@@ -259,7 +269,33 @@ PowerlineDirectionComputerNode::on_activate(const rclcpp_lifecycle::State & stat
             }
 
             RCLCPP_DEBUG(this->get_logger(), "Received powerline angle: %f", msg->data);
-            pl_direction_->Update(msg->data);
+            onCameraLineAngle(msg->data);
+        }
+    );
+
+    // The stored overviews give the corridor axis. They are published once a
+    // second whether or not this node runs, so the axis is current at START.
+    powerline_overview_sub_ = this->create_subscription<iii_drone_interfaces::msg::PowerlineOverviewStatus>(
+        "/mission/powerline_overview_provider/overview_status",
+        10,
+        [this](const iii_drone_interfaces::msg::PowerlineOverviewStatus::SharedPtr msg) {
+            {
+                std::lock_guard<std::mutex> lock(overview_mutex_);
+                powerline_overview_ = *msg;
+            }
+            updateCorridorAxis();
+        }
+    );
+
+    pylon_overview_sub_ = this->create_subscription<iii_drone_interfaces::msg::PylonOverviewStatus>(
+        "/mission/pylon_overview_provider/overview_status",
+        10,
+        [this](const iii_drone_interfaces::msg::PylonOverviewStatus::SharedPtr msg) {
+            {
+                std::lock_guard<std::mutex> lock(overview_mutex_);
+                pylon_overview_ = *msg;
+            }
+            updateCorridorAxis();
         }
     );
 
@@ -354,6 +390,17 @@ PowerlineDirectionComputerNode::on_deactivate(const rclcpp_lifecycle::State & st
     pl_sub_.reset();
     pl_sub_ = nullptr;
 
+    powerline_overview_sub_.reset();
+    pylon_overview_sub_.reset();
+    {
+        std::lock_guard<std::mutex> lock(overview_mutex_);
+        powerline_overview_.reset();
+        pylon_overview_.reset();
+    }
+    if (pl_direction_) {
+        pl_direction_->SetCorridorAxis(std::nullopt);
+    }
+
     RCLCPP_DEBUG(
         this->get_logger(), 
         "PowerlineDirectionComputerNode::on_deactivate(): Cleaning up command service."
@@ -431,6 +478,12 @@ void PowerlineDirectionComputerNode::commandCallback(
             );
             pl_direction_->Reset();
         }
+
+        {
+            std::lock_guard<std::mutex> lock(camera_evidence_mutex_);
+            camera_evidence_.Reset();
+        }
+        camera_direction_available_.reset();
 
 		setRunning(true);
 
@@ -511,6 +564,133 @@ void PowerlineDirectionComputerNode::odometryCallback() {
 
 }
 
+void PowerlineDirectionComputerNode::updateCorridorAxis() {
+
+    if (!pl_direction_) {
+        return;
+    }
+
+    std::optional<double> corridor_yaw;
+    {
+        std::lock_guard<std::mutex> lock(overview_mutex_);
+        corridor_yaw = CorridorAxisWorldYaw(
+            powerline_overview_ ? &*powerline_overview_ : nullptr,
+            pylon_overview_ ? &*pylon_overview_ : nullptr
+        );
+    }
+
+    const std::optional<double> previous = pl_direction_->corridor_axis_world_yaw();
+    pl_direction_->SetCorridorAxis(corridor_yaw);
+
+    const bool availability_changed = previous.has_value() != corridor_yaw.has_value();
+    const bool axis_moved = previous && corridor_yaw &&
+        PowerlineDirection::AxisDeviationRad(*previous, *corridor_yaw) > 0.5 * M_PI / 180.0;
+    if (!availability_changed && !axis_moved) {
+        return;
+    }
+
+    if (corridor_yaw) {
+        RCLCPP_INFO(
+            this->get_logger(),
+            "PowerlineDirectionComputerNode: corridor axis %.1f deg (world) from the stored overview; camera and fused directions more than %.1f deg off it are rejected",
+            *corridor_yaw * 180.0 / M_PI,
+            pl_direction_->corridorAxisToleranceRad() * 180.0 / M_PI
+        );
+    } else {
+        RCLCPP_WARN(
+            this->get_logger(),
+            "PowerlineDirectionComputerNode: no stored overview in this frame; the camera direction is not validated against a corridor axis"
+        );
+    }
+
+}
+
+void PowerlineDirectionComputerNode::onCameraLineAngle(float pl_yaw) {
+
+    const std::optional<double> measured_world_yaw = pl_direction_->MeasurementWorldYaw(pl_yaw);
+    const PowerlineDirection::UpdateResult result = pl_direction_->Update(pl_yaw);
+
+    if (result != PowerlineDirection::UpdateResult::skipped) {
+        std::lock_guard<std::mutex> lock(camera_evidence_mutex_);
+        camera_evidence_.Add(
+            result == PowerlineDirection::UpdateResult::accepted ||
+                result == PowerlineDirection::UpdateResult::initialized,
+            CameraDirectionEvidence::Clock::now());
+    }
+
+    switch (result) {
+        case PowerlineDirection::UpdateResult::rejected_outside_corridor:
+            rejected_since_report_++;
+            break;
+        case PowerlineDirection::UpdateResult::rejected_non_finite:
+            RCLCPP_WARN_THROTTLE(
+                this->get_logger(), *this->get_clock(), 5000,
+                "PowerlineDirectionComputerNode: ignoring a non-finite camera line angle or attitude (angle %f)",
+                pl_yaw
+            );
+            return;
+        case PowerlineDirection::UpdateResult::accepted:
+        case PowerlineDirection::UpdateResult::initialized:
+            accepted_since_report_++;
+            return;
+        case PowerlineDirection::UpdateResult::skipped:
+            return;
+    }
+
+    const std::optional<double> corridor_yaw = pl_direction_->corridor_axis_world_yaw();
+    RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "PowerlineDirectionComputerNode: rejected camera line direction %.1f deg (world, image angle %.1f deg): %.1f deg off the corridor axis %.1f deg, tolerance %.1f deg (%u rejected, %u accepted since the last report)",
+        measured_world_yaw ? *measured_world_yaw * 180.0 / M_PI : NAN,
+        pl_yaw * 180.0 / M_PI,
+        (measured_world_yaw && corridor_yaw)
+            ? PowerlineDirection::AxisDeviationRad(*measured_world_yaw, *corridor_yaw) * 180.0 / M_PI : NAN,
+        corridor_yaw ? *corridor_yaw * 180.0 / M_PI : NAN,
+        pl_direction_->corridorAxisToleranceRad() * 180.0 / M_PI,
+        rejected_since_report_,
+        accepted_since_report_
+    );
+    rejected_since_report_ = 0;
+    accepted_since_report_ = 0;
+
+}
+
+void PowerlineDirectionComputerNode::publishCameraDirectionStatus() {
+
+    CameraDirectionEvidence::Assessment assessment;
+    {
+        std::lock_guard<std::mutex> lock(camera_evidence_mutex_);
+        assessment = camera_evidence_.Assess(CameraDirectionEvidence::Clock::now());
+    }
+
+    if (camera_direction_available_ != assessment.available) {
+        const bool first_assessment = !camera_direction_available_.has_value();
+        camera_direction_available_ = assessment.available;
+        if (first_assessment && !assessment.available) {
+            RCLCPP_INFO(this->get_logger(),
+                "PowerlineDirectionComputerNode: camera direction not yet available: %s",
+                assessment.reason.c_str());
+        } else if (assessment.available) {
+            RCLCPP_INFO(this->get_logger(),
+                "PowerlineDirectionComputerNode: camera direction available again (%zu of %zu accepted)",
+                assessment.accepted, assessment.total);
+        } else {
+            RCLCPP_WARN(this->get_logger(),
+                "PowerlineDirectionComputerNode: camera direction unavailable: %s",
+                assessment.reason.c_str());
+        }
+    }
+
+    iii_drone_interfaces::msg::StringStamped msg;
+    msg.stamp = this->now();
+    msg.data = assessment.available ? std::string("available")
+        : "unavailable: " + assessment.reason;
+    if (camera_direction_status_pub_->is_activated()) {
+        camera_direction_status_pub_->publish(msg);
+    }
+
+}
+
 void PowerlineDirectionComputerNode::publishPowerlineDirection() {
 
     // Do not turn "no camera estimate yet" into a plausible identity
@@ -518,6 +698,21 @@ void PowerlineDirectionComputerNode::publishPowerlineDirection() {
     // it can project radar points onto cable-aligned lines.
     if (!pl_direction_->HasEstimate()) {
         RCLCPP_DEBUG(this->get_logger(), "Powerline direction is not initialized; skipping publication");
+        return;
+    }
+
+    // Publish no direction rather than one off the corridor: drop the
+    // estimate; the next camera measurement within the tolerance starts it
+    // again.
+    double deviation_rad = NAN;
+    if (!pl_direction_->FusedDirectionConsistent(&deviation_rad)) {
+        RCLCPP_WARN_THROTTLE(
+            this->get_logger(), *this->get_clock(), 2000,
+            "PowerlineDirectionComputerNode: fused powerline direction is %.1f deg off the corridor axis (tolerance %.1f deg) or not finite; dropping it and waiting for a valid camera measurement",
+            deviation_rad * 180.0 / M_PI,
+            pl_direction_->corridorAxisToleranceRad() * 180.0 / M_PI
+        );
+        pl_direction_->Reset();
         return;
     }
 

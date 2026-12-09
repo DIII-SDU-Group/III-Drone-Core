@@ -21,16 +21,6 @@ double shortestYawError(double current_yaw, double target_yaw) {
     return std::atan2(std::sin(target_yaw - current_yaw), std::cos(target_yaw - current_yaw));
 }
 
-double shortestCableAxisYawError(double current_yaw, double target_yaw) {
-    double error = shortestYawError(current_yaw, target_yaw);
-    if (error > M_PI_2) {
-        error -= M_PI;
-    } else if (error < -M_PI_2) {
-        error += M_PI;
-    }
-    return error;
-}
-
 }  // namespace
 
 /*****************************************************************************/
@@ -326,7 +316,71 @@ void HoverByObjectManeuverServer::RetireTrackedSession() {
     object_owner_execution_id_ = 0;
 }
 
+void HoverByObjectManeuverServer::SetYawGuardConfiguration(
+    iii_drone::configuration::Configuration::SharedPtr configuration) {
+    std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
+    yaw_guard_configuration_ = std::move(configuration);
+}
+
+void HoverByObjectManeuverServer::SeedObjectYaw(double frozen_yaw, double correction_rad) {
+    std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
+    yaw_guard_.Reset();
+    yaw_seed_ = std::make_pair(frozen_yaw, correction_rad);
+}
+
+void HoverByObjectManeuverServer::resetYawGuard() {
+    std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
+    yaw_guard_.Reset();
+    yaw_seed_.reset();
+}
+
+double HoverByObjectManeuverServer::boundedYaw(const State & state, double perceived_yaw) {
+
+    std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
+    if (!yaw_guard_.engaged()) {
+        const ObjectYawGuard::Limits limits = ObjectYawGuard::LimitsFrom(yaw_guard_configuration_);
+        const bool engaged = yaw_seed_
+            ? yaw_guard_.Engage(yaw_seed_->first, limits, yaw_seed_->second)
+            : yaw_guard_.Engage(state.yaw(), limits);
+        yaw_seed_.reset();
+        if (!engaged) {
+            return state.yaw();
+        }
+        RCLCPP_INFO(node()->get_logger(),
+            "HoverByObjectManeuverServer: heading frozen at %.1f deg (correction %.1f deg); the perceived cable axis may correct it by at most %.1f deg at %.1f deg/s",
+            yaw_guard_.frozen_yaw() * 180.0 / M_PI,
+            yaw_guard_.correction_rad() * 180.0 / M_PI,
+            yaw_guard_.limits().max_correction_rad * 180.0 / M_PI,
+            yaw_guard_.limits().max_correction_rate_rad_s * 180.0 / M_PI);
+    }
+
+    // The limits are runtime-editable: read at every update.
+    yaw_guard_.SetLimits(ObjectYawGuard::LimitsFrom(yaw_guard_configuration_));
+
+    const std::optional<std::string> camera_unavailable =
+        CameraDirectionAvailability::Process().Unavailable();
+    const ObjectYawGuard::Result result = yaw_guard_.Update(
+        perceived_yaw, node()->now().seconds(), camera_unavailable.has_value());
+    if (camera_unavailable) {
+        RCLCPP_WARN_THROTTLE(node()->get_logger(), *node()->get_clock(), 2000,
+            "%s: camera direction unavailable (%s); holding the heading at %.1f deg, no cable yaw is taken",
+            "HoverByObjectManeuverServer", camera_unavailable->c_str(), result.yaw * 180.0 / M_PI);
+    } else if (result.persistent_inconsistency) {
+        RCLCPP_WARN_THROTTLE(node()->get_logger(), *node()->get_clock(), 2000,
+            "HoverByObjectManeuverServer: the perceived cable axis has been %.1f deg off the frozen heading %.1f deg for %.1f s (tolerance %.1f deg); holding the heading at %.1f deg instead of turning",
+            result.deviation_rad * 180.0 / M_PI,
+            yaw_guard_.frozen_yaw() * 180.0 / M_PI,
+            result.inconsistent_for_s,
+            yaw_guard_.limits().consistency_tolerance_rad * 180.0 / M_PI,
+            result.yaw * 180.0 / M_PI);
+    }
+    return state.yaw() + shortestYawError(state.yaw(), result.yaw);
+
+}
+
 bool HoverByObjectManeuverServer::Update(const iii_drone::adapters::TargetAdapter &target_adapter) {
+
+    resetYawGuard();
 
     {
         std::lock_guard<std::mutex> lock(object_tracking_mutex_);
@@ -440,8 +494,7 @@ iii_drone::control::Reference HoverByObjectManeuverServer::GetReference(const ii
         }
         const pose_t pose = poseFromTransformMatrix(target_transform);
         const double raw_yaw = quatToEul(pose.orientation)(2);
-        const Reference nominal(pose.position,
-            state.yaw() + shortestCableAxisYawError(state.yaw(), raw_yaw));
+        const Reference nominal(pose.position, boundedYaw(state, raw_yaw));
         const auto measured = awareness_handler()->GetMeasuredOdometry();
         if (!measured) {
             return tracking->FailureReference(
@@ -480,7 +533,7 @@ iii_drone::control::Reference HoverByObjectManeuverServer::GetReference(const ii
 
         position = pose.position;
         const double raw_yaw = quatToEul(pose.orientation)(2);
-        yaw = state.yaw() + shortestCableAxisYawError(state.yaw(), raw_yaw);
+        yaw = boundedYaw(state, raw_yaw);
         
     } else {
 
@@ -542,6 +595,13 @@ void HoverByObjectManeuverServer::startExecution(Maneuver & maneuver) {
     const TargetAdapter previous_target = target_adapter_.Load();
     target_adapter_ = params.target_adapter;
     has_target_ = true;
+
+    // The same object keeps the heading the approach froze; another one
+    // freezes the heading this hover starts with.
+    if (params.target_adapter.target_type() != previous_target.target_type() ||
+        params.target_adapter.target_id() != previous_target.target_id()) {
+        resetYawGuard();
+    }
 
     std::optional<Reference> adopted_seed;
     {

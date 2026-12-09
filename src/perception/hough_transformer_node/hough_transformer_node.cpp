@@ -410,10 +410,20 @@ void HoughTransformerNode::onCameraMsg(const sensor_msgs::msg::Image::SharedPtr 
 
 	RCLCPP_DEBUG(this->get_logger(), "Received image message, running hough transform...");
 
-	cv_bridge::CvImagePtr cv_ptr = cv_bridge::toCvCopy(
-		_msg, 
-		_msg->encoding
-	);
+	cv_bridge::CvImagePtr cv_ptr;
+	try {
+		cv_ptr = cv_bridge::toCvCopy(
+			_msg,
+			_msg->encoding
+		);
+	} catch (const std::exception & e) {
+		// A frame that does not convert is dropped: an exception here would
+		// end the executor and the node.
+		RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+			"HoughTransformerNode::onCameraMsg(): dropping a frame that does not convert (encoding '%s'): %s",
+			_msg->encoding.c_str(), e.what());
+		return;
+	}
 
 	processImage(cv_ptr->image);
 }
@@ -430,20 +440,36 @@ void HoughTransformerNode::onCompressedCameraMsg(const sensor_msgs::msg::Compres
 	std::string encoding = msg->format.substr(0, msg->format.find(';'));
 	encoding.erase(encoding.find_last_not_of(' ') + 1);
 
-	cv_bridge::CvImagePtr cv_ptr = cv_bridge::toCvCopy(*msg, encoding);
+	cv_bridge::CvImagePtr cv_ptr;
+	try {
+		cv_ptr = cv_bridge::toCvCopy(*msg, encoding);
+	} catch (const std::exception & e) {
+		RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+			"HoughTransformerNode::onCompressedCameraMsg(): dropping a frame that does not decode (format '%s'): %s",
+			msg->format.c_str(), e.what());
+		return;
+	}
 
 	processImage(cv_ptr->image);
 }
 
 void HoughTransformerNode::processImage(const cv::Mat & img) {
 
-	float angle;
-	bool success = hough_transformer_->ComputeAngle(
-		img, 
-		angle
-	);
+	float angle = 0.0F;
+	bool success = false;
+	try {
+		success = hough_transformer_->ComputeAngle(
+			img,
+			angle
+		);
+	} catch (const cv::Exception & e) {
+		RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+			"HoughTransformerNode::processImage(): Hough transform failed on a frame: %s", e.what());
+		return;
+	}
 
-	if (success){
+	// Publish only a selected, finite line angle; no line publishes nothing.
+	if (success && std::isfinite(angle)){
 
 		std_msgs::msg::Float32 pl_direction;
 		pl_direction.data = angle;
