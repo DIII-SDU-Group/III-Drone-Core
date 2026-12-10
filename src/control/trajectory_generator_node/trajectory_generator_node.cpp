@@ -438,7 +438,7 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     compute_time_msg.nanoseconds = nanoseconds;
     compute_time_msg.trajectory_type = type;
 
-    trajectory_compute_time_publisher_->publish(compute_time_msg);
+    if (trajectory_compute_time_publisher_->is_activated()) trajectory_compute_time_publisher_->publish(compute_time_msg);
 
 }
 
@@ -446,14 +446,14 @@ void TrajectoryGeneratorNode::publishTrajectoryPath(const adapters::ReferenceTra
 
     nav_msgs::msg::Path path_msg = reference_trajectory_adapter.ToPathMsg(configurator_->GetParameter("/tf/world_frame_id").as_string());
 
-    trajectory_path_publisher_->publish(path_msg);
+    if (trajectory_path_publisher_->is_activated()) trajectory_path_publisher_->publish(path_msg);
 
 }
 
 void TrajectoryGeneratorNode::publishTargetPose(const adapters::ReferenceAdapter & reference_adapter) {
 
     geometry_msgs::msg::PoseStamped pose_msg = reference_adapter.ToPoseStampedMsg(configurator_->GetParameter("/tf/world_frame_id").as_string());
-    target_pose_publisher_->publish(pose_msg);
+    if (target_pose_publisher_->is_activated()) target_pose_publisher_->publish(pose_msg);
 
 }
 

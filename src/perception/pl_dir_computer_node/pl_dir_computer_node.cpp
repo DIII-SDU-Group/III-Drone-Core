@@ -745,8 +745,8 @@ void PowerlineDirectionComputerNode::publishPowerlineDirection() {
         configurator_->GetParameter("/tf/drone_frame_id").as_string()
     );
 
-    pl_direction_pose_pub_->publish(pose_msg);
-    pl_direction_quat_pub_->publish(quat_msg);
+    if (pl_direction_pose_pub_->is_activated()) pl_direction_pose_pub_->publish(pose_msg);
+    if (pl_direction_quat_pub_->is_activated()) pl_direction_quat_pub_->publish(quat_msg);
 
     RCLCPP_DEBUG(this->get_logger(), "Finished publishing powerline direction");
 

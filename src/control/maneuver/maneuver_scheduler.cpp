@@ -314,6 +314,10 @@ void ManeuverScheduler::publishManeuverStatus() {
         now - maneuver_status_published_at_ < std::chrono::seconds(1)) {
         return;
     }
+    if (!current_maneuver_publisher_->is_activated() || !maneuver_queue_publisher_->is_activated()) {
+        // Deactivating: the node's parent deactivation runs before Stop() ends this timer.
+        return;
+    }
     current_maneuver_publisher_->publish(current_maneuver_msg);
     maneuver_queue_publisher_->publish(maneuver_queue_msg);
     published_maneuver_ = std::move(current_maneuver_msg);

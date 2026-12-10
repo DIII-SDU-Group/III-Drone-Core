@@ -249,7 +249,7 @@ void CombinedDroneAwarenessHandler::Start() {
                 ? static_cast<float>(hover_thrust->hover_thrust)
                 : std::numeric_limits<float>::quiet_NaN();
 
-            combined_drone_awareness_pub_->publish(published.ToMsg());
+            if (combined_drone_awareness_pub_->is_activated()) combined_drone_awareness_pub_->publish(published.ToMsg());
 
         }
     );
@@ -2043,7 +2043,7 @@ void CombinedDroneAwarenessHandler::publishMembers() {
 
     iii_drone_interfaces::msg::Target target_msg = target_adapter.ToMsg();
 
-    target_pub_->publish(target_msg);
+    if (target_pub_->is_activated()) target_pub_->publish(target_msg);
 
     try {
         pose_t target_pose = GetPoseOfTarget(target_adapter);
@@ -2053,7 +2053,7 @@ void CombinedDroneAwarenessHandler::publishMembers() {
         target_pose_stamped.header.frame_id = configuration_->GetParameter("/tf/world_frame_id").as_string();
         target_pose_stamped.pose = poseMsgFromPose(target_pose);
 
-        target_pose_pub_->publish(target_pose_stamped);
+        if (target_pose_pub_->is_activated()) target_pose_pub_->publish(target_pose_stamped);
         if (target_pose_unavailable_.exchange(false)) {
             RCLCPP_INFO(  // log: edge target_pose_unavailable_
                 node_->get_logger(), "CombinedDroneAwarenessHandler: pose of target cable %d available again",
@@ -2081,7 +2081,7 @@ void CombinedDroneAwarenessHandler::publishMembers() {
         target_pose_world_to_drone_stamped.header.frame_id = configuration_->GetParameter("/tf/world_frame_id").as_string();
         target_pose_world_to_drone_stamped.pose = poseMsgFromPose(target_pose_world_to_drone);
 
-        target_drone_pose_pub_->publish(target_pose_world_to_drone_stamped);
+        if (target_drone_pose_pub_->is_activated()) target_drone_pose_pub_->publish(target_pose_world_to_drone_stamped);
 
     } catch (std::runtime_error & e) {
         RCLCPP_DEBUG_THROTTLE(

@@ -1086,8 +1086,8 @@ void PowerlineMapperNode::publishPowerline(const Powerline & powerline, uint8_t 
 
     iii_drone::adapters::PointCloudAdapter pcl_adapter = powerline.ToPointCloudAdapter(true);
 
-    powerline_pub_->publish(msg);
-    points_est_pub_->publish(pcl_adapter.ToMsg());
+    if (powerline_pub_->is_activated()) powerline_pub_->publish(msg);
+    if (points_est_pub_->is_activated()) points_est_pub_->publish(pcl_adapter.ToMsg());
 
 }
 
