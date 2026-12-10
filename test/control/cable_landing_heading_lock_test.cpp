@@ -122,6 +122,21 @@ TEST(AboveTargetBoundTest, TheApproachBoundEndsAtContact)
   EXPECT_FALSE(AboveTargetBoundViolated(-0.5, 0.10, false));
 }
 
+// W7 final 2026-12-10, soak cycle 3: contact at z 3.867 (the latch phase
+// begins there: startLatchPush), the board reported the latch 0.4 s later,
+// and the push raised the vehicle to 0.100 m above the target, 0.127 m
+// above contact; the approach bound failed the landing 0.8 s before the latch
+// was confirmed. Exactly at the bound is no violation; during the push the
+// rise guard (0.15 m contact allowance, 0.30 m in all) bounds the rise.
+TEST(AboveTargetBoundTest, TheSoakPushRiseBeforeTheLatchConfirmationIsNotAViolation)
+{
+  using iii_drone::control::maneuver::detail::AboveTargetBoundViolated;
+  EXPECT_FALSE(AboveTargetBoundViolated(0.10, 0.10, false));
+  EXPECT_TRUE(AboveTargetBoundViolated(0.1001, 0.10, false));
+  EXPECT_FALSE(AboveTargetBoundViolated(0.1001, 0.10, true));
+  EXPECT_FALSE(AboveTargetBoundViolated(0.127, 0.10, true));
+}
+
 TEST(ConductorEstimateShouldFreezeTest, FreezesAtOrBelowTheFreezeHeightOnly)
 {
   using iii_drone::control::maneuver::detail::ConductorEstimateShouldFreeze;
