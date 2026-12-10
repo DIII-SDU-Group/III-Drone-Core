@@ -48,6 +48,25 @@ def bench_context_problem(
     return None
 
 
+def expected_latch_reason(
+    *,
+    awareness_location: Optional[int],
+    awareness_age_s: Optional[float],
+    active_mission_modes: Optional[list[str]],
+) -> Optional[str]:
+    """Why a gripper latch while PX4 reports the aircraft armed is expected (a
+    cable landing in progress), from the interlock's own evidence, or None:
+    a cable mission mode is active, or Core's fresh awareness puts the
+    aircraft on the cable. Missing or stale evidence expects nothing."""
+    cable_modes = sorted(set(active_mission_modes or []) & CABLE_MISSION_MODES)
+    if cable_modes:
+        return f"the cable mission mode {', '.join(cable_modes)} is active"
+    if (awareness_location == DRONE_LOCATION_ON_CABLE and awareness_age_s is not None
+            and awareness_age_s <= AWARENESS_MAX_AGE_S):
+        return "Core reports the aircraft on the cable"
+    return None
+
+
 class IIIBenchInterlock(BenchInterlock):
     """Core's awareness (on the cable?) and the mission executor's latched
     status (a cable mode active?), subscribed on the driver's node."""
@@ -83,6 +102,14 @@ class IIIBenchInterlock(BenchInterlock):
         self.active_mission_modes = [
             str(mode.mode_key) for mode in msg.modes if mode.active or mode.tree_running
         ]
+
+    def expected_latch(self, now: float) -> Optional[str]:
+        age = None if self.awareness_time is None else now - self.awareness_time
+        return expected_latch_reason(
+            awareness_location=self.awareness_location,
+            awareness_age_s=age,
+            active_mission_modes=self.active_mission_modes,
+        )
 
     def problem(self, now: float) -> Optional[str]:
         age = None if self.awareness_time is None else now - self.awareness_time
