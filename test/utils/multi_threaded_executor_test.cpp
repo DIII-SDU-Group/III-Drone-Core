@@ -155,6 +155,53 @@ TEST_F(RclcppFixture, DefaultGroupReturnsAfterRebuildWhileBusyEvenIfTheInterrupt
         << "lifecycle get_state unserviced after its group was busy during a rebuild";
 }
 
+// The same, with nothing else to wake the wait: the rebuild while the callback
+// runs leaves only the busy default group out, so the wait set holds no entity
+// that will fire. The rebuild its end requests must still happen, although the
+// interrupt that would wake the waiting thread for it is lost.
+TEST_F(RclcppFixture, DefaultGroupReturnsWhenNothingElseWakesTheWait) {
+    auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("executor_lone_group");
+
+    std::atomic<bool> busy_done{false};
+    rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr added_subscription;
+    rclcpp::TimerBase::SharedPtr busy_timer;
+    busy_timer = node->create_wall_timer(50ms, [&]() {
+        busy_timer->cancel();
+        added_subscription = node->create_subscription<std_msgs::msg::Empty>(
+            "added", 1, [](std_msgs::msg::Empty::ConstSharedPtr) {});
+        std::this_thread::sleep_for(300ms);
+        busy_done = true;
+    });
+
+    LosingInterruptsExecutor<iii_drone::utils::MultiThreadedExecutor> executor(rclcpp::ExecutorOptions(), 4);
+    executor.add_node(node->get_node_base_interface());
+    executor.LoseInterrupts();
+    std::thread spinner([&]() { executor.spin(); });
+    struct StopSpinner {
+        std::thread & spinner;
+        ~StopSpinner() {
+            rclcpp::shutdown();
+            spinner.join();
+        }
+    } stop_spinner{spinner};
+
+    auto client_node = std::make_shared<rclcpp::Node>("executor_lone_group_probe");
+    auto client = client_node->create_client<lifecycle_msgs::srv::GetState>("executor_lone_group/get_state");
+    rclcpp::executors::SingleThreadedExecutor client_executor;
+    client_executor.add_node(client_node);
+    ASSERT_TRUE(client->wait_for_service(5s));
+
+    const auto busy_deadline = std::chrono::steady_clock::now() + 5s;
+    while (!busy_done && std::chrono::steady_clock::now() < busy_deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_TRUE(busy_done.load()) << "default-group timer unserviced";
+
+    auto future = client->async_send_request(std::make_shared<lifecycle_msgs::srv::GetState::Request>());
+    EXPECT_EQ(client_executor.spin_until_future_complete(future, 3s), rclcpp::FutureReturnCode::SUCCESS)
+        << "lifecycle get_state unserviced: the wait was never woken to rebuild";
+}
+
 // Upstream rebuilds the entity collection after every MutuallyExclusive
 // callback, which on the Pi cost more CPU than the callbacks themselves. Only a
 // rebuild that overlapped a callback calls for another one.
