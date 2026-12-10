@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
+
 #define private public
 #include <iii_drone_core/control/cable_aware_trajectory_planner.hpp>
 #undef private
@@ -331,4 +333,55 @@ TEST(CableAwareTrajectoryPlannerTest, AClearanceFailureNamesTheFirstUnsafeRefere
     safe, powerline,
     iii_drone::types::point_t(0.0F, 0.0F, 0.0F), iii_drone::types::point_t(0.0F, 3.0F, 0.0F),
     false, false), "no unsafe reference found");
+}
+
+// W7 2026-12-10: the deploy workflow's over-the-top staging goal lay 2.0 m
+// above the top conductor, and its grid cell 0.12 m lower, inside the
+// clearance. A* reaches the goal only through that cell, so every search
+// exhausted its whole grid (10-11 s, "A* failed after 6303 expansions")
+// before the deterministic detour. Such a goal now goes to the detour at once.
+TEST(CableAwareTrajectoryPlannerTest, AGoalWhoseCellIsInsideTheClearanceGoesToTheDetourAtOnce)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_goal_cell_test");
+    auto config = std::make_shared<iii_drone::configuration::Configuration>(
+      "cable-aware-goal-cell-test",
+      std::vector<iii_drone::configuration::configuration_entry_t>{
+        {"/control/trajectory_generator/cable_aware_clearance_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/trajectory_generator/cable_aware_grid_resolution_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/trajectory_generator/cable_aware_grid_margin_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+      },
+      [](const std::string & name) {
+        if (name.find("clearance") != std::string::npos) return rclcpp::Parameter(name, 2.0);
+        if (name.find("resolution") != std::string::npos) return rclcpp::Parameter(name, 0.5);
+        return rclcpp::Parameter(name, 3.0);
+      });
+    iii_drone::control::CableAwareTrajectoryPlanner planner(config, node.get());
+    const auto powerline = MakeSingleConductorPowerline(
+      iii_drone::types::point_t(0.0F, 0.0F, 5.1F), iii_drone::types::vector_t(1.0F, 0.0F, 0.0F));
+    const iii_drone::types::point_t start(0.0F, -6.0F, 0.0F);
+    // 2.1 m above the conductor; the grid (from z -3.0 in 0.5 m steps) puts
+    // its cell at 7.0 m, 1.9 m above it.
+    const iii_drone::types::point_t goal(0.0F, 0.0F, 7.2F);
+    ASSERT_TRUE(planner.pointIsSafe(goal, powerline));
+    ASSERT_FALSE(planner.pointIsSafe(iii_drone::types::point_t(0.0F, 0.0F, 7.0F), powerline));
+    ASSERT_FALSE(planner.segmentIsSafe(start, goal, powerline));
+
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<iii_drone::types::point_t> path;
+    ASSERT_NO_THROW(path = planner.planAStarPath(start, goal, powerline));
+    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    // The detour, at once: a full search of this grid takes seconds.
+    EXPECT_LE(path.size(), 6U);
+    EXPECT_LT(elapsed_s, 1.0);
+    ASSERT_GE(path.size(), 2U);
+    EXPECT_TRUE(path.front().isApprox(start));
+    EXPECT_TRUE(path.back().isApprox(goal));
+    for (std::size_t i = 1; i < path.size(); ++i) {
+      EXPECT_TRUE(planner.segmentIsSafe(path[i - 1], path[i], powerline)) << "segment " << i;
+    }
+  }
+  if (initialized_here) rclcpp::shutdown();
 }
