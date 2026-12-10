@@ -105,7 +105,7 @@ HoughTransformerNode::HoughTransformerNode(
 				auto msg = iii_drone_interfaces::msg::StringStamped();
 				msg.stamp = this->now();
 				msg.data = running_ ? "Running" : "Stopped";
-				status_pub_->publish(msg);
+				if (status_pub_->is_activated()) status_pub_->publish(msg);
 
 			}
 			checkCameraStall();
@@ -518,7 +518,7 @@ void HoughTransformerNode::processImage(const cv::Mat & img) {
 
 		std_msgs::msg::Float32 pl_direction;
 		pl_direction.data = angle;
-		cable_yaw_publisher_->publish(pl_direction);
+		if (cable_yaw_publisher_->is_activated()) cable_yaw_publisher_->publish(pl_direction);
 
 		// RCLCPP debug published hough angle
 		RCLCPP_DEBUG(this->get_logger(), "Hough angle: %f", angle);

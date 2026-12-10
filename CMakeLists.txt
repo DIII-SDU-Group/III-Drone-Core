@@ -415,6 +415,11 @@ if (BUILD_TESTING)
     test/test_logging_lint.py
   )
 
+  # Lifecycle publishers are checked with is_activated() before publishing.
+  ament_add_pytest_test(iii_drone_core_lifecycle_publish_guard_test
+    test/test_lifecycle_publish_guard.py
+  )
+
   # III's bench interlock for the charger/gripper driver
   # (magnetic_charger_gripper): the rule, and the driver loading it against a
   # fake board on a pseudo-terminal with Core's awareness and the mission
