@@ -427,6 +427,11 @@ if (BUILD_TESTING)
     RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/test/ros_domain_isolated_runner.py"
     TIMEOUT 180
   )
+  # About 95 s on its own: labelled slow, so the FAST suite
+  # (run_iii_test_suite.sh --fast, ctest -LE slow) skips it and FULL runs it.
+  if(TEST iii_drone_core_charger_gripper_node_integration_test)
+    set_property(TEST iii_drone_core_charger_gripper_node_integration_test APPEND PROPERTY LABELS slow)
+  endif()
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_history_test
     test/utils/history_test.cpp
@@ -691,6 +696,17 @@ if (BUILD_TESTING)
     target_link_libraries(iii_drone_core_odometry_ingress_starvation_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_odometry_ingress_starvation_test ${dependencies})
   endif()
+  # Real-time logic on wall-clock deadlines (125 Hz publishing through a
+  # stall, maneuver handoffs within 2-3 s): labelled timing, so
+  # run_iii_test_suite.sh runs them after every other test, alone, instead of
+  # under the parallel load (ctest -LE timing, then -L timing).
+  foreach(timing_test
+      iii_drone_core_odometry_ingress_starvation_test
+      iii_drone_core_maneuver_reference_client_transaction_test)
+    if(TEST ${timing_test})
+      set_property(TEST ${timing_test} APPEND PROPERTY LABELS timing)
+    endif()
+  endforeach()
   if(TARGET iii_drone_core_awareness_recompute_test)
     target_include_directories(iii_drone_core_awareness_recompute_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_awareness_recompute_test iii_drone_lib)
