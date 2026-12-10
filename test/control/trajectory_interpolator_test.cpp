@@ -1084,7 +1084,7 @@ TEST(TrajectoryInterpolatorTest, BoundedCableTakeoffFlowsThroughClientAndGuardAt
     guard_config.max_jerk_m_s3 = 0.5;
     guard_config.max_yaw_jerk_rad_s3 = 1.5;
     ManeuverReferenceSafetyGuard guard(guard_config);
-    const auto guard_start = ManeuverReferenceSafetyGuard::Clock::now();
+    const auto guard_start = ManeuverReferenceSafetyGuard::Clock::steadyNow();
     EXPECT_EQ(
         guard.observeReference(start.CopyWithNans(), guard_start).decision,
         ManeuverReferenceSafetyDecision::ACCEPT
@@ -1103,7 +1103,7 @@ TEST(TrajectoryInterpolatorTest, BoundedCableTakeoffFlowsThroughClientAndGuardAt
         );
         samples.push_back(sample);
         if (samples.size() % 4 == 0) {
-            const auto received = ManeuverReferenceSafetyGuard::Clock::now();
+            const auto received = ManeuverReferenceSafetyGuard::Clock::steadyNow();
             const auto evaluation = guard.observeReference(sample, received);
             if (evaluation.decision != ManeuverReferenceSafetyDecision::ACCEPT) {
                 guard_failure = evaluation.reason;

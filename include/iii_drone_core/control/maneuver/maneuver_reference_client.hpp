@@ -110,6 +110,12 @@ namespace maneuver {
             maneuver_reference_valid_(false),
             configuration_(parameters) {
 
+            // The maneuver start time is on the client's clock (ROS time; sim
+            // time under use_sim_time): before the first start it is that
+            // clock's zero, never a default system-time stamp that cannot be
+            // subtracted from it.
+            maneuver_start_time_.Store(rclcpp::Time(0, 0, clock_->get_clock_type()));
+
             get_reference_client_ = node->template create_client<iii_drone_interfaces::srv::GetReference>(
                 "/control/maneuver_controller/get_reference",
                 rclcpp::ServicesQoS(),
@@ -467,6 +473,9 @@ namespace maneuver {
          */
         rclcpp::Logger logger_;
         rclcpp::Clock::SharedPtr clock_;
+        // ROS time of the node clock: judges the sim-time-driven stream
+        // (stream_clock.hpp). Steady time only for service waits.
+        StreamClock::time_point streamNow() const { return StreamClock::from(clock_->now()); }
 
         /**
          * @brief Timer factory captured from the owning node.
@@ -624,7 +633,7 @@ namespace maneuver {
 
         std::optional<iii_drone_interfaces::msg::ManeuverReferenceStream>
             latest_stream_message_;
-        std::chrono::steady_clock::time_point latest_stream_received_at_;
+        StreamClock::time_point latest_stream_received_at_;
         std::mutex reference_stream_mutex_;
         std::string active_stream_id_;
         std::string active_request_identity_;
@@ -637,7 +646,7 @@ namespace maneuver {
         std::string applied_object_tracking_stream_id_;
         std::string applied_object_tracking_request_identity_;
         uint64_t applied_object_tracking_sequence_ = 0;
-        std::chrono::steady_clock::time_point applied_object_tracking_at_{};
+        StreamClock::time_point applied_object_tracking_at_{};
         uint8_t applied_object_tracking_state_ = 0;
         std::string applied_terminal_stream_id_;
         std::string applied_terminal_request_identity_;
@@ -650,7 +659,7 @@ namespace maneuver {
         ManeuverReferenceStreamGuard reference_stream_guard_;
         // Diagnostic: since when the consumer has applied no fresh stream
         // sample, and whether that hold was already reported.
-        std::optional<std::chrono::steady_clock::time_point> stream_hold_since_;
+        std::optional<StreamClock::time_point> stream_hold_since_;
         bool stream_hold_reported_ = false;
         enum class StreamReadResult {
             Unavailable,
@@ -679,8 +688,8 @@ namespace maneuver {
 
         struct ObjectStop {
             ReferenceStreamIdentity identity;
-            std::chrono::steady_clock::time_point requested_at;
-            std::optional<std::chrono::steady_clock::time_point> completion_deadline;
+            StreamClock::time_point requested_at;
+            std::optional<StreamClock::time_point> completion_deadline;
             bool admitted = false;
             bool failure_reported = false;
             std::string failure_reason;
@@ -691,7 +700,7 @@ namespace maneuver {
             std::string request_identity;
             uint64_t control_owner_generation = 0;
             iii_drone::control::Reference anchor;
-            std::chrono::steady_clock::time_point last_applied_at{};
+            StreamClock::time_point last_applied_at{};
             bool failure_reported = false;
         };
         std::optional<ObjectStoppedHold> object_stopped_hold_;
@@ -789,7 +798,7 @@ namespace maneuver {
         std::string reference_loss_floor_breach_detail_;
         static constexpr double kRebaseRecurrenceWindowS = 5.0;
         std::string last_rebase_request_identity_;
-        std::optional<std::chrono::steady_clock::time_point> last_rebase_committed_at_;
+        std::optional<StreamClock::time_point> last_rebase_committed_at_;
         int recurring_rebases_ = 0;
 
         /**
@@ -798,11 +807,11 @@ namespace maneuver {
          */
         bool rebaseBudgetExhausted(
             const std::string & request_identity,
-            std::chrono::steady_clock::time_point fault_at
+            StreamClock::time_point fault_at
         );
         std::string prepared_stream_id_;
         std::optional<iii_drone::control::Reference> prepared_reference_anchor_;
-        std::chrono::steady_clock::time_point recovery_phase_started_;
+        StreamClock::time_point recovery_phase_started_;
         std::optional<rclcpp::Client<iii_drone_interfaces::srv::RebaseReferenceStream>::FutureAndRequestId>
             pending_rebase_request_;
         std::optional<rclcpp::Client<iii_drone_interfaces::srv::CommitReferenceStream>::FutureAndRequestId>
@@ -867,8 +876,8 @@ namespace maneuver {
          */
         std::optional<iii_drone::control::KinematicStopTrajectory>
             reference_loss_stop_trajectory_;
-        std::chrono::steady_clock::time_point reference_loss_stop_start_time_;
-        std::optional<std::chrono::steady_clock::time_point>
+        StreamClock::time_point reference_loss_stop_start_time_;
+        std::optional<StreamClock::time_point>
             reference_loss_below_threshold_since_;
         bool reference_loss_failure_reported_ = false;
         std::string reference_loss_reason_;

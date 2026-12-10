@@ -206,7 +206,7 @@ TEST(CableAwareTrajectoryPlannerTest, PiecewiseFallbackPassesConsumerContinuityF
   // Each trajectory sample is 0.2 s apart, the 5 Hz consumer cadence.
   iii_drone::control::maneuver::ManeuverReferenceSafetyGuard guard(
     iii_drone::control::maneuver::ManeuverReferenceSafetyConfig{});
-  auto received = std::chrono::steady_clock::time_point{} + std::chrono::seconds(10);
+  auto received = iii_drone::control::maneuver::StreamClock::time_point{} + std::chrono::seconds(10);
   ASSERT_EQ(guard.observeReference(iii_drone::control::Reference(start_state), received).decision,
     iii_drone::control::maneuver::ManeuverReferenceSafetyDecision::ACCEPT);
   const auto & references = trajectory.references();

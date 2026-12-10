@@ -136,7 +136,7 @@ void ManeuverReferenceClient::receiveReferenceStream(
         return;
     }
     latest_stream_message_ = *message;
-    latest_stream_received_at_ = std::chrono::steady_clock::now();
+    latest_stream_received_at_ = streamNow();
     callback_exit();
 }
 
@@ -182,7 +182,7 @@ ManeuverReferenceClient::readReferenceStream(Reference & reference) {
     std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
 
     iii_drone_interfaces::msg::ManeuverReferenceStream message;
-    std::chrono::steady_clock::time_point received_at;
+    StreamClock::time_point received_at;
     {
         std::lock_guard<std::mutex> lock(reference_stream_mutex_);
         if (!latest_stream_message_) {
@@ -206,7 +206,7 @@ ManeuverReferenceClient::readReferenceStream(Reference & reference) {
             "/control/maneuver_controller/reference_stream_timeout_ms"
         ).as_int()
     );
-    const bool sample_fresh = std::chrono::steady_clock::now() - received_at <= timeout;
+    const bool sample_fresh = streamNow() - received_at <= timeout;
 
     if (!ownsReferenceStreamLocked(message)) {
         if (sample_fresh) noteStreamHeld("not_owned", message, timeout);
@@ -337,7 +337,7 @@ void ManeuverReferenceClient::noteStreamHeld(
     // HIL soak run 25: the consumer acknowledged nothing of a fresh successor
     // stream for 1.5 s and the producer paused, without a log saying why.
     // Report once which branch held fresh samples for half a stream deadline.
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     if (!stream_hold_since_) {
         stream_hold_since_ = now;
         return;
@@ -483,7 +483,7 @@ ManeuverReferenceClient::consumeReferenceCandidate(
         applied_object_tracking_stream_id_ = reference_stream_guard_.streamId();
         applied_object_tracking_request_identity_ = candidate_request_identity_;
         applied_object_tracking_sequence_ = candidate_sequence_;
-        applied_object_tracking_at_ = std::chrono::steady_clock::now();
+        applied_object_tracking_at_ = streamNow();
         applied_object_tracking_state_ = candidate_stream_state_;
     } else {
         applied_object_tracking_stream_id_.clear();
@@ -740,7 +740,8 @@ void ManeuverReferenceClient::resetReferenceSafety() {
     // The guard reads the continuity tolerances, jerk bounds and loss
     // timeout at every evaluation (a change applies to the running stream).
     reference_safety_guard_.emplace(
-        ManeuverReferenceSafetyGuard::ConfigSource([this] { return referenceSafetyConfig(); }));
+        ManeuverReferenceSafetyGuard::ConfigSource([this] { return referenceSafetyConfig(); }),
+        ManeuverReferenceSafetyGuard::TimeSource([this] { return streamNow(); }));
     reference_loss_stop_trajectory_.reset();
     reference_loss_below_threshold_since_.reset();
     reference_loss_failure_reported_ = false;
@@ -814,7 +815,7 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
               " would end at z " + std::to_string(end_z) +
               ", below the floor " + std::to_string(floor)
             : std::string();
-        reference_loss_stop_start_time_ = std::chrono::steady_clock::now();
+        reference_loss_stop_start_time_ = streamNow();
         reference_loss_below_threshold_since_.reset();
         reference_loss_failure_reported_ = false;
         reference_loss_reason_ = evaluation.reason;
@@ -824,7 +825,7 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
     // A late goal-acceptance callback must not revive the failed successor.
     pending_goal_handoff_.reset();
     recovery_phase_ = RecoveryPhase::Stopping;
-    recovery_phase_started_ = std::chrono::steady_clock::now();
+    recovery_phase_started_ = streamNow();
     fault_owner_ended_ = false;
     reference_mode_.Store(reference_mode_t::REFERENCE_LOSS_STOP);
 
@@ -884,7 +885,7 @@ Reference ManeuverReferenceClient::sampleReferenceLossStop(
     std::string & reference_mode
 ) {
     const ControlledCancellationConfig stop_config = referenceLossStopConfig();
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     Reference reference;
     bool report_failure = false;
     std::string failure_reason;
@@ -971,7 +972,7 @@ Reference ManeuverReferenceClient::sampleReferenceLossStop(
 
 bool ManeuverReferenceClient::rebaseBudgetExhausted(
     const std::string & request_identity,
-    std::chrono::steady_clock::time_point fault_at
+    StreamClock::time_point fault_at
 ) {
     const bool recurring =
         last_rebase_committed_at_ &&
@@ -992,7 +993,7 @@ bool ManeuverReferenceClient::advanceReferenceRecovery(
         std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
         failure_epoch = maneuver_failure_epoch_;
     }
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     const auto timeout = std::chrono::milliseconds(
         configuration_->GetParameter(
             "/mission/reference_rebase_timeout_ms"
@@ -1050,7 +1051,7 @@ bool ManeuverReferenceClient::advanceReferenceRecovery(
         if (!fault_stream_identity_ || !fault_stream_identity_->valid()) {
             return fail_recovery("rejecting stream identity unavailable after bounded stop");
         }
-        std::chrono::steady_clock::time_point fault_at;
+        StreamClock::time_point fault_at;
         {
             std::lock_guard<std::mutex> safety_lock(reference_safety_mutex_);
             fault_at = reference_loss_stop_start_time_;
@@ -1562,7 +1563,7 @@ ManeuverReferenceClient::TryAdoptTerminalHold(int timeout_ms) {
     object_stop_.reset();
     object_stop_failure_hold_ = false;
     maneuver_reference_valid_.Store(true);
-    maneuver_start_time_.Store(rclcpp::Clock().now());
+    maneuver_start_time_.Store(clock_->now());
     return TerminalHoldAdoption::Adopted;
 }
 
@@ -1970,7 +1971,7 @@ bool ManeuverReferenceClient::StartManeuver() {
         (*stop_maneuver_timer_)->cancel();
     }
 
-    maneuver_start_time_.Store(rclcpp::Clock().now());
+    maneuver_start_time_.Store(clock_->now());
 
     return true;
 
@@ -2094,7 +2095,7 @@ bool ManeuverReferenceClient::ConfirmManeuverGoalHandoff(const std::string & req
         // it cannot satisfy this new maneuver start.
         reference_mode_.Store(reference_mode_t::WAIT_FOR_MANEUVER_START);
     }
-    maneuver_start_time_.Store(rclcpp::Clock().now());
+    maneuver_start_time_.Store(clock_->now());
 
     auto event = iii_drone::diagnostics::HilTrace::event("reference_goal_handoff_confirm");
     event.text("request_identity", handoff.request_identity);
@@ -2386,7 +2387,7 @@ bool ManeuverReferenceClient::currentAppliedObjectTrackingStream(
     }
     const auto timeout = std::chrono::milliseconds(configuration_->GetParameter(
         "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     return now >= latest_stream_received_at_ &&
         now - latest_stream_received_at_ <= timeout &&
         now >= applied_object_tracking_at_ &&
@@ -2412,7 +2413,7 @@ bool ManeuverReferenceClient::beginObjectStopLocked(
     ObjectStop stop;
     stop.identity = ReferenceStreamIdentity{
         active_stream_id_, request_identity, last_applied_sequence_};
-    stop.requested_at = std::chrono::steady_clock::now();
+    stop.requested_at = streamNow();
     if (!currentAppliedObjectTrackingStream(request_identity) ||
         vehicle_odometry_adapter_history_->empty()) {
         stop.failure_reason = "object stop lacks a fresh actually applied marked command";
@@ -2471,7 +2472,7 @@ void ManeuverReferenceClient::finishObjectStopLocked(const Reference & rest) {
         stopped_identity.request_identity,
         reference_control_owner_,
         rest,
-        std::chrono::steady_clock::now(),
+        streamNow(),
         false};
     reference_mode_.Store(reference_mode_t::HOVER);
     maneuver_reference_valid_.Store(false);
@@ -2826,7 +2827,7 @@ Reference ManeuverReferenceClient::GetReference(
                     reference, reference_mode_t::HOVER, false, false);
                 if (consumption.applied_ack_identity) {
                     object_stopped_hold_->last_applied_at =
-                        std::chrono::steady_clock::now();
+                        streamNow();
                     publishReferenceAckForStream(
                         consumption.applied_ack_identity->stream_id,
                         consumption.applied_ack_identity->last_applied_sequence,
@@ -2841,7 +2842,7 @@ Reference ManeuverReferenceClient::GetReference(
                         "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
                 if (!object_stopped_hold_->failure_reported &&
                     (consumption.began_reference_loss_stop ||
-                     std::chrono::steady_clock::now() -
+                     streamNow() -
                          object_stopped_hold_->last_applied_at > timeout)) {
                     object_stopped_hold_->failure_reported = true;
                     object_stop_failure_hold_ = true;
@@ -2863,7 +2864,7 @@ Reference ManeuverReferenceClient::GetReference(
     
             failed_attempts_ = 0;
 
-            rclcpp::Duration elapsed_time_since_start = rclcpp::Clock().now() - *maneuver_start_time_;
+            rclcpp::Duration elapsed_time_since_start = clock_->now() - *maneuver_start_time_;
 
             int elapsed_ms = elapsed_time_since_start.nanoseconds() / 1e6;
 
@@ -3157,7 +3158,7 @@ Reference ManeuverReferenceClient::GetReference(
                     object_stop_->identity.request_identity == active_request_identity_) {
                     object_stop_handled = true;
                     auto & stop = *object_stop_;
-                    const auto now = std::chrono::steady_clock::now();
+                    const auto now = streamNow();
                     const bool phase_applied = consumption.accepted &&
                         applied_object_tracking_stream_id_ == stop.identity.stream_id &&
                         applied_object_tracking_request_identity_ ==

@@ -73,6 +73,7 @@
 
 #include <iii_drone_core/control/maneuver/maneuver_types.hpp>
 #include <iii_drone_core/control/maneuver/maneuver.hpp>
+#include <iii_drone_core/control/maneuver/stream_clock.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_queue.hpp>
 #include <iii_drone_core/control/maneuver/reference_callback_token.hpp>
 
@@ -172,7 +173,7 @@ namespace maneuver {
         }
 
         inline bool ObjectHandoffAcknowledgementExpired(
-            std::chrono::steady_clock::duration age,
+            StreamClock::duration age,
             bool clock_went_backwards,
             std::chrono::milliseconds deadline
         ) {
@@ -476,6 +477,7 @@ namespace maneuver {
          * @brief Reference to the node for creating of ROS2 objects.
          */
         rclcpp_lifecycle::LifecycleNode *node_;
+        StreamClock::time_point streamNow() const { return StreamClock::from(node_->now()); }
 
         /**
          * @brief Shared pointer to the combined drone awareness handler for retrieving drone awareness.
@@ -605,7 +607,7 @@ namespace maneuver {
             std::string claimed_consumer_identity;
             bool claim_ack_pending = false;
             uint64_t claim_source_ack_sequence = 0;
-            std::chrono::steady_clock::time_point claim_deadline;
+            StreamClock::time_point claim_deadline;  // the claimer's first ACK
             std::string offer_consumer_identity;
             uint64_t offer_ack_sequence = 0;
             uint64_t offer_execution_id = 0;
@@ -617,8 +619,10 @@ namespace maneuver {
             uint64_t object_stop_requested_sequence = 0;
             Reference prepared_reference;
             Reference latest_reference;
-            std::chrono::steady_clock::time_point generation_started;
-            std::chrono::steady_clock::time_point last_ack;
+            // ROS time (stream_clock.hpp): ACK ages judge the consumer's
+            // sim-time-driven acknowledgement stream.
+            StreamClock::time_point generation_started;
+            StreamClock::time_point last_ack;
         };
         ReferenceStreamState reference_stream_state_;
         struct RetainedNativeHoldEpoch {
@@ -645,7 +649,7 @@ namespace maneuver {
         std::string terminal_quiesce_request_identity_;
         /** The stream whose lost terminal-hold acknowledgement was already reported. */
         std::string terminal_ack_loss_reported_stream_id_;
-        std::chrono::steady_clock::time_point terminal_quiesce_started_;
+        StreamClock::time_point terminal_quiesce_started_;
         // Seed binding of the last terminal successor (reference_stream_mutex_).
         std::optional<detail::SeededSuccessorExecution> seeded_successor_execution_;
 

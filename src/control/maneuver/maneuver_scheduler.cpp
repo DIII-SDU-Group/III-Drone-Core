@@ -1444,13 +1444,13 @@ void ManeuverScheduler::beginReferenceExecution(
         provider, request_identity, std::move(initial_callback));
     current_reference_execution_id_.Store(execution_id);
     const auto navigation = combined_drone_awareness_handler_->GetVehicleNavigationEvidence();
-    const auto steady_now = std::chrono::steady_clock::now();
+    const auto navigation_now = combined_drone_awareness_handler_->vehicle_now();  // PX4 status receipts (vehicle time)
     retained_native_hold_epoch_ = RetainedNativeHoldEpoch{};
     retained_native_hold_epoch_.request_identity = request_identity;
     retained_native_hold_epoch_.execution_id = execution_id;
     retained_native_hold_epoch_.status_source_epoch = navigation.source_epoch;
-    retained_native_hold_epoch_.owner_started = steady_now;
-    if (freshNavigationSample(navigation.latest, steady_now) &&
+    retained_native_hold_epoch_.owner_started = navigation_now;
+    if (freshNavigationSample(navigation.latest, navigation_now) &&
         navigation.last_external &&
         navigation.latest->source_timestamp_us ==
             navigation.last_external->source_timestamp_us) {
@@ -1542,7 +1542,7 @@ bool ManeuverScheduler::installUnexecutedSuccessorHoldLocked() {
 }
 
 bool ManeuverScheduler::pauseReferenceStreamIfRequired() {
-    const auto steady_now = std::chrono::steady_clock::now();
+    const auto stream_now = streamNow();
     ManeuverServer::SharedPtr server;
     bool newly_paused = false;
     bool progression_blocked = false;
@@ -1572,8 +1572,8 @@ bool ManeuverScheduler::pauseReferenceStreamIfRequired() {
                 ).as_int()
             );
             const auto acknowledgement_age = reference_stream_state_.ack_seen
-                ? steady_now - reference_stream_state_.last_ack
-                : steady_now - reference_stream_state_.generation_started;
+                ? stream_now - reference_stream_state_.last_ack
+                : stream_now - reference_stream_state_.generation_started;
             if (acknowledgement_age > acknowledgement_timeout) {
                 reference_stream_state_.paused = true;
                 newly_paused = true;
@@ -1669,7 +1669,8 @@ void ManeuverScheduler::publishReferenceStream() {
             hover_object_entry->second)->TrackedSourceUnrecoverable(binding))));
     const auto navigation = combined_drone_awareness_handler_->GetVehicleNavigationEvidence();
     const std::string provider = binding.reference_provider_name;
-    const auto steady_now = std::chrono::steady_clock::now();
+    const auto navigation_now = combined_drone_awareness_handler_->vehicle_now();  // PX4 status receipts (vehicle time)
+    const auto stream_now = streamNow();  // the reference/ACK stream (stream_clock.hpp)
     ManeuverServer::SharedPtr server_to_pause;
     HoverManeuverServer::TerminalHoldBinding terminal_binding;
     if (const auto hover_entry = registered_maneuvers_.find(MANEUVER_TYPE_HOVER);
@@ -1714,7 +1715,7 @@ void ManeuverScheduler::publishReferenceStream() {
             native_epoch.request_identity == binding.request_identity &&
             native_epoch.execution_id == binding.execution_id &&
             native_epoch.status_source_epoch == navigation.source_epoch &&
-            freshNavigationSample(navigation.last_external, steady_now) &&
+            freshNavigationSample(navigation.last_external, navigation_now) &&
             navigation.last_external->receipt > native_epoch.owner_started &&
             navigation.last_external->source_timestamp_us >
                 native_epoch.external_status_timestamp_us &&
@@ -1850,7 +1851,7 @@ void ManeuverScheduler::publishReferenceStream() {
             reference_stream_state_.recent_references.clear();
             reference_stream_state_.object_tracking_sequences.clear();
             reference_stream_state_.object_stop_requested_sequence = 0;
-            reference_stream_state_.generation_started = steady_now;
+            reference_stream_state_.generation_started = stream_now;
             auto event = iii_drone::diagnostics::HilTrace::event("reference_stream_generation_created");
             event.text("stream_id", reference_stream_state_.stream_id);
             event.text("provider", provider);
@@ -1862,10 +1863,10 @@ void ManeuverScheduler::publishReferenceStream() {
             ).as_int()
         );
         const auto acknowledgement_age = reference_stream_state_.ack_seen
-            ? steady_now - reference_stream_state_.last_ack
-            : steady_now - reference_stream_state_.generation_started;
+            ? stream_now - reference_stream_state_.last_ack
+            : stream_now - reference_stream_state_.generation_started;
         const bool claim_grace = reference_stream_state_.claim_ack_pending &&
-            steady_now < reference_stream_state_.claim_deadline;
+            stream_now < reference_stream_state_.claim_deadline;
         const auto applicable_ack_timeout = terminal_hold
             ? detail::TerminalHoldAckTimeout(ack_timeout)
             : ack_timeout;
@@ -2006,7 +2007,7 @@ void ManeuverScheduler::publishReferenceStream() {
             ).count()
         );
         message.trajectory_time_s = std::chrono::duration<double>(
-            steady_now - reference_stream_state_.generation_started
+            stream_now - reference_stream_state_.generation_started
         ).count();
         message.provider = binding.reference_provider_name;
         message.terminal_hold_active = static_cast<bool>(terminal_hold);
@@ -2088,7 +2089,7 @@ void ManeuverScheduler::acknowledgeReferenceStream(
         bool accepted = false;
         {
             std::lock_guard<std::mutex> lock(reference_stream_mutex_);
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = streamNow();
             auto & stream = reference_stream_state_;
             if (stream.valid && !stream.paused && !stream.prepared &&
                 !stream.committed_waiting_for_applied && !stream.claim_ack_pending &&
@@ -2181,7 +2182,7 @@ void ManeuverScheduler::acknowledgeReferenceStream(
         reference_stream_state_.last_ack_reference_valid = acknowledged_reference.has_value();
         if (acknowledged_reference) reference_stream_state_.last_ack_reference = *acknowledged_reference;
         reference_stream_state_.last_consumer_status = message->consumer_status;
-        reference_stream_state_.last_ack = std::chrono::steady_clock::now();
+        reference_stream_state_.last_ack = streamNow();
         const Maneuver acknowledged_maneuver = current_maneuver_;
         if (message->consumer_status ==
                 iii_drone_interfaces::msg::ManeuverReferenceAck::STATUS_APPLIED &&
@@ -2244,7 +2245,7 @@ void ManeuverScheduler::acknowledgeReferenceStream(
                     reference_stream_state_.committed_waiting_for_applied = false;
                     reference_stream_state_.paused = false;
                     reference_stream_state_.generation_started =
-                        std::chrono::steady_clock::now();
+                        streamNow();
                     RCLCPP_INFO(  // log: edge committed_waiting_for_applied
                         node_->get_logger(),
                         "Reference stream %s received first applied acknowledgement at "
@@ -2343,7 +2344,7 @@ bool ManeuverScheduler::firstManeuverReferenceApplied(
     // Read the clock under the stream lock: an acknowledgement stamped while
     // this thread waited for the lock is newer than a time read before it,
     // and would be taken for a clock running backwards (HIL soak run 36).
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     const auto & stream = reference_stream_state_;
     if (!stream.valid || stream.paused || stream.prepared ||
         stream.committed_waiting_for_applied ||
@@ -2386,7 +2387,7 @@ bool ManeuverScheduler::appliedFiniteRestReference(
         std::abs(command.yaw_acceleration()) > 1.0e-5) return false;
     const auto binding = reference_callback_struct_->snapshot();
     if (!currentReferenceValid(binding) || binding.request_identity != request_identity) return false;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     const auto max_ack_age = std::chrono::milliseconds(configuration_->GetParameter(
         "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
     std::lock_guard<std::mutex> lock(reference_stream_mutex_);
@@ -2431,7 +2432,7 @@ bool ManeuverScheduler::retireCompletedTerminalHoldAfterNativeHold() {
     // command authority; an active maneuver is never retired here.
     std::lock_guard<std::mutex> lock(reference_stream_mutex_);
     const auto navigation = combined_drone_awareness_handler_->GetVehicleNavigationEvidence();
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = combined_drone_awareness_handler_->vehicle_now();  // PX4 status receipts (vehicle time)
     if (!freshNativeNavigation(navigation, now)) return false;
     const Maneuver maneuver = current_maneuver_;
     if (maneuver.started() && !maneuver.terminated()) return false;
@@ -2697,7 +2698,7 @@ bool ManeuverScheduler::retireForeignConsumerTerminalHold(
     // within the stream deadline, the ordinary successor hand-off decides.
     const auto stream_timeout = std::chrono::milliseconds(configuration_->GetParameter(
         "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     if (stream.valid && stream.ack_seen && now >= stream.last_ack &&
         now - stream.last_ack < stream_timeout) {
         return false;
@@ -2835,12 +2836,12 @@ void ManeuverScheduler::terminalHoldTransfer(
         event.boolean("post_action_valid", completion_valid);
         event.boolean("current_reference_valid", current_reference_valid);
         const auto & rejected_stream = reference_stream_state_;
-        const auto rejected_now = std::chrono::steady_clock::now();
+        const auto rejected_now = streamNow();
         const auto ack_age_ms = rejected_stream.ack_seen
             ? std::chrono::duration_cast<std::chrono::milliseconds>(
                 rejected_now - rejected_stream.last_ack).count() : -1;
         const auto generation_age_ms =
-            rejected_stream.generation_started != std::chrono::steady_clock::time_point{}
+            rejected_stream.generation_started != StreamClock::time_point{}
                 ? std::chrono::duration_cast<std::chrono::milliseconds>(
                     rejected_now - rejected_stream.generation_started).count() : -1;
         event.text("stream_id", rejected_stream.stream_id);
@@ -2943,7 +2944,9 @@ void ManeuverScheduler::terminalHoldTransfer(
             ? "terminal callback finalizing" : "retained terminal callback is not current");
         return;
     }
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();  // ACK and claim deadlines judge the stream
+    const auto steady_now = std::chrono::steady_clock::now();  // QUERY -> CLAIM round trip (service I/O)
+    const auto navigation_now = combined_drone_awareness_handler_->vehicle_now();  // PX4 status receipts (vehicle time)
     const auto ack_timeout = std::chrono::milliseconds(configuration_->GetParameter(
         "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
     auto & stream = reference_stream_state_;
@@ -2964,7 +2967,7 @@ void ManeuverScheduler::terminalHoldTransfer(
         stream.recent_references.back().second.position().allFinite() &&
         stream.recent_references.back().second.velocity().allFinite() &&
         stream.recent_references.back().second.acceleration().allFinite() &&
-        stream.generation_started != std::chrono::steady_clock::time_point{} &&
+        stream.generation_started != StreamClock::time_point{} &&
         now >= stream.generation_started &&
         now - stream.generation_started <= ack_timeout;
     if (request->operation == Transfer::Request::OP_QUERY &&
@@ -3005,7 +3008,7 @@ void ManeuverScheduler::terminalHoldTransfer(
             stream.offer_execution_id = stream.execution_id;
             // The consumer CLAIMs after a full QUERY round trip (HIL: the
             // QUERY reply alone took 253 ms); allow the stream's ACK deadline.
-            stream.offer_deadline = now + std::chrono::milliseconds(
+            stream.offer_deadline = steady_now + std::chrono::milliseconds(
                 configuration_->GetParameter(
                     "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
         }
@@ -3013,7 +3016,7 @@ void ManeuverScheduler::terminalHoldTransfer(
         if (stream.claim_ack_pending ||
             !isValidManeuverRequestIdentity(request->consumer_identity) ||
             request->consumer_identity != stream.offer_consumer_identity ||
-            now >= stream.offer_deadline ||
+            steady_now >= stream.offer_deadline ||
             stream.offer_execution_id != stream.execution_id ||
             request->source_request_identity != stream.request_identity ||
             request->source_stream_id != stream.stream_id ||
@@ -3052,7 +3055,7 @@ void ManeuverScheduler::terminalHoldTransfer(
             // Predecessor-era or stale external status never arms a claim.
             const bool claimant_external = navigation.source_epoch ==
                     native_epoch.status_source_epoch &&
-                freshNavigationSample(navigation.latest, now) &&
+                freshNavigationSample(navigation.latest, navigation_now) &&
                 navigation.last_external &&
                 navigation.latest->source_timestamp_us ==
                     navigation.last_external->source_timestamp_us &&
@@ -3062,7 +3065,7 @@ void ManeuverScheduler::terminalHoldTransfer(
                 ? navigation.last_external->source_timestamp_us : 0;
             native_epoch.external_nav_transition_us = claimant_external
                 ? navigation.last_external->nav_state_timestamp_us : 0;
-            native_epoch.owner_started = now;
+            native_epoch.owner_started = navigation_now;
             native_epoch.claimed_consumer_identity = request->consumer_identity;
             native_epoch.claimed_applied = false;
         }
@@ -3197,7 +3200,7 @@ void ManeuverScheduler::rebaseReferenceStream(
         reference_stream_state_.committed_waiting_for_applied = false;
         reference_stream_state_.prepared_reference = Reference(stopped_state);
         reference_stream_state_.latest_reference = reference_stream_state_.prepared_reference;
-        reference_stream_state_.generation_started = std::chrono::steady_clock::now();
+        reference_stream_state_.generation_started = streamNow();
         response->accepted = true;
         response->abort_action = false;
         response->prepared_stream_id = reference_stream_state_.stream_id;
@@ -3247,7 +3250,7 @@ void ManeuverScheduler::commitReferenceStream(
         reference_stream_state_.paused = true;
         reference_stream_state_.committed_waiting_for_applied = true;
         reference_stream_state_.ack_seen = false;
-        reference_stream_state_.generation_started = std::chrono::steady_clock::now();
+        reference_stream_state_.generation_started = streamNow();
     }
     response->accepted = true;
     response->reason = "prepared generation committed; awaiting first applied acknowledgement";
@@ -3773,7 +3776,7 @@ void ManeuverScheduler::progressScheduler() {
                     const bool same_target_hover =
                         current_maneuver_->maneuver_type() == MANEUVER_TYPE_HOVER;
                     const auto request_identity = current_maneuver_->requestIdentity();
-                    const auto now = std::chrono::steady_clock::now();
+                    const auto now = streamNow();
                     if (terminal_quiesce_request_identity_ != request_identity) {
                         terminal_quiesce_request_identity_ = request_identity;
                         terminal_quiesce_started_ = now;
@@ -3880,7 +3883,7 @@ void ManeuverScheduler::progressScheduler() {
                         const auto acknowledgement_expired = [this, ack_deadline]() {
                             std::lock_guard<std::mutex> stream_lock(
                                 reference_stream_mutex_);
-                            const auto now = std::chrono::steady_clock::now();
+                            const auto now = streamNow();
                             const auto & stream = reference_stream_state_;
                             const auto age = stream.ack_seen
                                 ? now - stream.last_ack
@@ -3928,7 +3931,7 @@ void ManeuverScheduler::progressScheduler() {
                         bool expired = false;
                         {
                             std::lock_guard<std::mutex> stream_lock(reference_stream_mutex_);
-                            const auto now = std::chrono::steady_clock::now();
+                            const auto now = streamNow();
                             const auto & stream = reference_stream_state_;
                             const bool known_ack = std::any_of(
                                 stream.recent_references.begin(), stream.recent_references.end(),

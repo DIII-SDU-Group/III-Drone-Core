@@ -1560,7 +1560,7 @@ TEST(ManeuverReferenceClientTransaction, MissingObjectGenerationUsesOwnedCancelW
     ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
     ASSERT_TRUE(fixture.client.ConfirmManeuverGoalHandoff(kRequestB));
     fixture.client.maneuver_start_time_.Store(
-        rclcpp::Clock().now() - rclcpp::Duration::from_seconds(1.0));
+        fixture.node.get_clock()->now() - rclcpp::Duration::from_seconds(1.0));
     bool loss_callback = false;
     fixture.client.GetReference(0.02, [&] {
         loss_callback = true;
@@ -1640,7 +1640,7 @@ TEST(ManeuverReferenceClientTransaction, CommittedRebasePromotesTheFaultingReque
     ClientFixture fixture("reference_transaction_rebase_request_owner");
     fixture.client.reference_mode_.Store(ManeuverReferenceClient::REFERENCE_LOSS_STOP);
     fixture.client.recovery_phase_ = ManeuverReferenceClient::RecoveryPhase::WaitActive;
-    fixture.client.recovery_phase_started_ = std::chrono::steady_clock::now();
+    fixture.client.recovery_phase_started_ = fixture.client.streamNow();
     fixture.client.prepared_reference_anchor_ = finiteReference(0.0, 0.0);
     fixture.client.active_stream_id_ = "rebased-b:g2";
     fixture.client.active_request_identity_ = kRequestA;
@@ -1711,7 +1711,7 @@ TEST(ManeuverReferenceClientTransaction, ReentrantFailureCallbackReturnsWithoutT
     ClientFixture fixture("reference_transaction_reentrant_failure");
     fixture.client.reference_mode_.Store(ManeuverReferenceClient::REFERENCE_LOSS_STOP);
     fixture.client.recovery_phase_ = ManeuverReferenceClient::RecoveryPhase::WaitActive;
-    fixture.client.recovery_phase_started_ = std::chrono::steady_clock::now();
+    fixture.client.recovery_phase_started_ = fixture.client.streamNow();
     fixture.client.prepared_reference_anchor_ = finiteReference(0.0, 0.0);
     fixture.client.active_stream_id_ = "rebased:g3";
     fixture.client.active_request_identity_ = kRequestB;
@@ -1753,7 +1753,7 @@ void expectFailedReadCannotHoverSuccessor(bool fail_during_maneuver) {
         fixture.client.failed_attempts_ = 9999;
     } else {
         fixture.client.maneuver_start_time_.Store(
-            rclcpp::Clock().now() - rclcpp::Duration::from_seconds(1.0)
+            fixture.node.get_clock()->now() - rclcpp::Duration::from_seconds(1.0)
         );
     }
 
@@ -1805,7 +1805,7 @@ TEST(ManeuverReferenceClientTransaction, FailedReadWithoutSuccessorStillHovers) 
     ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestA));
     ASSERT_TRUE(fixture.client.ConfirmManeuverGoalHandoff(kRequestA));
     fixture.client.maneuver_start_time_.Store(
-        rclcpp::Clock().now() - rclcpp::Duration::from_seconds(1.0)
+        fixture.node.get_clock()->now() - rclcpp::Duration::from_seconds(1.0)
     );
     bool failed = false;
     fixture.client.GetReference(0.02, [&] { failed = true; });
@@ -5302,7 +5302,7 @@ TEST(ManeuverReferenceClientTransaction, ExpiredEnteredObjectFallbackRejectsPend
             // Older than the stream's acknowledgement deadline
             // (reference_stream_timeout_ms, 1000 ms in this fixture).
             fixture.scheduler.reference_stream_state_.last_ack =
-                std::chrono::steady_clock::now() - std::chrono::milliseconds(1100);
+                fixture.scheduler.streamNow() - std::chrono::milliseconds(1100);
         }
         const auto sequence_before_expiry =
             fixture.scheduler.reference_stream_state_.sequence;
@@ -5708,7 +5708,7 @@ TEST(ManeuverReferenceClientTransaction, FreshPublicationCannotRefreshOldObjectA
     // Publications can remain fresh after the consumer stops applying them.
     // The old APPLIED is still the same generation, but no longer timely.
     fixture.client.applied_object_tracking_at_ =
-        std::chrono::steady_clock::now() - std::chrono::seconds(11);
+        fixture.client.streamNow() - std::chrono::seconds(11);
     auto current = stream(fixture.node, "object:owned", 2,
         finiteReference(0.24, 0.0), kRequestB);
     current->object_tracking_active = true;
@@ -5738,7 +5738,7 @@ TEST(ManeuverReferenceClientTransaction, EmptyObjectResultRequiresExactFreshAppl
     EXPECT_FALSE(fixture.client.object_stop_);
 
     fixture.client.applied_object_tracking_at_ =
-        std::chrono::steady_clock::now() - std::chrono::seconds(11);
+        fixture.client.streamNow() - std::chrono::seconds(11);
     auto newer = stream(fixture.node, "object:empty_result", 2,
         finiteReference(0.24, 0.20), kRequestB);
     newer->object_tracking_active = true;
@@ -9215,7 +9215,7 @@ TEST(ManeuverReferenceClientTransaction, RebaseBudgetCountsOnlyQuicklyRecurringF
     RclcppContext context;
     ClientFixture fixture("reference_transaction_rebase_budget");
     auto & client = fixture.client;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = iii_drone::control::maneuver::StreamClock::steadyNow();
     using std::chrono::milliseconds;
 
     // No rebase yet: a first fault never counts.
@@ -9243,7 +9243,7 @@ TEST(ManeuverReferenceClientTransaction, RecurringContinuityFaultFailsIntoHoverI
     ClientFixture fixture("reference_transaction_rebase_livelock");
     auto & client = fixture.client;
     startRunningPredecessor(fixture);
-    const auto committed = std::chrono::steady_clock::now();
+    const auto committed = client.streamNow();
     client.last_rebase_request_identity_ = kRequestA;
     client.last_rebase_committed_at_ = committed;
     client.recurring_rebases_ = 1;
@@ -9393,7 +9393,7 @@ uint64_t startSeededSuccessorAndCancelBeforeExecution(TerminalCompletionFixture 
     stream.last_ack_reference_valid = false;
     stream.recent_references.clear();
     stream.recent_references.emplace_back(2, fixture.hold->lastCommand());
-    stream.generation_started = std::chrono::steady_clock::now();
+    stream.generation_started = fixture.scheduler.streamNow();
     iii_drone::control::maneuver::Maneuver successor(
         iii_drone::control::maneuver::MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH, rclcpp_action::GoalUUID{});
     successor.request_identity_ = kRequestB;
@@ -10068,11 +10068,11 @@ TEST(FreshStartAfterAnotherConsumer, AHoldItsConsumerStillAppliesIsLeftToTheHand
     auto & stream = fixture.scheduler.reference_stream_state_;
     stream.valid = true;
     stream.ack_seen = true;
-    stream.last_ack = std::chrono::steady_clock::now();
+    stream.last_ack = fixture.scheduler.streamNow();
     EXPECT_FALSE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
     EXPECT_TRUE(fixture.scheduler.retainedTerminalHold());
     // Once the acknowledgement is older than the stream deadline nobody applies it.
-    stream.last_ack = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    stream.last_ack = fixture.scheduler.streamNow() - std::chrono::seconds(10);
     EXPECT_TRUE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
     EXPECT_FALSE(fixture.scheduler.retainedTerminalHold());
 }

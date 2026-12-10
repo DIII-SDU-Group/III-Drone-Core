@@ -240,7 +240,7 @@ TEST(ManeuverSchedulerAppliedRestProof, RequiresCurrentPublishedFiniteAngularCha
         ack->last_applied_sequence = 2;
         scheduler.acknowledgeReferenceStream(ack);
         EXPECT_FALSE(scheduler.appliedFiniteRestReference(kRequestA, rest));
-        stream.last_ack = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+        stream.last_ack = scheduler.streamNow() - std::chrono::seconds(2);
         EXPECT_FALSE(scheduler.appliedFiniteRestReference(kRequestA, rest));
         scheduler.is_started_ = false;
     }

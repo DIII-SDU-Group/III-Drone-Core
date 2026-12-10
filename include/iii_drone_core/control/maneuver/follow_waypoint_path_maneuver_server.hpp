@@ -17,9 +17,10 @@
 
 namespace iii_drone::control::maneuver {
 
-// Tracks a settled terminal arrival across completion polls using monotonic
-// time: speed under the threshold and the windowed-mean yaw rate under the
-// yaw-rate threshold, continuously for the settle time.
+// Tracks a settled terminal arrival across completion polls in the vehicle's
+// time (utils::VehicleNow: simulation time under use_sim_time, else steady):
+// speed under the threshold and the windowed-mean yaw rate under the yaw-rate
+// threshold, continuously for the settle time.
 class WaypointPathTerminalStopProof {
 public:
     using Clock = std::chrono::steady_clock;

@@ -303,7 +303,7 @@ TEST(FollowWaypointPathCancellationServer, MovingPathStopRetainsAckedFiniteRest)
         vector_t::Zero(), 0.0);
     ControlledCancellationConfig config;
     fixture.path->controlled_stop_trajectory_.emplace(moving, config.limits);
-    fixture.path->controlled_stop_start_time_ = std::chrono::steady_clock::now() -
+    fixture.path->controlled_stop_start_time_ = fixture.path->streamNow() -
         std::chrono::seconds(10);
     const auto rest = fixture.path->controlled_stop_trajectory_->terminalReference(
         fixture.node->now());
@@ -331,3 +331,67 @@ TEST(FollowWaypointPathCancellationServer, MovingPathStopRetainsAckedFiniteRest)
     EXPECT_EQ(fixture.hover->terminalHoldBinding().request_identity, kPathRequest);
     EXPECT_FALSE(fixture.path->controlledCancellationFailure());
 }
+
+// int-fix3g: the controlled stop is flown and completed in the node's ROS
+// time (sim time under use_sim_time), not in wall time: at 0.3x SIM speed a
+// wall-clock stop would finish 3x early relative to the vehicle.
+TEST(FollowWaypointPathCancellationServer, ControlledStopRunsInTheSlowedSimClock) {
+    PathServerFixture fixture;
+    rcl_clock_t * clock = fixture.node->get_clock()->get_clock_handle();
+    int64_t sim_ns = fixture.node->now().nanoseconds();
+    ASSERT_EQ(rcl_enable_ros_time_override(clock), RCL_RET_OK);
+    ASSERT_EQ(rcl_set_ros_time_override(clock, sim_ns), RCL_RET_OK);
+    const iii_drone::control::Reference moving(
+        point_t::Zero(), 0.0, vector_t(0.2F, 0.0F, 0.0F), 0.0,
+        vector_t::Zero(), 0.0);
+    ControlledCancellationConfig config;
+    fixture.path->controlled_stop_trajectory_.emplace(moving, config.limits);
+    fixture.path->controlled_stop_start_time_ = fixture.path->streamNow();
+    const double duration_s = fixture.path->controlled_stop_trajectory_->durationS();
+    ASSERT_GT(duration_s, 0.0);
+
+    // The whole stop duration passes in wall time, 0.3x of it in sim time.
+    std::this_thread::sleep_for(std::chrono::duration<double>(duration_s + 0.05));
+    sim_ns += static_cast<int64_t>(0.3 * duration_s * 1.0e9);
+    ASSERT_EQ(rcl_set_ros_time_override(clock, sim_ns), RCL_RET_OK);
+    // Still braking: the stop sampled at 0.3x of its duration, not at its end.
+    EXPECT_GT(fixture.path->computeManagedReference(iii_drone::control::State()).velocity().norm(), 0.01);
+
+    sim_ns += static_cast<int64_t>(0.75 * duration_s * 1.0e9);
+    ASSERT_EQ(rcl_set_ros_time_override(clock, sim_ns), RCL_RET_OK);
+    EXPECT_LT(fixture.path->computeManagedReference(iii_drone::control::State()).velocity().norm(), 1.0e-6);
+    ASSERT_EQ(rcl_disable_ros_time_override(clock), RCL_RET_OK);
+}
+
+// int-fix3g: proving the cancelled path's stop judges the vehicle, so its
+// 10 s bound runs in the node's time (sim time under use_sim_time): with the
+// simulation standing still no wall time ends it, 11 simulated seconds do.
+TEST(FollowWaypointPathCancellationServer, StopProofBoundRunsInTheNodesClock) {
+    PathServerFixture fixture;
+    rcl_clock_t * clock = fixture.node->get_clock()->get_clock_handle();
+    int64_t sim_ns = fixture.node->now().nanoseconds();
+    ASSERT_EQ(rcl_enable_ros_time_override(clock), RCL_RET_OK);
+    ASSERT_EQ(rcl_set_ros_time_override(clock, sim_ns), RCL_RET_OK);
+    const iii_drone::control::Reference moving(
+        point_t::Zero(), 0.0, vector_t(0.2F, 0.0F, 0.0F), 0.0,
+        vector_t::Zero(), 0.0);
+    ControlledCancellationConfig config;
+    fixture.path->controlled_stop_trajectory_.emplace(moving, config.limits);
+    fixture.path->controlled_stop_start_time_ = fixture.path->streamNow() - std::chrono::seconds(10);
+    // No applied rest: the proof cannot succeed and runs into its bound.
+    fixture.path->RegisterAppliedRestReferenceCallback(
+        [](const std::string &, const iii_drone::control::Reference &) { return false; });
+    fixture.sample();
+    EXPECT_FALSE(fixture.path->controlledCancellationComplete(config));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    sim_ns += 9'000'000'000LL;
+    ASSERT_EQ(rcl_set_ros_time_override(clock, sim_ns), RCL_RET_OK);
+    EXPECT_FALSE(fixture.path->controlledCancellationComplete(config));
+    EXPECT_FALSE(fixture.path->controlledCancellationFailure());
+    sim_ns += 2'000'000'000LL;
+    ASSERT_EQ(rcl_set_ros_time_override(clock, sim_ns), RCL_RET_OK);
+    EXPECT_FALSE(fixture.path->controlledCancellationComplete(config));
+    EXPECT_TRUE(fixture.path->controlledCancellationFailure());
+    ASSERT_EQ(rcl_disable_ros_time_override(clock), RCL_RET_OK);
+}
+

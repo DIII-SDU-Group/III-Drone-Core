@@ -103,8 +103,9 @@ ManeuverReferenceSafetyGuard::ManeuverReferenceSafetyGuard(
 ) : ManeuverReferenceSafetyGuard(ConfigSource([config] { return config; })) {}
 
 ManeuverReferenceSafetyGuard::ManeuverReferenceSafetyGuard(
-    ConfigSource config_source
-) : config_source_(std::move(config_source)) {
+    ConfigSource config_source,
+    TimeSource time_source
+) : config_source_(std::move(config_source)), time_source_(std::move(time_source)) {
     if (!config_source_) {
         throw std::invalid_argument("reference safety guard requires a configuration source");
     }
@@ -113,6 +114,24 @@ ManeuverReferenceSafetyGuard::ManeuverReferenceSafetyGuard(
     if (!validConfig(config_, reason)) {
         throw std::invalid_argument(reason);
     }
+}
+
+ManeuverReferenceSafetyGuard::TimePoint ManeuverReferenceSafetyGuard::now() const {
+    return time_source_ ? time_source_() : Clock::steadyNow();
+}
+
+ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference(
+    const Reference & reference) {
+    return observeReference(reference, now());
+}
+
+ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeHandoverBaseline(
+    const Reference & reference) {
+    return observeHandoverBaseline(reference, now());
+}
+
+ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeMiss() {
+    return observeMiss(now());
 }
 
 bool ManeuverReferenceSafetyGuard::loadConfig(std::string & reason) {

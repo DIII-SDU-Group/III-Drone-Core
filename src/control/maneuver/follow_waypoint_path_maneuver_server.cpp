@@ -1,4 +1,5 @@
 #include <iii_drone_core/control/maneuver/follow_waypoint_path_maneuver_server.hpp>
+#include <iii_drone_core/utils/vehicle_clock.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -246,7 +247,8 @@ bool FollowWaypointPathManeuverServer::controlledCancellationComplete(
         return false;
     }
     if (!cancellation_proof_started_) {
-        cancellation_proof_started_ = std::chrono::steady_clock::now();
+        // The vehicle's stop is judged in vehicle time (sim time in SIM).
+        cancellation_proof_started_ = iii_drone::utils::VehicleNow(node()->get_clock());
     }
     const auto rest = controlledCancellationFinalReference();
     const auto owner = current_maneuver().Load().requestIdentity();
@@ -269,7 +271,7 @@ bool FollowWaypointPathManeuverServer::controlledCancellationComplete(
         }
     }
     if (!exact_applied_rest || !measured) cancellation_motion_proof_.reset();
-    if (std::chrono::steady_clock::now() - *cancellation_proof_started_ >
+    if (iii_drone::utils::VehicleNow(node()->get_clock()) - *cancellation_proof_started_ >
         std::chrono::seconds(10)) {
         cancellation_proof_failed_ = true;
         RCLCPP_ERROR(node()->get_logger(),
@@ -454,7 +456,7 @@ bool FollowWaypointPathManeuverServer::hasSucceeded(Maneuver & maneuver) {
     }
     if (!terminal_stop_proof_.observe(
             true, state, controlledCancellationConfigFrom(configuration_),
-            WaypointPathTerminalStopProof::Clock::now())) {
+            iii_drone::utils::VehicleNow(node()->get_clock()))) {
         return terminalBlocked(
             "settling (speed or filtered yaw rate above the controlled-stop thresholds)",
             position_error, yaw_error);

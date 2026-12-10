@@ -50,6 +50,7 @@
 #include <iii_drone_core/control/state.hpp>
 
 #include <iii_drone_core/control/maneuver/maneuver.hpp>
+#include <iii_drone_core/control/maneuver/stream_clock.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_types.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_request_identity.hpp>
 #include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
@@ -620,9 +621,12 @@ namespace maneuver {
         mutable std::mutex controlled_cancellation_mutex_;
         std::optional<Reference> latest_managed_reference_;
         std::optional<KinematicStopTrajectory> controlled_stop_trajectory_;
-        std::chrono::steady_clock::time_point controlled_stop_start_time_;
-        std::optional<std::chrono::steady_clock::time_point>
+        // ROS time (stream_clock.hpp): the stop trajectory is flown and
+        // settled in the vehicle's time, sim time under use_sim_time.
+        StreamClock::time_point controlled_stop_start_time_;
+        std::optional<StreamClock::time_point>
             controlled_stop_below_threshold_since_;
+        StreamClock::time_point streamNow() const { return StreamClock::from(node_->now()); }
         mutable std::mutex terminal_start_mutex_;
         std::string terminal_start_request_identity_;
         std::optional<Reference> terminal_start_reference_;

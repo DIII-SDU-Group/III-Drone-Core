@@ -286,7 +286,7 @@ TEST(BoundedTerminalPositionTrackingTest, RejectsBiasedVelocityOffsetThroughGuar
     plant.position = target - bias;
     Reference output;
     std::string reason;
-    auto guard_time = ManeuverReferenceSafetyGuard::Clock::now();
+    auto guard_time = ManeuverReferenceSafetyGuard::Clock::steadyNow();
     bool saw_correction = false;
     double previous_position_sp = target;
     double previous_velocity_sp = 0.0;
@@ -369,7 +369,7 @@ TEST(BoundedTerminalPositionTrackingTest, RejectsNegativeBiasedVelocityOffset) {
     plant.position = target - bias;
     Reference output;
     std::string reason;
-    auto guard_time = ManeuverReferenceSafetyGuard::Clock::now();
+    auto guard_time = ManeuverReferenceSafetyGuard::Clock::steadyNow();
     for (int tick = 0; tick <= 1200; ++tick) {
         const double t = tick * dt;
         const double noise = 0.01 * std::sin(0.13 * tick) + 0.004 * std::sin(0.041 * tick);
@@ -428,7 +428,7 @@ TEST(BoundedTerminalPositionTrackingTest, QuiescenceFinishesActiveSegmentThenRes
     std::string reason;
     const State state(point_t(1.26, 0.0, 0.0), vector_t::Zero(), 0.0, vector_t::Zero(), rosTime(1.0));
     rclcpp::Time sample_stamp = rosTime(1.0);
-    auto guard_time = ManeuverReferenceSafetyGuard::Clock::now();
+    auto guard_time = ManeuverReferenceSafetyGuard::Clock::steadyNow();
 
     for (int tick = 0; tick <= 7; ++tick) {
         const double t = tick * dt;
@@ -526,7 +526,7 @@ TEST(BoundedTerminalPositionTrackingTest, FaultStopPreservesCertifiedBallWithout
     const Reference nominal(point_t(1.5, 0.0, 0.0), 0.0);
     TerminalPositionTrackingController controller(nominal);
     ManeuverReferenceSafetyGuard guard(ManeuverReferenceSafetyConfig{});
-    auto guard_time = ManeuverReferenceSafetyGuard::Clock::now();
+    auto guard_time = ManeuverReferenceSafetyGuard::Clock::steadyNow();
     iii_drone::control::KinematicStopLimits generic_limits;
     generic_limits.max_acceleration_m_s2 = 0.2;
     generic_limits.max_jerk_m_s3 = 0.5;

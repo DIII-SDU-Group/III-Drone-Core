@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -305,4 +306,32 @@ TEST(ManeuverReferenceSafetyGuard, HandoverWithoutAPlannedPredecessorIsABaseline
             makeReference(point_t::Zero()), start + std::chrono::milliseconds(600)).decision,
             ManeuverReferenceSafetyDecision::ACCEPT);
     }
+}
+
+// int-fix3g: the delivery deadline and the continuity extrapolation run in
+// the stream's time (the consumer's ROS clock). At 0.3x SIM speed, 1 s of wall
+// time is 0.3 s of stream time.
+TEST(ManeuverReferenceSafetyGuard, DeliveryAndContinuityUseTheStreamTimeSource) {
+    ManeuverReferenceSafetyConfig config;
+    config.loss_timeout = std::chrono::milliseconds(500);
+    auto stream_time = ManeuverReferenceSafetyGuard::Clock::time_point{} + std::chrono::seconds(100);
+    ManeuverReferenceSafetyGuard guard(
+        ManeuverReferenceSafetyGuard::ConfigSource([config] { return config; }),
+        ManeuverReferenceSafetyGuard::TimeSource([&stream_time] { return stream_time; }));
+    EXPECT_EQ(
+        guard.observeReference(makeReference(point_t::Zero(), vector_t(1.0, 0.0, 0.0))).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+
+    // Past the deadline in wall time; the slowed stream advanced 0.3 s and its
+    // next sample is 0.3 m further, as its 1 m/s plan says.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    stream_time += std::chrono::milliseconds(300);
+    EXPECT_EQ(guard.observeMiss().decision, ManeuverReferenceSafetyDecision::HOLD_LAST);
+    EXPECT_EQ(
+        guard.observeReference(makeReference(point_t(0.3, 0.0, 0.0), vector_t(1.0, 0.0, 0.0))).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+
+    // A real gap in stream time still expires the deadline.
+    stream_time += std::chrono::milliseconds(600);
+    EXPECT_EQ(guard.observeMiss().decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
 }

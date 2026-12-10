@@ -6,6 +6,7 @@
 #include <string>
 
 #include <iii_drone_core/control/reference.hpp>
+#include <iii_drone_core/control/maneuver/stream_clock.hpp>
 
 namespace iii_drone::control::maneuver {
 
@@ -48,8 +49,12 @@ struct ManeuverReferenceSafetyEvaluation {
 
 class ManeuverReferenceSafetyGuard {
 public:
-    using Clock = std::chrono::steady_clock;
+    // The delivery deadline and the continuity extrapolation judge a
+    // sim-time-driven stream: the time is the consumer's ROS time (a
+    // TimeSource from its node clock). Without a source, steady time.
+    using Clock = StreamClock;
     using TimePoint = Clock::time_point;
+    using TimeSource = std::function<TimePoint()>;
 
     using ConfigSource = std::function<ManeuverReferenceSafetyConfig()>;
 
@@ -64,12 +69,14 @@ public:
      * throws or returns an invalid configuration latches the fault too.
      * The source is read once here and must give a valid configuration.
      */
-    explicit ManeuverReferenceSafetyGuard(ConfigSource config_source);
+    explicit ManeuverReferenceSafetyGuard(
+        ConfigSource config_source, TimeSource time_source = TimeSource());
 
     void reset();
+    ManeuverReferenceSafetyEvaluation observeReference(const Reference & reference);
     ManeuverReferenceSafetyEvaluation observeReference(
         const Reference & reference,
-        TimePoint received_at = Clock::now()
+        TimePoint received_at
     );
     /**
      * The first planned reference of a successor generation becomes the new
@@ -82,11 +89,14 @@ public:
      * Without such a predecessor (first maneuver, after a hover or a reset)
      * it is accepted as before.
      */
+    ManeuverReferenceSafetyEvaluation observeHandoverBaseline(const Reference & reference);
     ManeuverReferenceSafetyEvaluation observeHandoverBaseline(
         const Reference & reference,
-        TimePoint received_at = Clock::now()
+        TimePoint received_at
     );
-    ManeuverReferenceSafetyEvaluation observeMiss(TimePoint observed_at = Clock::now());
+    ManeuverReferenceSafetyEvaluation observeMiss();
+    ManeuverReferenceSafetyEvaluation observeMiss(TimePoint observed_at);
+    TimePoint now() const;
     bool hasAcceptedReference() const;
     bool faultLatched() const;
 
@@ -100,6 +110,7 @@ private:
     bool loadConfig(std::string & reason);
 
     ConfigSource config_source_;
+    TimeSource time_source_;
     ManeuverReferenceSafetyConfig config_;
     std::optional<Reference> last_reference_;
     std::optional<TimePoint> last_reference_received_at_;

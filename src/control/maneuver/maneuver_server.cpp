@@ -441,7 +441,7 @@ Reference ManeuverServer::computeManagedReference(const State & state) {
         std::lock_guard<std::mutex> lock(controlled_cancellation_mutex_);
         if (controlled_stop_trajectory_.has_value()) {
             const double elapsed_s = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - controlled_stop_start_time_
+                streamNow() - controlled_stop_start_time_
             ).count();
             return controlled_stop_trajectory_->sample(
                 elapsed_s,
@@ -456,7 +456,7 @@ Reference ManeuverServer::computeManagedReference(const State & state) {
         // Cancellation may have started while the derived callback was running.
         if (controlled_stop_trajectory_.has_value()) {
             const double elapsed_s = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - controlled_stop_start_time_
+                streamNow() - controlled_stop_start_time_
             ).count();
             return controlled_stop_trajectory_->sample(
                 elapsed_s,
@@ -529,7 +529,7 @@ bool ManeuverServer::startControlledCancellation(const ControlledCancellationCon
         );
         return false;
     }
-    controlled_stop_start_time_ = std::chrono::steady_clock::now();
+    controlled_stop_start_time_ = streamNow();
     controlled_stop_below_threshold_since_.reset();
     RCLCPP_INFO(
         node_->get_logger(),
@@ -546,7 +546,7 @@ bool ManeuverServer::controlledCancellationComplete(const ControlledCancellation
     if (!controlled_stop_trajectory_.has_value()) {
         return false;
     }
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = streamNow();
     if (
         std::chrono::duration<double>(now - controlled_stop_start_time_).count() <
         controlled_stop_trajectory_->durationS()
@@ -589,7 +589,7 @@ bool ManeuverServer::controlledCancellationProfileComplete() const {
     std::lock_guard<std::mutex> lock(controlled_cancellation_mutex_);
     return controlled_stop_trajectory_.has_value() &&
         std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - controlled_stop_start_time_
+            streamNow() - controlled_stop_start_time_
         ).count() >= controlled_stop_trajectory_->durationS();
 }
 
