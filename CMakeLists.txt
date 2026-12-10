@@ -505,6 +505,11 @@ if (BUILD_TESTING)
     test/utils/timestamp_test.cpp
   )
 
+  # utils::VehicleNow: simulation time under use_sim_time, else steady.
+  iii_drone_core_add_isolated_gtest(iii_drone_core_vehicle_clock_test
+    test/utils/vehicle_clock_test.cpp
+  )
+
   iii_drone_core_add_isolated_gtest(iii_drone_core_reference_test
     test/control/reference_test.cpp
   )
@@ -662,6 +667,11 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_math_types_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_math_types_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_math_types_test ${dependencies})
+  endif()
+
+  if(TARGET iii_drone_core_vehicle_clock_test)
+    target_include_directories(iii_drone_core_vehicle_clock_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    ament_target_dependencies(iii_drone_core_vehicle_clock_test rclcpp)
   endif()
 
   if(TARGET iii_drone_core_timestamp_test)

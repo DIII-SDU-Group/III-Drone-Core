@@ -307,7 +307,7 @@ Reference HoverOnCableManeuverServer::GetReference(const State & state) {
     {
         std::lock_guard<std::mutex> lock(push_mutex_);
         if (push_) {
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = vehicle_now();
             // Nothing holds the vehicle down once the gripper has opened (or
             // it slipped off the conductor): a rise trips the guard and the
             // push becomes a zero vertical velocity hold, so the vehicle never
@@ -469,7 +469,7 @@ void HoverOnCableManeuverServer::startExecution(Maneuver &maneuver) {
         limits.start_timeout = std::chrono::duration<double>(configuration_->GetParameter(
             "/control/maneuver_controller/cable_push_start_timeout_s").as_double());
         std::lock_guard<std::mutex> lock(push_mutex_);
-        push_.emplace(params.push_upwards_acceleration, limits, std::chrono::steady_clock::now());
+        push_.emplace(params.push_upwards_acceleration, limits, vehicle_now());
         push_calibrated_ = false;
         push_rise_guard_ = CablePushRiseGuard();
         push_rise_guard_logged_ = false;
@@ -548,7 +548,7 @@ bool HoverOnCableManeuverServer::hasFailed(Maneuver &) {
         );
         return true;
     }
-    if (push_ && push_->failed(std::chrono::steady_clock::now())) {
+    if (push_ && push_->failed(vehicle_now())) {
         RCLCPP_ERROR(
             node()->get_logger(),
             "HoverOnCableManeuverServer::hasFailed(): push failed: %s (acceleration %.2f of %.2f m/s^2).",

@@ -120,7 +120,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
     // board's status flickers). A status the board stopped refreshing is
     // unknown (the gripper may have latched since).
     if (drone_awareness.on_cable() && !awareness_handler()->gripper_release_confirmed()) {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = vehicle_now();
         iii_drone::control::maneuver::NoteGoalRejectionReason(
             "cable take-off refused: the gripper release is not confirmed (%s)",
             awareness_handler()->gripper_evidence().DescribeStatus(now).c_str());
@@ -290,7 +290,7 @@ void CableTakeoffManeuverServer::startExecution(Maneuver & maneuver) {
     }
     start_on_cable_ = cda_handler->on_cable();
     in_flight_since_.reset();
-    started_at_ = std::chrono::steady_clock::now();
+    started_at_ = vehicle_now();
     last_distance_improvement_at_ = started_at_;
     best_distance_to_target_ = std::numeric_limits<double>::infinity();
 
@@ -354,7 +354,7 @@ bool CableTakeoffManeuverServer::rebaseExecution(
     has_failed_ = false;
     abort_because_gripper_closed_ = false;
     in_flight_since_.reset();
-    started_at_ = std::chrono::steady_clock::now();
+    started_at_ = vehicle_now();
     last_distance_improvement_at_ = started_at_;
     best_distance_to_target_ = CableTakeoffPoseNorm(stopped_state, *target_reference_);
     reason = "replanned remaining cable takeoff from stopped state";
@@ -471,7 +471,7 @@ bool CableTakeoffManeuverServer::hasSucceeded(Maneuver &) {
     const bool reached = distance < target_norm_threshold;
     if (distance + 0.05 < best_distance_to_target_) {
         best_distance_to_target_ = distance;
-        last_distance_improvement_at_ = std::chrono::steady_clock::now();
+        last_distance_improvement_at_ = vehicle_now();
         RCLCPP_DEBUG(
             node()->get_logger(),
             "CableTakeoffManeuverServer::hasSucceeded(): target distance improved to %.3f m.",
@@ -490,7 +490,7 @@ bool CableTakeoffManeuverServer::hasSucceeded(Maneuver &) {
         return false;
     }
 
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = vehicle_now();
     if (!in_flight_since_.has_value()) {
         in_flight_since_ = now;
         return false;
@@ -563,7 +563,7 @@ bool CableTakeoffManeuverServer::hasFailed(Maneuver &) {
         return true;
     }
 
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = vehicle_now();
     // An active terminal correction has its own bounded convergence and
     // authority-exhaustion failures; the nominal stall rule does not apply.
     if (!hold && started_at_.has_value() && last_distance_improvement_at_.has_value()) {
@@ -631,7 +631,7 @@ void CableTakeoffManeuverServer::publishResultAndFinalize(
             execution_departure_target_ && !abort_because_gripper_closed_.Load() &&
             awareness_handler()->in_flight()) {
             departure_target_ = execution_departure_target_;
-            departure_target_->aborted_at = std::chrono::steady_clock::now();
+            departure_target_->aborted_at = vehicle_now();
         }
         execution_departure_target_.reset();
     }
@@ -710,7 +710,7 @@ std::optional<Reference> CableTakeoffManeuverServer::retryDepartureTarget(
 ) const {
     std::lock_guard<std::mutex> lock(departure_target_mutex_);
     if (!departure_target_ || departure_target_->target_cable_id != target_cable_id ||
-        std::chrono::steady_clock::now() - departure_target_->aborted_at > kDepartureRetryWindow ||
+        vehicle_now() - departure_target_->aborted_at > kDepartureRetryWindow ||
         !state.position().allFinite() ||
         (state.position() - departure_target_->reference.position()).norm() >
             departure_target_->target_cable_distance) {

@@ -48,7 +48,7 @@ Reference CableLandingManeuverServer::computeReference(const State & state) {
         return computeApproachReference(state);
     }
 
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = vehicle_now();
     {
         std::lock_guard<std::mutex> lock(latch_phase_mutex_);
         if (latch_phase_ != LatchPhase::kApproach) {
