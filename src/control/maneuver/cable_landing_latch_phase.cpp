@@ -90,7 +90,7 @@ Reference CableLandingManeuverServer::latchPhaseReference(
             return holdCheckReference(state, now);
         case LatchPhase::kFailed:
         default:
-            return latch_failure_hold_.CopyWithNewStamp();
+            return failureReference(state, now);
     }
 
 }
@@ -199,7 +199,7 @@ Reference CableLandingManeuverServer::latchPushReference(
         if (hold_check_.phase() == CableHoldCheck::Phase::kFailed) {
             failLatchPhase(state, "the latch is confirmed but the cable hold check cannot run: " +
                 hold_check_.failure());
-            return latch_failure_hold_.CopyWithNewStamp();
+            return failureReference(state, now);
         }
         latch_phase_ = LatchPhase::kHoldCheck;
         // The push is ramped down to hover first (the reference continuity
@@ -229,7 +229,7 @@ Reference CableLandingManeuverServer::latchPushReference(
             "no confirmed latch within %.1f s of pushing up against the conductor (%s)",
             elapsed, evidence.DescribeStatus(now).c_str());
         failLatchPhase(state, text);
-        return latch_failure_hold_.CopyWithNewStamp();
+        return failureReference(state, now);
     }
 
     if (latch_push_rise_guard_.Update(now, state.position()(2), state.velocity()(2))) {
@@ -238,7 +238,7 @@ Reference CableLandingManeuverServer::latchPushReference(
             "the vehicle rose during the latch push (%.2f m/s, %.2f m above the push start): nothing holds it at "
             "the conductor", latch_push_rise_guard_.trip_vz(), latch_push_rise_guard_.trip_rise());
         failLatchPhase(state, text);
-        return latch_failure_hold_.CopyWithNewStamp();
+        return failureReference(state, now);
     }
 
     const auto land = cda_handler->px4_land_state();
@@ -253,7 +253,7 @@ Reference CableLandingManeuverServer::latchPushReference(
     if (latch_push_->pushingLost()) {
         failLatchPhase(state, "PX4 stopped applying the latch push (landed, maybe landed, ground contact or "
             "no thrust)");
-        return latch_failure_hold_.CopyWithNewStamp();
+        return failureReference(state, now);
     }
 
     // Horizontal velocity held at zero, the vertical force set by the
@@ -280,7 +280,7 @@ Reference CableLandingManeuverServer::holdCheckReference(
     if (!cda_handler->gripper_latched(now)) {
         failLatchPhase(state, "the latch was lost after it was confirmed (" +
             cda_handler->gripper_evidence().DescribeStatus(now) + ")");
-        return latch_failure_hold_.CopyWithNewStamp();
+        return failureReference(state, now);
     }
 
     const auto setpoint = cda_handler->px4_thrust_setpoint(now);
@@ -290,7 +290,7 @@ Reference CableLandingManeuverServer::holdCheckReference(
             now, state.position()(2), state.velocity()(2), setpoint ? setpoint->thrust_up : std::nan(""));
         if (phase == CableHoldCheck::Phase::kFailed) {
             failLatchPhase(state, "cable hold check failed: " + hold_check_.failure());
-            return latch_failure_hold_.CopyWithNewStamp();
+            return failureReference(state, now);
         }
         if (hold_check_.stage() != previous_stage) {
             RCLCPP_INFO(
@@ -311,7 +311,7 @@ Reference CableLandingManeuverServer::holdCheckReference(
         : std::nan("");
     if (!std::isfinite(target)) {
         failLatchPhase(state, "cable hold check: no fresh PX4 thrust setpoint to derive the thrust reduction from");
-        return latch_failure_hold_.CopyWithNewStamp();
+        return failureReference(state, now);
     }
     const double acceleration = hold_check_ramp_.Step(target, now);
 
@@ -322,7 +322,7 @@ Reference CableLandingManeuverServer::holdCheckReference(
             "the push did not ramp down to hover thrust within %.1f s (setpoint %.2f m/s^2, target %.2f m/s^2)",
             kSettleRampTimeoutS, acceleration, target);
         failLatchPhase(state, text);
-        return latch_failure_hold_.CopyWithNewStamp();
+        return failureReference(state, now);
     }
     if (hold_check_settling_ && hold_check_ramp_.Reached(target)) {
         // Ramped down to hover: the check (its settle stage first) starts now.
@@ -331,7 +331,7 @@ Reference CableLandingManeuverServer::holdCheckReference(
             state.position()(2));
         if (hold_check_.phase() == CableHoldCheck::Phase::kFailed) {
             failLatchPhase(state, "the cable hold check cannot run: " + hold_check_.failure());
-            return latch_failure_hold_.CopyWithNewStamp();
+            return failureReference(state, now);
         }
         RCLCPP_INFO(
             node()->get_logger(),
@@ -355,6 +355,16 @@ Reference CableLandingManeuverServer::holdCheckReference(
 void CableLandingManeuverServer::failLatchPhase(const State & state, const std::string & reason) {
 
     if (latch_phase_ == LatchPhase::kFailed) return;
+    // A push up against the conductor ramps down to hover first (the
+    // continuity envelope admits no acceleration step). A reduced thrust of
+    // the hold check (negative) returns to the position hold at once: the
+    // vehicle may be sinking.
+    const double pushing = latch_phase_ == LatchPhase::kPush ? latch_push_acceleration_
+        : (latch_phase_ == LatchPhase::kHoldCheck || latch_phase_ == LatchPhase::kPassed)
+            ? hold_check_ramp_.value() : std::nan("");
+    latch_failure_ramping_ = std::isfinite(pushing) && pushing > 0.05;
+    latch_failure_ramp_started_ = std::chrono::steady_clock::now();
+    latch_failure_ramp_.Reset(latch_failure_ramping_ ? pushing : std::nan(""), latch_failure_ramp_started_);
     latch_phase_ = LatchPhase::kFailed;
     latch_phase_failure_ = reason;
     hold_check_.Fail(reason);
@@ -365,6 +375,38 @@ void CableLandingManeuverServer::failLatchPhase(const State & state, const std::
         node()->get_logger(),
         "CableLandingManeuverServer: %s; holding position at z=%.3f.",
         reason.c_str(), state.position()(2)
+    );
+
+}
+
+Reference CableLandingManeuverServer::failureReference(
+    const State & state,
+    std::chrono::steady_clock::time_point now
+) {
+
+    if (!latch_failure_ramping_) {
+        return latch_failure_hold_.CopyWithNewStamp();
+    }
+    const double acceleration = latch_failure_ramp_.Step(0.0, now);
+    if (latch_failure_ramp_.Reached(0.0)) {
+        latch_failure_ramping_ = false;
+        // Hover where the vehicle is now: never follow it down, never land.
+        latch_failure_hold_ = Reference(state.position(), state.yaw());
+        RCLCPP_INFO(  // log: edge latch_failure_ramping_
+            node()->get_logger(),
+            "CableLandingManeuverServer: the push is ramped down to hover after the failed latch phase; holding "
+            "position at z=%.3f.",
+            state.position()(2)
+        );
+        return latch_failure_hold_.CopyWithNewStamp();
+    }
+    return Reference(
+        {NAN, NAN, NAN},
+        NAN,
+        vector_t(0.0, 0.0, NAN),
+        0.0,
+        vector_t(NAN, NAN, acceleration),
+        NAN
     );
 
 }
