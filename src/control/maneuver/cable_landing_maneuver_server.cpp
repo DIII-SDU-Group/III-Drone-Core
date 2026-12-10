@@ -491,6 +491,8 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         latch_push_acceleration_ = std::nan("");
         hold_check_ramp_ = CableHoldCheck::AccelerationRamp();
         hold_check_settling_ = false;
+        latch_failure_ramp_ = CableHoldCheck::AccelerationRamp();
+        latch_failure_ramping_ = false;
         latch_phase_failure_.clear();
         latch_phase_failure_logged_ = false;
         latch_phase_success_logged_ = false;
@@ -1158,6 +1160,15 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
 
     {
         std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        if (latch_phase_ == LatchPhase::kFailed && latch_failure_ramping_) {
+            // The push is still ramping down to hover (failureReference): at
+            // most 2 s (about 0.7 s from the largest push), in case no
+            // reference is computed any more.
+            if (std::chrono::steady_clock::now() - latch_failure_ramp_started_ < std::chrono::seconds(2)) {
+                return false;
+            }
+            latch_failure_ramping_ = false;
+        }
         if (latch_phase_ == LatchPhase::kFailed) {
             if (!latch_phase_failure_logged_) {
                 latch_phase_failure_logged_ = true;
