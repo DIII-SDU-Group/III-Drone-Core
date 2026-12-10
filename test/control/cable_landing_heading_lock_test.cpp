@@ -298,3 +298,20 @@ TEST(CableTargetAlignedWithGripperTest, RejectsATargetThatIgnoresTheGripperYaw)
   EXPECT_FALSE(CableTargetAlignedWithGripper(
     iii_drone::types::quaternionFromQuaternionMsg(target_in_gripper.quaternion), kMaxInitialYawError));
 }
+
+// W7 2026-12-10 soak cycle 3: contact at z 3.867, the board reported the
+// latch 0.4 s later, and the push raised the vehicle to 0.100 m above the
+// target; the approach bound (0.10 m) failed the landing 0.8 s before the
+// latch was confirmed. From contact the latch push's rise guard owns the
+// vertical bound.
+TEST(AboveTargetBoundViolatedTest, AppliesToTheApproachOnly)
+{
+  using iii_drone::control::maneuver::detail::AboveTargetBoundViolated;
+  // The approach: above the bound fails, at or below it does not.
+  EXPECT_TRUE(AboveTargetBoundViolated(0.1001, 0.10, false));
+  EXPECT_FALSE(AboveTargetBoundViolated(0.10, 0.10, false));
+  EXPECT_FALSE(AboveTargetBoundViolated(-0.5, 0.10, false));
+  // The latch push (and its hold check): the rise guard bounds it.
+  EXPECT_FALSE(AboveTargetBoundViolated(0.1001, 0.10, true));
+  EXPECT_FALSE(AboveTargetBoundViolated(0.127, 0.10, true));
+}

@@ -134,6 +134,25 @@ namespace maneuver {
             return std::isfinite(target_point_gripper(2)) && target_point_gripper(2) <= freeze_z;
         }
 
+        /**
+         * @brief Whether the drone is too far above the landing target.
+         *
+         * The approach may not rise more than threshold above the target.
+         * From contact the latch push presses the gripper up into the
+         * conductor and bounds the rise itself (CablePushRiseGuard: a 0.15 m
+         * contact allowance, 0.30 m in all), so the approach bound no longer
+         * applies (W7 2026-12-10: a latch that the board already reported
+         * was failed at 0.10 m above the target, 0.8 s before its
+         * confirmation, and the vehicle was left latched on the cable).
+         */
+        inline bool AboveTargetBoundViolated(
+            double z_distance,
+            double threshold,
+            bool latch_push_started
+        ) {
+            return !latch_push_started && z_distance > threshold;
+        }
+
         /** Fraction of the V-gate opening at which the line PID stops ascending. */
         constexpr double kAscentHoldGateFraction = 0.7;
 
@@ -591,7 +610,8 @@ namespace maneuver {
          */
         bool isWithinSafetyMargins(
             const iii_drone::control::State & state,
-            const iii_drone::control::Reference & target_reference
+            const iii_drone::control::Reference & target_reference,
+            bool latch_push_started = false
         ) const;
 
         /**
