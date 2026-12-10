@@ -525,6 +525,7 @@ void OptiTrackPoseRelayNode::onLabPose(const geometry_msgs::msg::PoseStamped & m
 
     NedPose aligned = *ned;
     aligned.orientation = ApplyAlignment(ned->orientation, alignment_);
+    forwarded_alignment_ = calibration_.calibration.alignment;
     visual_odometry_pub_->publish(MakeVisualOdometry(
         aligned,
         static_cast<uint64_t>(arrival_system_ns / 1000),
@@ -699,10 +700,18 @@ RelayCalibrationState OptiTrackPoseRelayNode::loadCalibration() {
     bool changed;
     {
         std::lock_guard<std::mutex> lock(relay_mutex_);
-        const BodyAlignment & before = calibration_.calibration.alignment;
+        // Only a change of what PX4 already fuses resets EKF2: the first
+        // calibration of this process has no earlier pose to differ from.
+        // A reset counter that changes without cause made EKF2 reset its
+        // position, velocity and heading again and again in SIM, where PX4
+        // also fuses Gazebo's own vision odometry with reset counter 0, and
+        // terminal tracking (rightly) failed on every reset (OT Takeoff's
+        // hover hand-off, SIM rehearsal 2026-12-10).
         const BodyAlignment & after = state.calibration.alignment;
-        changed = state.calibrated && (!calibration_.calibrated || before.roll_deg != after.roll_deg ||
-            before.pitch_deg != after.pitch_deg || before.yaw_deg != after.yaw_deg);
+        changed = state.calibrated && forwarded_alignment_.has_value() &&
+            (forwarded_alignment_->roll_deg != after.roll_deg ||
+             forwarded_alignment_->pitch_deg != after.pitch_deg ||
+             forwarded_alignment_->yaw_deg != after.yaw_deg);
         if (state.calibrated) {
             alignment_ = AlignmentQuaternion(after);
         }

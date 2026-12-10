@@ -232,6 +232,8 @@ namespace opti_track_pose_relay_node {
         opti_track_body_alignment::Quaternion alignment_{1.0, 0.0, 0.0, 0.0};
         /** VehicleOdometry reset counter: bumped when the alignment changes, so EKF2 resets to it. */
         uint8_t reset_counter_ = 0;
+        /** The alignment of the last pose forwarded to PX4 (guarded by relay_mutex_); none before the first. */
+        std::optional<opti_track_body_alignment::BodyAlignment> forwarded_alignment_;
         opti_track_body_alignment::BodyAlignmentCalibrator calibrator_;
         opti_track_body_alignment::CalibrationSession session_;
         uint64_t sessions_started_ = 0;

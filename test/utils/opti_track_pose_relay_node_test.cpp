@@ -640,7 +640,8 @@ TEST(OptiTrackPoseRelayNode, AppliesTheAlignmentAndRunsCalibrationSessions) {
         const Eigen::Vector3d nose = orientation * Eigen::Vector3d::UnitX();
         EXPECT_NEAR(nose.x(), 0.0, 1e-5);
         EXPECT_NEAR(nose.y(), -1.0, 1e-5);
-        EXPECT_NE(odometry.back().reset_counter, 0);
+        // The calibration loaded at start changes nothing PX4 already fuses.
+        EXPECT_EQ(odometry.back().reset_counter, 0);
     }
 
     auto started = trigger(start);
@@ -823,7 +824,12 @@ TEST(OptiTrackPoseRelayNode, ForwardsNothingUntilACalibrationIsSavedThenAtOnce) 
         const Eigen::Vector3d nose = Eigen::Quaterniond(q[0], q[1], q[2], q[3]) * Eigen::Vector3d::UnitX();
         EXPECT_NEAR(nose.y(), -1.0, 1e-5);
         first_reset_counter = odometry.back().reset_counter;
-        EXPECT_NE(first_reset_counter, 0);
+        // Nothing was forwarded before: no reset (SIM 2026-12-10, where a
+        // counter changed without cause made EKF2 reset again and again).
+        EXPECT_EQ(first_reset_counter, 0);
+        for (const auto & message : odometry) {
+            EXPECT_EQ(message.reset_counter, first_reset_counter);
+        }
         EXPECT_EQ(valueOf(calibration.back(), "calibrated"), "true");
         EXPECT_EQ(valueOf(calibration.back(), "applied_yaw_deg"), "90.000");
     }
@@ -839,6 +845,30 @@ TEST(OptiTrackPoseRelayNode, ForwardsNothingUntilACalibrationIsSavedThenAtOnce) 
     {
         std::lock_guard<std::mutex> lock(mutex);
         EXPECT_EQ(odometry.back().reset_counter, first_reset_counter);
+    }
+
+    // A changed alignment after forwarding resets PX4 to it once.
+    writeCalibration(file, 5, 0.0);
+    std::size_t before_change;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        before_change = odometry.size();
+    }
+    EXPECT_TRUE(trigger(reload)->success);
+    ASSERT_TRUE(wait_until([&]() { return odometry.size() >= before_change + 5; }));
+    uint8_t changed_reset_counter;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        changed_reset_counter = odometry.back().reset_counter;
+        EXPECT_NE(changed_reset_counter, first_reset_counter);
+        const auto & q = odometry.back().q;
+        const Eigen::Vector3d nose = Eigen::Quaterniond(q[0], q[1], q[2], q[3]) * Eigen::Vector3d::UnitX();
+        EXPECT_NEAR(nose.x(), 1.0, 1e-5);
+    }
+    std::this_thread::sleep_for(200ms);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        EXPECT_EQ(odometry.back().reset_counter, changed_reset_counter);
     }
 
     // Armed: the relay keeps what it forwards with.
