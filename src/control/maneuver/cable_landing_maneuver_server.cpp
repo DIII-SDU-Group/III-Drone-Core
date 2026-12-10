@@ -1164,7 +1164,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
             // The push is still ramping down to hover (failureReference): at
             // most 2 s (about 0.7 s from the largest push), in case no
             // reference is computed any more.
-            if (std::chrono::steady_clock::now() - latch_failure_ramp_started_ < std::chrono::seconds(2)) {
+            if (vehicle_now() - latch_failure_ramp_started_ < std::chrono::seconds(2)) {
                 return false;
             }
             latch_failure_ramping_ = false;

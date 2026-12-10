@@ -363,7 +363,7 @@ void CableLandingManeuverServer::failLatchPhase(const State & state, const std::
         : (latch_phase_ == LatchPhase::kHoldCheck || latch_phase_ == LatchPhase::kPassed)
             ? hold_check_ramp_.value() : std::nan("");
     latch_failure_ramping_ = std::isfinite(pushing) && pushing > 0.05;
-    latch_failure_ramp_started_ = std::chrono::steady_clock::now();
+    latch_failure_ramp_started_ = vehicle_now();
     latch_failure_ramp_.Reset(latch_failure_ramping_ ? pushing : std::nan(""), latch_failure_ramp_started_);
     latch_phase_ = LatchPhase::kFailed;
     latch_phase_failure_ = reason;

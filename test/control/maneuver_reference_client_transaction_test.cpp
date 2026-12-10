@@ -10163,6 +10163,40 @@ TEST(CableLandingLatchFailure, AFailedHoldCheckHoldsPositionAtOnce) {
     EXPECT_NEAR(reference.position()(2), 3.0, 1e-6);
 }
 
+// Under use_sim_time the ramp-down after a failed push is bounded in
+// simulation time, the clock the latch phase computes its references on: a
+// slowed simulation is not cut short by wall time, and a mixed clock cannot
+// end (or stretch) the ramp.
+TEST(CableLandingLatchFailure, TheRampDownBoundIsSimulationTime) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("latch_failure_ramp_sim_time");
+    auto * clock_handle = harness.fixture.node.get_clock()->get_clock_handle();
+    ASSERT_EQ(rcl_enable_ros_time_override(clock_handle), RCL_RET_OK);
+    ASSERT_EQ(rcl_set_ros_time_override(clock_handle, 50'000'000'000LL), RCL_RET_OK);
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kPush;
+        landing.latch_push_acceleration_ = 2.69;
+        landing.latch_failure_ramping_ = false;
+        landing.failLatchPhase(state, "no confirmed latch within 6.0 s of pushing up (test)");
+        ASSERT_TRUE(landing.latch_failure_ramping_);
+    }
+    iii_drone::control::maneuver::Maneuver maneuver;
+    // Wall time passes, the simulation stands still: the ramp is not over.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(landing.hasFailed(maneuver));
+    ASSERT_EQ(rcl_set_ros_time_override(clock_handle, 51'900'000'000LL), RCL_RET_OK);
+    EXPECT_FALSE(landing.hasFailed(maneuver)) << "1.9 s of simulation is inside the 2 s bound";
+    ASSERT_EQ(rcl_set_ros_time_override(clock_handle, 52'100'000'000LL), RCL_RET_OK);
+    EXPECT_TRUE(landing.hasFailed(maneuver)) << "2.1 s of simulation ends the ramp-down";
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    EXPECT_FALSE(landing.latch_failure_ramping_);
+}
+
 namespace {
 
 // Drives the bounded recovery until it releases the stream (or 5 s pass).
