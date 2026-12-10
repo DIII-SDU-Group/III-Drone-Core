@@ -39,7 +39,7 @@ from iii_drone_interfaces.msg import (  # noqa: E402
     MissionModeRegistryEntry,
     MissionModeStatus,
 )
-from magnetic_charger_gripper.testing import FakeBoard  # noqa: E402
+from magnetic_charger_gripper.testing import FakeBoard, kill_test_process, spawn_test_process  # noqa: E402
 from magnetic_charger_gripper_interfaces.msg import GripperCommandState  # noqa: E402
 from magnetic_charger_gripper_interfaces.srv import GripperBenchOpen  # noqa: E402
 from px4_msgs.msg import VehicleLandDetected, VehicleStatus  # noqa: E402
@@ -130,43 +130,48 @@ def harness():
             "-p", f"/payload/charger_gripper/serial_port:={link}",
             "-p", "/payload/charger_gripper/status_timer_period_ms:=10",
             "-p", f"bench_interlock:={INTERLOCK}"]
-    process = subprocess.Popen(args, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT)
+    # Its own process group, killed with the test process (testing.spawn_test_process):
+    # a leftover driver stays in the ROS graph and breaks later tests.
+    process = spawn_test_process(args, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT)
+    try:
 
-    def log_text():
-        return log.read_text(errors="replace")[-6000:] if log.exists() else ""
+        def log_text():
+            return log.read_text(errors="replace")[-6000:] if log.exists() else ""
 
-    def call(client, request, timeout=10.0):
-        assert client.wait_for_service(timeout_sec=20.0), log_text()
-        future = client.call_async(request)
-        deadline = time.monotonic() + timeout
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert future.done(), log_text()
-        return future.result()
+        def call(client, request, timeout=10.0):
+            assert client.wait_for_service(timeout_sec=20.0), log_text()
+            future = client.call_async(request)
+            deadline = time.monotonic() + timeout
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert future.done(), log_text()
+            return future.result()
 
-    get_state = node.create_client(GetState, f"{NODE}/get_state")
-    assert get_state.wait_for_service(timeout_sec=30.0), log_text()
-    change_state = node.create_client(ChangeState, f"{NODE}/change_state")
-    for transition in (CONFIGURE, ACTIVATE):
-        request = ChangeState.Request()
-        request.transition.id = transition
-        assert call(change_state, request).success, log_text()
-    bench = node.create_client(GripperBenchOpen, "/payload/charger_gripper/bench_open")
+        get_state = node.create_client(GetState, f"{NODE}/get_state")
+        assert get_state.wait_for_service(timeout_sec=30.0), log_text()
+        change_state = node.create_client(ChangeState, f"{NODE}/change_state")
+        for transition in (CONFIGURE, ACTIVATE):
+            request = ChangeState.Request()
+            request.transition.id = transition
+            assert call(change_state, request).success, log_text()
+        bench = node.create_client(GripperBenchOpen, "/payload/charger_gripper/bench_open")
 
-    def bench_open():
-        request = GripperBenchOpen.Request()
-        request.confirmation = GripperBenchOpen.Request.CONFIRMATION
-        request.requested_by = "test@integration"
-        return call(bench, request)
+        def bench_open():
+            request = GripperBenchOpen.Request()
+            request.confirmation = GripperBenchOpen.Request.CONFIRMATION
+            request.requested_by = "test@integration"
+            return call(bench, request)
 
-    harness = type("Harness", (), {})()
-    harness.board, harness.state, harness.commanded = board, state, commanded
-    harness.set_mission_modes, harness.bench_open, harness.log_text = set_mission_modes, bench_open, log_text
+        harness = type("Harness", (), {})()
+        harness.board, harness.state, harness.commanded = board, state, commanded
+        harness.set_mission_modes, harness.bench_open, harness.log_text = set_mission_modes, bench_open, log_text
+    except BaseException:
+        kill_test_process(process)
+        raise
     try:
         yield harness
     finally:
-        process.kill()
-        process.wait(timeout=10.0)
+        kill_test_process(process)
         executor.shutdown()
         node.destroy_node()
         rclpy.shutdown()
