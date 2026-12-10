@@ -110,6 +110,18 @@ TEST(VGateHeightTest, HoldsTheWidthWhereTheEstimateFroze)
   EXPECT_DOUBLE_EQ(VGateHeight(-0.01, true, nan, 0.03), 0.03);
 }
 
+// The approach's above-target bound (0.10 m) does not apply once the latch
+// push has begun: the push rises up to its 0.15 m contact allowance against
+// the conductor and bounds that rise itself (W7 2026-12-10).
+TEST(AboveTargetBoundTest, TheApproachBoundEndsAtContact)
+{
+  using iii_drone::control::maneuver::detail::AboveTargetBoundViolated;
+  EXPECT_TRUE(AboveTargetBoundViolated(0.105, 0.10, false));
+  EXPECT_FALSE(AboveTargetBoundViolated(0.095, 0.10, false));
+  EXPECT_FALSE(AboveTargetBoundViolated(0.105, 0.10, true));
+  EXPECT_FALSE(AboveTargetBoundViolated(-0.5, 0.10, false));
+}
+
 TEST(ConductorEstimateShouldFreezeTest, FreezesAtOrBelowTheFreezeHeightOnly)
 {
   using iii_drone::control::maneuver::detail::ConductorEstimateShouldFreeze;

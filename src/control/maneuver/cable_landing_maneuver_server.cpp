@@ -1312,9 +1312,15 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
         return true;
     }
 
+    bool latch_phase_started = false;
+    {
+        std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        latch_phase_started = latch_phase_ != LatchPhase::kApproach;
+    }
     if (!isWithinSafetyMargins(
         cda_handler->GetState(),
-        target_reference
+        target_reference,
+        latch_phase_started
     )) {
         RCLCPP_WARN(
             node()->get_logger(),
@@ -1598,7 +1604,8 @@ bool CableLandingManeuverServer::isWithinSafetyZone(
 
 bool CableLandingManeuverServer::isWithinSafetyMargins(
     const iii_drone::control::State & state,
-    const iii_drone::control::Reference & target_reference
+    const iii_drone::control::Reference & target_reference,
+    bool latch_phase_started
 ) const {
 
     vector_t target_point_gripper;
@@ -1651,7 +1658,8 @@ bool CableLandingManeuverServer::isWithinSafetyMargins(
 
     float z_distance = drone_pos(2) - target_pos(2);
 
-    if (z_distance > cable_landing_safety_margin_max_negative_vertical_distance) {
+    if (detail::AboveTargetBoundViolated(
+            z_distance, cable_landing_safety_margin_max_negative_vertical_distance, latch_phase_started)) {
 
         RCLCPP_WARN_THROTTLE(
             node()->get_logger(),

@@ -134,6 +134,21 @@ namespace maneuver {
             return std::isfinite(target_point_gripper(2)) && target_point_gripper(2) <= freeze_z;
         }
 
+        /**
+         * @brief Whether the vehicle is too far above the landing target
+         * (z_distance = vehicle z - target z) for the approach. Once the latch
+         * phase has begun (contact: the gripper at capture height) the push
+         * rises against the conductor by design, up to the push's contact
+         * allowance (0.15 m), and the latch phase bounds that rise itself
+         * (CablePushRiseGuard, push timeout, ramp-down to hover): this bound
+         * no longer applies. W7 2026-12-10: the push rose 0.105 m above the
+         * target before the Gazebo latch caught and the approach bound failed
+         * the landing in the middle of the push, without its ramp-down.
+         */
+        inline bool AboveTargetBoundViolated(double z_distance, double max_above_m, bool latch_phase_started) {
+            return !latch_phase_started && z_distance > max_above_m;
+        }
+
         /** Fraction of the V-gate opening at which the line PID stops ascending. */
         constexpr double kAscentHoldGateFraction = 0.7;
 
@@ -586,12 +601,15 @@ namespace maneuver {
          * 
          * @param state The state.
          * @param target_reference The target reference.
+         * @param latch_phase_started From contact on the latch phase bounds the
+         * vertical rise itself (detail::AboveTargetBoundViolated).
          * 
          * @return bool Whether the drone is within the safety margins.
          */
         bool isWithinSafetyMargins(
             const iii_drone::control::State & state,
-            const iii_drone::control::Reference & target_reference
+            const iii_drone::control::Reference & target_reference,
+            bool latch_phase_started = false
         ) const;
 
         /**
