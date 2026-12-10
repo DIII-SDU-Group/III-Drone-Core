@@ -394,6 +394,13 @@ namespace maneuver {
         bool IsManeuverActive();
 
         /**
+         * @brief Whether a bounded recovery (the reference-loss stop and its
+         * rebase) owns the reference stream: a new goal handoff waits for it
+         * (ManeuverActionNode) instead of being refused.
+         */
+        bool BoundedRecoveryOwnsStream() const;
+
+        /**
          * @brief Stops a maneuver. The reference will be reset to the current state and the reference mode will be set to hover.
          */
         void StopManeuver();
@@ -727,6 +734,11 @@ namespace maneuver {
         // Retained from the rejecting generation before recovery pauses or
         // rebases it.  Never reconstruct this identity from later samples.
         std::optional<ReferenceStreamIdentity> fault_stream_identity_;
+        // The action whose stream faulted ended (its node reported the
+        // terminal) while the bounded recovery ran: nothing is left to rebase,
+        // the settled stop ends in a hover and frees the stream.
+        std::atomic<bool> fault_owner_ended_{false};
+        void noteFaultOwnerEndedLocked(const std::string & request_identity);
 
         enum class RecoveryPhase {
             None,

@@ -809,6 +809,7 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
     pending_goal_handoff_.reset();
     recovery_phase_ = RecoveryPhase::Stopping;
     recovery_phase_started_ = std::chrono::steady_clock::now();
+    fault_owner_ended_ = false;
     reference_mode_.Store(reference_mode_t::REFERENCE_LOSS_STOP);
 
     // Capture the rejecting generation before any asynchronous pause/rebase
@@ -980,6 +981,26 @@ bool ManeuverReferenceClient::advanceReferenceRecovery(
         reference_mode = hovered ? "hover_after_reference_loss" : currentReferenceModeLabel();
         return false;
     };
+
+    if (fault_owner_ended_.load()) {
+        // Reached once the bounded stop has settled (or later, mid-rebase).
+        // The faulted action is over: there is no maneuver to resume and no
+        // failure during a maneuver. Hover at the stopped state and free the
+        // stream for the tree's next request (SIM 2026-12-10: a takeoff retry
+        // was refused, the rebase of the ended landing failed and the mode
+        // exited into an emergency hover).
+        const auto identity = fault_stream_identity_.value_or(ReferenceStreamIdentity{});
+        RCLCPP_WARN(
+            logger_,
+            "ManeuverReferenceClient: bounded stop settled; the action of stream %s (request %s) ended meanwhile, "
+            "nothing to rebase: hovering at the stopped state.",
+            identity.stream_id.c_str(), identity.request_identity.c_str()
+        );
+        fault_owner_ended_ = false;
+        SetReferenceModeHover(true);
+        reference_mode = "hover_after_reference_loss";
+        return true;
+    }
 
     if (
         recovery_phase_ != RecoveryPhase::Stopping &&
@@ -2054,6 +2075,7 @@ bool ManeuverReferenceClient::CancelManeuverGoalHandoff(const std::string & requ
     std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
 
     if (reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP) {
+        noteFaultOwnerEndedLocked(request_identity);
         return false;
     }
     // A pending successor has priority over its predecessor's still active
@@ -2112,8 +2134,11 @@ bool ManeuverReferenceClient::CompleteManeuverGoalHandoff(
     Reference final_reference
 ) {
     std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
+    if (reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP) {
+        noteFaultOwnerEndedLocked(request_identity);
+        return false;
+    }
     if (!isValidManeuverRequestIdentity(request_identity) ||
-        reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP ||
         (pending_goal_handoff_
             ? pending_goal_handoff_->request_identity != request_identity
             : active_request_identity_ != request_identity)) {
@@ -2152,8 +2177,11 @@ bool ManeuverReferenceClient::CompleteManeuverGoalHandoff(
     const std::string & request_identity
 ) {
     std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
+    if (reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP) {
+        noteFaultOwnerEndedLocked(request_identity);
+        return false;
+    }
     if (!isValidManeuverRequestIdentity(request_identity) ||
-        reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP ||
         (pending_goal_handoff_
             ? pending_goal_handoff_->request_identity != request_identity
             : active_request_identity_ != request_identity)) {
@@ -2209,8 +2237,11 @@ bool ManeuverReferenceClient::scheduleOwnedManeuverStop(
     int timeout_ms
 ) {
     std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
+    if (reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP) {
+        noteFaultOwnerEndedLocked(request_identity);
+        return false;
+    }
     if (!isValidManeuverRequestIdentity(request_identity) ||
-        reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP ||
         (pending_goal_handoff_
             ? pending_goal_handoff_->request_identity != request_identity
             : active_request_identity_ != request_identity)) {
@@ -2257,6 +2288,25 @@ bool ManeuverReferenceClient::scheduleOwnedManeuverStop(
         std::chrono::milliseconds(timeout_ms), callback
     );
     return true;
+}
+
+void ManeuverReferenceClient::noteFaultOwnerEndedLocked(const std::string & request_identity) {
+    if (!fault_stream_identity_ || fault_owner_ended_.load() ||
+        fault_stream_identity_->request_identity.empty() ||
+        fault_stream_identity_->request_identity != request_identity) {
+        return;
+    }
+    fault_owner_ended_ = true;
+    RCLCPP_INFO(  // log: edge fault_owner_ended_
+        logger_,
+        "ManeuverReferenceClient: the action of the faulted stream %s ended during the bounded recovery; "
+        "the settled stop ends in a hover.",
+        fault_stream_identity_->stream_id.c_str()
+    );
+}
+
+bool ManeuverReferenceClient::BoundedRecoveryOwnsStream() const {
+    return reference_mode_.Load() == reference_mode_t::REFERENCE_LOSS_STOP;
 }
 
 bool ManeuverReferenceClient::IsManeuverActive() {
