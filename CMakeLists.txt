@@ -358,10 +358,20 @@ custom_cpp_target(maneuver_controller
 # events executor (src/utils/flight_recorder/flight_recorder_main.cpp). It
 # needs nothing of iii_drone_lib.
 find_package(rosbag2_transport REQUIRED)
+find_package(rosbag2_cpp REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+add_library(flight_recorder_definitions STATIC
+  "${PROJECT_SOURCE_DIR}/src/utils/flight_recorder/message_definitions.cpp"
+)
+target_include_directories(flight_recorder_definitions PUBLIC
+  "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+)
+ament_target_dependencies(flight_recorder_definitions ament_index_cpp)
 add_executable(flight_recorder
   "${PROJECT_SOURCE_DIR}/src/utils/flight_recorder/flight_recorder_main.cpp"
 )
-ament_target_dependencies(flight_recorder rclcpp rosbag2_transport)
+target_link_libraries(flight_recorder flight_recorder_definitions)
+ament_target_dependencies(flight_recorder rclcpp rosbag2_cpp rosbag2_transport)
 install(TARGETS flight_recorder
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -431,6 +441,12 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_history_test
     test/utils/history_test.cpp
   )
+
+  # The flight recorder's message definitions for the types rosbag2 leaves empty.
+  iii_drone_core_add_isolated_gtest(iii_drone_core_flight_recorder_definitions_test
+    test/utils/flight_recorder_definitions_test.cpp
+  )
+  target_link_libraries(iii_drone_core_flight_recorder_definitions_test flight_recorder_definitions)
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_callback_lifetime_test
     test/utils/callback_lifetime_test.cpp
