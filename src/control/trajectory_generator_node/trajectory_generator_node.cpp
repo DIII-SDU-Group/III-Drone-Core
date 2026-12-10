@@ -3,9 +3,11 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/trajectory_generator_node/trajectory_generator_node.hpp>
+#include <iii_drone_core/control/trajectory_generator_node/trajectory_interpolator_configuration.hpp>
 
 #include <chrono>
 #include <future>
+#include <iii_drone_core/utils/multi_threaded_executor.hpp>
 
 using namespace iii_drone::control::trajectory_generator_node;
 
@@ -17,68 +19,20 @@ using ConfigurationEntry = iii_drone::configuration::configuration_entry_t;
 
 void DeclareManagedParameters(LifecycleConfigurator & configurator)
 {
-    const auto bool_t = ParameterType::PARAMETER_BOOL;
     const auto int_t = ParameterType::PARAMETER_INTEGER;
     const auto double_t = ParameterType::PARAMETER_DOUBLE;
     const auto string_t = ParameterType::PARAMETER_STRING;
 
-    configurator.DeclareParameter("/control/trajectory_generator/MPC_use_state_feedback", bool_t);
-    configurator.DeclareParameter("/control/trajectory_generator/MPC_N", int_t);
     configurator.DeclareParameter("/control/dt", double_t);
-    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_avg_velocity_m_s", double_t);
-    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s", double_t);
-    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t);
-    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t);
-    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", double_t);
-    configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_yaw_acceleration_rad_s2", double_t);
-    configurator.DeclareParameter("/control/trajectory_interpolator/reference_trajectory_length_N", int_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_grid_resolution_m", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_grid_margin_m", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_clearance_m", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_max_astar_expansions", int_t);
     configurator.DeclareParameter("/tf/world_frame_id", string_t);
-    configurator.DeclareParameter("/tf/drone_frame_id", string_t);
 
-    const std::vector<std::string> mpc_prefixes = {"position_MPC", "cable_landing_MPC", "cable_takeoff_MPC"};
-    const std::vector<std::string> weighted_suffixes = {
-        "vx_max", "vy_max", "vz_max",
-        "ax_max", "ay_max", "az_max",
-        "wx", "wy", "wz",
-        "wvx", "wvy", "wvz",
-        "wax", "way", "waz",
-        "wjx", "wjy", "wjz",
-    };
-
-    for (const auto & prefix : mpc_prefixes) {
-        for (const auto & suffix : weighted_suffixes) {
-            configurator.DeclareParameter("/control/trajectory_generator/" + prefix + "_" + suffix, double_t);
-        }
-    }
-
-    for (const auto & prefix : mpc_prefixes) {
-        std::vector<ConfigurationEntry> entries;
-        entries.reserve(5 + weighted_suffixes.size());
-        entries.emplace_back("/control/trajectory_generator/MPC_use_state_feedback", bool_t);
-        entries.emplace_back("/control/trajectory_generator/MPC_N", int_t);
-        entries.emplace_back("/control/dt", double_t);
-        entries.emplace_back("/tf/world_frame_id", string_t);
-        entries.emplace_back("/tf/drone_frame_id", string_t);
-        for (const auto & suffix : weighted_suffixes) {
-            entries.emplace_back("/control/trajectory_generator/" + prefix + "_" + suffix, double_t);
-        }
-        configurator.CreateConfiguration(prefix, entries);
-    }
-
-    configurator.CreateConfiguration("trajectory_interpolator", {
-        ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_velocity_m_s", double_t),
-        ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s", double_t),
-        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t),
-        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t),
-        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", double_t),
-        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_yaw_acceleration_rad_s2", double_t),
-        ConfigurationEntry("/control/trajectory_interpolator/reference_trajectory_length_N", int_t),
-        ConfigurationEntry("/control/dt", double_t),
-    });
+    iii_drone::control::trajectory_generator_node::detail::ConfigureTrajectoryInterpolator(
+        configurator
+    );
 
     configurator.CreateConfiguration("cable_aware_trajectory_planner", {
         ConfigurationEntry("/control/trajectory_generator/cable_aware_grid_resolution_m", double_t),
@@ -88,6 +42,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_velocity_m_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t),
+        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", double_t),
+        ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_yaw_acceleration_rad_s2", double_t),
@@ -236,13 +192,6 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
         return parent_return;
     }
 
-    trajectory_generator_ = std::make_shared<TrajectoryGenerator> (
-        configurator_->GetConfiguration("position_MPC"),
-        configurator_->GetConfiguration("cable_landing_MPC"),
-        configurator_->GetConfiguration("cable_takeoff_MPC"),
-        this
-    );
-
     trajectory_interpolator_ = std::make_shared<TrajectoryInterpolator> (
         configurator_->GetConfiguration("trajectory_interpolator"),
         this
@@ -306,9 +255,6 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
     powerline_overview_client_cb_group_.reset();
     powerline_overview_client_cb_group_ = nullptr;
 
-    trajectory_generator_.reset();
-    trajectory_generator_ = nullptr;
-
     return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS;
 
 }
@@ -340,7 +286,11 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
 
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn TrajectoryGeneratorNode::on_error(const rclcpp_lifecycle::State & state) {
 
-    RCLCPP_FATAL(this->get_logger(), "TrajectoryGeneratorNode::on_error(): Lifecycle transition failed.");
+    // ERROR, not FATAL: the process lives on (FATAL is for a process end).
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "TrajectoryGeneratorNode: lifecycle error from state %s; see the preceding error",
+        state.label().c_str());
 
     CallbackReturn parent_return = rclcpp_lifecycle::LifecycleNode::on_error(state);
 
@@ -356,6 +306,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
 
 }
 
+// log: per-request (one trajectory request)
 void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     const std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Request> request,
     std::shared_ptr<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Response> response
@@ -364,8 +315,6 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     adapters::StateAdapter state_adapter(request->state);
     adapters::ReferenceAdapter reference_adapter(request->reference);
     adapters::ReferenceAdapter start_reference_adapter(request->start_reference);
-
-    bool use_mpc = request->use_mpc;
 
     // Compute the reference trajectory
     ReferenceTrajectory ref_traj;
@@ -399,29 +348,6 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
 
         nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
 
-    } else if (use_mpc) {
-
-        type = "MPC";
-
-        RCLCPP_DEBUG(
-            this->get_logger(), 
-            "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): Using MPC."
-        );
-
-        auto start = std::chrono::high_resolution_clock::now();
-
-        ref_traj = trajectory_generator_->ComputeReferenceTrajectory(
-            state_adapter.state(),
-            reference_adapter.reference(),
-            request->set_reference,
-            request->reset,
-            (trajectory_mode_t)request->trajectory_mode.mode
-        );
-
-        auto end = std::chrono::high_resolution_clock::now();
-
-        nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-
     } else {
 
         type = "Interpolation";
@@ -433,7 +359,14 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
 
         auto start = std::chrono::high_resolution_clock::now();
 
-        if (request->use_start_reference) {
+        if (static_cast<trajectory_mode_t>(request->trajectory_mode.mode) ==
+            trajectory_mode_t::bounded_positional) {
+            const Reference start = request->use_start_reference
+                ? start_reference_adapter.reference()
+                : Reference(state_adapter.state().position(), state_adapter.state().yaw());
+            ref_traj = trajectory_interpolator_->ComputeBoundedPositionalTrajectory(
+                start, reference_adapter.reference(), request->set_reference, request->reset);
+        } else if (request->use_start_reference) {
             RCLCPP_DEBUG(
                 this->get_logger(),
                 "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): Using full start reference for interpolation."
@@ -442,7 +375,8 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
                 start_reference_adapter.reference(),
                 reference_adapter.reference(),
                 request->set_reference,
-                request->reset
+                request->reset,
+                static_cast<trajectory_mode_t>(request->trajectory_mode.mode) == trajectory_mode_t::cable_takeoff
             );
         } else {
             ref_traj = trajectory_interpolator_->ComputeReferenceTrajectory(
@@ -474,6 +408,21 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     if (type != "FailedFallback") {
         response->success = true;
         response->error_message = "";
+    }
+
+    // HIL: a FlyToPosition interpolation request went unanswered for ~4.7 s
+    // (the maneuver controller reused its last trajectory). Report slow
+    // computations so a recurrence shows whether the time is spent here.
+    constexpr uint64_t kSlowComputationNs = 500000000ULL;
+    if (nanoseconds > kSlowComputationNs) {
+        RCLCPP_WARN(
+            this->get_logger(),
+            "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): %s trajectory computation took %.0f ms (trajectory mode %d, reset %d)",
+            type.c_str(),
+            static_cast<double>(nanoseconds) * 1.0e-6,
+            static_cast<int>(request->trajectory_mode.mode),
+            static_cast<int>(request->reset)
+        );
     }
 
     // Set the response
@@ -564,7 +513,7 @@ int main(int argc, char * argv[]) {
     setvbuf(stdout, NULL, _IONBF, BUFSIZ);
     rclcpp::init(argc, argv);
 
-    rclcpp::executors::MultiThreadedExecutor executor;
+    iii_drone::utils::MultiThreadedExecutor executor;
 
     auto node = std::make_shared<TrajectoryGeneratorNode>();
 

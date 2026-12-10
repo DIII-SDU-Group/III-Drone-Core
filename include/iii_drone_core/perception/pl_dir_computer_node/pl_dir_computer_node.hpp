@@ -11,6 +11,8 @@
 #include <iostream>
 #include <chrono>
 #include <mutex>
+
+#include <iii_drone_core/utils/sustained_condition.hpp>
 #include <fstream>
 
 /*****************************************************************************/
@@ -38,6 +40,8 @@
 // III-Drone-Interfaces:
 
 #include <iii_drone_interfaces/msg/powerline.hpp>
+#include <iii_drone_interfaces/msg/powerline_overview_status.hpp>
+#include <iii_drone_interfaces/msg/pylon_overview_status.hpp>
 #include <iii_drone_interfaces/msg/string_stamped.hpp>
 
 #include <iii_drone_interfaces/srv/system_command.hpp>
@@ -55,6 +59,10 @@
 #include <iii_drone_core/utils/atomic.hpp>
 
 #include <iii_drone_core/perception/powerline_direction.hpp>
+#include <iii_drone_core/perception/corridor_axis.hpp>
+#include <iii_drone_core/perception/camera_direction_evidence.hpp>
+
+#include <optional>
 
 /*****************************************************************************/
 // Class
@@ -151,6 +159,9 @@ namespace pl_dir_computer_node {
         );
 
     private:
+        // A missing world->drone transform that lasts (logged once, and its return).
+        iii_drone::utils::SustainedCondition tf_missing_{std::chrono::seconds(2)};
+
         /**
          * @brief Configurator object
          */
@@ -199,6 +210,44 @@ namespace pl_dir_computer_node {
         rclcpp::Subscription<iii_drone_interfaces::msg::Powerline>::SharedPtr pl_sub_;
 
         /**
+         * @brief The stored overviews, the source of the corridor axis the
+         * camera and fused directions are validated against.
+         */
+        rclcpp::Subscription<iii_drone_interfaces::msg::PowerlineOverviewStatus>::SharedPtr powerline_overview_sub_;
+        rclcpp::Subscription<iii_drone_interfaces::msg::PylonOverviewStatus>::SharedPtr pylon_overview_sub_;
+        std::mutex overview_mutex_;
+        std::optional<iii_drone_interfaces::msg::PowerlineOverviewStatus> powerline_overview_;
+        std::optional<iii_drone_interfaces::msg::PylonOverviewStatus> pylon_overview_;
+
+        /**
+         * @brief Recomputes the corridor axis from the latest overviews and
+         * hands it to the direction estimate.
+         */
+        void updateCorridorAxis();
+
+        /**
+         * @brief Handles one camera line angle: validates and fuses it.
+         */
+        void onCameraLineAngle(float pl_yaw);
+
+        /**
+         * @brief Camera measurements rejected off the corridor since the last
+         * report.
+         */
+        unsigned int rejected_since_report_ = 0;
+        unsigned int accepted_since_report_ = 0;
+
+        /**
+         * @brief Whether the camera gives a usable direction now, published
+         * on camera_direction_status ("available" or "unavailable: <why>").
+         */
+        CameraDirectionEvidence camera_evidence_;
+        std::mutex camera_evidence_mutex_;
+        std::optional<bool> camera_direction_available_;
+        rclcpp_lifecycle::LifecyclePublisher<iii_drone_interfaces::msg::StringStamped>::SharedPtr camera_direction_status_pub_;
+        void publishCameraDirectionStatus();
+
+        /**
          * @brief Estimated powerline direction pose publisher
          */
         rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr pl_direction_pose_pub_;
@@ -208,9 +257,16 @@ namespace pl_dir_computer_node {
          */
         rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::QuaternionStamped>::SharedPtr pl_direction_quat_pub_;
 
-        std::shared_ptr<tf2_ros::TransformListener> transform_listener_{nullptr};
+        // Declared before the listener so it is destroyed after it: the
+        // listener's spin thread writes into the buffer until it is joined.
         std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+        std::shared_ptr<tf2_ros::TransformListener> transform_listener_{nullptr};
         rclcpp::TimerBase::SharedPtr drone_tf_timer_{nullptr};
+
+        // The 40 Hz attitude timer and the TF listener (all of /tf at
+        // 100 Hz) only run between START and STOP; stopped, the node did
+        // nothing with them.
+        void setRunning(bool running);
 
         /**
          * @brief Callback function for the odometry timer

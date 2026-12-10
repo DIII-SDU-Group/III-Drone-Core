@@ -8,6 +8,8 @@
 // Std:
 
 #include <memory>
+#include <cstdint>
+#include <mutex>
 #include <string>
 
 /*****************************************************************************/
@@ -45,6 +47,7 @@
 #include <iii_drone_core/control/state.hpp>
 #include <iii_drone_core/control/reference.hpp>
 #include <iii_drone_core/control/reference_trajectory.hpp>
+#include <iii_drone_core/utils/callback_lifetime.hpp>
 
 /*****************************************************************************/
 // Class
@@ -94,10 +97,9 @@ namespace control {
          * 
          * @param state Current state
          * @param reference Reference
-         * @param set_reference Updates the internal MPC reference if true
-         * @param reset Resets the internal MPC if true
+         * @param set_reference Updates the generator's target reference if true
+         * @param reset Starts a new trajectory if true
          * @param trajectory_mode The trajectory mode
-         * @param use_mpc Use MPC if true, default is true
          * 
          * @return reference
          * 
@@ -108,8 +110,7 @@ namespace control {
             const iii_drone::control::Reference & reference,
             bool set_reference,
             bool reset,
-            trajectory_mode_t trajectory_mode,
-            bool use_mpc=true
+            trajectory_mode_t trajectory_mode
         );
 
         /**
@@ -131,10 +132,9 @@ namespace control {
          * 
          * @param state Current state
          * @param reference Reference
-         * @param set_reference Updates the internal MPC reference if true
-         * @param reset Resets the internal MPC if true
-         * @param mpc_mode The MPC mode
-         * @param use_mpc Use MPC if true
+         * @param set_reference Updates the generator's target reference if true
+         * @param reset Starts a new trajectory if true
+         * @param trajectory_mode The trajectory mode
          * 
          * @throws std::runtime_error if the trajectory generator is busy
          */
@@ -143,8 +143,7 @@ namespace control {
             const iii_drone::control::Reference & reference,
             bool set_reference,
             bool reset,
-            trajectory_mode_t trajectory_mode,
-            bool use_mpc=true
+            trajectory_mode_t trajectory_mode
         );
 
         void ComputeReferenceTrajectoryAsync(
@@ -160,11 +159,10 @@ namespace control {
          * 
          * @param state Current state
          * @param reference Reference
-         * @param set_reference Updates the internal MPC reference if true
-         * @param reset Resets the internal MPC if true
+         * @param set_reference Updates the generator's target reference if true
+         * @param reset Starts a new trajectory if true
          * @param trajectory_mode The trajectory mode
          * @param poll_period_ms Poll period in milliseconds
-         * @param use_mpc Use MPC if true
          * 
          * @return true if a fresh trajectory was received before timeout.
          *
@@ -177,8 +175,7 @@ namespace control {
             bool set_reference,
             bool reset,
             trajectory_mode_t trajectory_mode,
-            unsigned int poll_period_ms,
-            bool use_mpc=true
+            unsigned int poll_period_ms
         );
 
         bool ComputeReferenceTrajectoryBlocking(
@@ -244,6 +241,9 @@ namespace control {
          */
         rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedPtr client_;
 
+        // Ends pending response callbacks (they capture `this`) on destruction.
+        iii_drone::utils::CallbackLifetime callback_lifetime_;
+
         /**
          * @brief Client callback group
          */
@@ -253,6 +253,20 @@ namespace control {
          * @brief Reference trajectory adapter history
          */
         iii_drone::utils::History<iii_drone::adapters::ReferenceTrajectoryAdapter>::SharedPtr reference_trajectory_adapter_history_;
+
+        /**
+         * @brief Serializes trajectory-generation reset, response publication,
+         * and history-pointer access across the maneuver and client callback
+         * groups.
+         */
+        mutable std::mutex trajectory_state_mutex_;
+
+        /**
+         * @brief Monotonically increasing request generation. Responses from a
+         * reset or superseded request are ignored rather than being written into
+         * the successor maneuver's trajectory history.
+         */
+        std::uint64_t trajectory_request_generation_ = 0;
 
         /**
          * @brief Busy flag
@@ -278,7 +292,8 @@ namespace control {
          * @param future Future
          */
         void serviceResultCallback(
-            const rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture future
+            const rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture future,
+            std::uint64_t request_generation
         );
 
     };

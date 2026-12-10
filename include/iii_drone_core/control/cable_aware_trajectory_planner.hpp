@@ -1,5 +1,11 @@
 #pragma once
 
+#include <string>
+
+#include <iii_drone_core/control/flight_speed_limits.hpp>
+
+#include <string>
+
 #include <memory>
 #include <vector>
 
@@ -34,6 +40,8 @@ namespace control {
 
     private:
         iii_drone::configuration::Configuration::SharedPtr configuration_;
+        // The process's runtime profile, for its PX4 speed caps.
+        std::string runtime_profile_;
         rclcpp_lifecycle::LifecycleNode * node_;
 
         ReferenceTrajectory active_trajectory_;
@@ -68,6 +76,17 @@ namespace control {
         ) const;
 
         bool trajectoryIsSafe(
+            const ReferenceTrajectory & trajectory,
+            const iii_drone::adapters::PowerlineAdapter & powerline,
+            const iii_drone::types::point_t & start,
+            const iii_drone::types::point_t & goal,
+            bool start_requires_terminal_exception,
+            bool goal_requires_terminal_exception
+        ) const;
+
+        // Where a trajectory first breaks the clearance (empty when it does
+        // not): the reference, the point, the line and their distance.
+        std::string describeFirstUnsafeReference(
             const ReferenceTrajectory & trajectory,
             const iii_drone::adapters::PowerlineAdapter & powerline,
             const iii_drone::types::point_t & start,

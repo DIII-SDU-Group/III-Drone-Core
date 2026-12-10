@@ -8,6 +8,7 @@
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
 #include <optional>
+#include <mutex>
 
 #include <iii_drone_configuration/configuration.hpp>
 
@@ -85,9 +86,21 @@ namespace maneuver {
         iii_drone::configuration::Configuration::SharedPtr configuration_;
         iii_drone::control::TrajectoryGeneratorClient::SharedPtr trajectory_generator_client_;
         iii_drone::utils::Atomic<iii_drone::control::Reference> target_reference_;
+        // While the initial plan is computed: the predecessor's terminal rest
+        // command if this maneuver continues from one, else the current state.
+        iii_drone::control::Reference planningHoldReference(const State & state) const;
+
         iii_drone::utils::Atomic<bool> first_iteration_ = true;
         iii_drone::utils::Atomic<bool> waiting_for_initial_plan_ = false;
+        // The predecessor's terminal-hold rest command when this maneuver
+        // continues from it; held while the initial plan is computed so the
+        // command stays continuous with what the vehicle was holding.
+        mutable std::mutex terminal_seed_mutex_;
+        std::optional<iii_drone::control::Reference> terminal_seed_;
         iii_drone::utils::Atomic<bool> has_failed_ = false;
+        mutable std::mutex terminal_hold_mutex_;
+        std::shared_ptr<TerminalTrackingHold> terminal_hold_;
+        std::optional<iii_drone::adapters::PowerlineAdapter> execution_powerline_;
         rclcpp::CallbackGroup::SharedPtr powerline_overview_client_cb_group_;
         rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr get_powerline_overview_client_;
     };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -50,10 +51,38 @@ public:
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
 
+    using ConfigSource = std::function<ManeuverReferenceSafetyConfig()>;
+
     explicit ManeuverReferenceSafetyGuard(ManeuverReferenceSafetyConfig config);
+    /**
+     * The tolerances, jerk bounds and loss timeout are read from the source
+     * at every evaluation, so an operator change applies to the running
+     * stream. They only decide whether a reference is accepted: a change
+     * never moves a reference, and a tightened envelope (or a shorter
+     * timeout the current reference age already exceeds) latches the fault
+     * and begins the bounded stop, as any violation does. A source that
+     * throws or returns an invalid configuration latches the fault too.
+     * The source is read once here and must give a valid configuration.
+     */
+    explicit ManeuverReferenceSafetyGuard(ConfigSource config_source);
 
     void reset();
     ManeuverReferenceSafetyEvaluation observeReference(
+        const Reference & reference,
+        TimePoint received_at = Clock::now()
+    );
+    /**
+     * The first planned reference of a successor generation becomes the new
+     * continuity baseline, but only if it continues the predecessor's
+     * velocity: it is compared with the last accepted fully finite
+     * (planned-flight) reference, still within the delivery deadline, using
+     * the same velocity envelope as within a stream (expected velocity
+     * v + a*dt, tolerance plus jerk*dt^2/2). The absolute speed is not
+     * limited; only a velocity step at the handover latches the fault.
+     * Without such a predecessor (first maneuver, after a hover or a reset)
+     * it is accepted as before.
+     */
+    ManeuverReferenceSafetyEvaluation observeHandoverBaseline(
         const Reference & reference,
         TimePoint received_at = Clock::now()
     );
@@ -67,9 +96,16 @@ private:
         std::string reason
     );
 
+    // The configuration of the current evaluation; false when it is invalid.
+    bool loadConfig(std::string & reason);
+
+    ConfigSource config_source_;
     ManeuverReferenceSafetyConfig config_;
     std::optional<Reference> last_reference_;
     std::optional<TimePoint> last_reference_received_at_;
+    // Last accepted planned-flight reference (all channels finite) and when.
+    std::optional<Reference> last_finite_reference_;
+    std::optional<TimePoint> last_finite_reference_received_at_;
     bool fault_latched_ = false;
 };
 

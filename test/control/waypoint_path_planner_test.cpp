@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <string>
 
 #include <iii_drone_core/control/waypoint_path_planner.hpp>
+#include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
+#include <iii_drone_core/control/terminal_position_tracking_controller.hpp>
 
 using iii_drone::control::Reference;
 using iii_drone::control::WaypointPathConstraints;
@@ -178,4 +183,174 @@ TEST(WaypointPathPlannerTest, RepeatingPrefixReportsOnlyOriginalGoalWaypointIndi
     for (const uint32_t index : plan.prefix.waypoint_indices) {
         EXPECT_LT(index, waypoint_count);
     }
+}
+
+TEST(WaypointPathPlannerTest, ShortStoppedPathPreservesFiniteRestAtBothBoundaries) {
+    const WaypointPathConstraints limits{0.5, 0.5, 0.5, 0.02};
+    const Reference seed(point_t::Zero(), 0.0,
+        iii_drone::types::vector_t::Zero(), 0.0,
+        iii_drone::types::vector_t::Zero(), 0.0);
+    const point_t target(0.07F, 0.0F, 0.0F);
+    const auto plan = WaypointPathPlanner().plan(
+        seed, {{target, 0.0, WaypointTransition::Stop, 0.0, 0.0}},
+        false, 0, limits);
+    ASSERT_GE(plan.prefix.references.size(), 2U);
+    const auto first = plan.sample(0.0).reference;
+    const auto last = plan.sample(plan.prefixDurationS()).reference;
+    EXPECT_LE((first.position() - seed.position()).norm(), 1.0e-6);
+    EXPECT_LE(first.velocity().norm(), 1.0e-6);
+    EXPECT_LE(first.acceleration().norm(), 1.0e-6);
+    EXPECT_LE(std::abs(first.yaw_rate()), 1.0e-6);
+    EXPECT_LE(std::abs(first.yaw_acceleration()), 1.0e-6);
+    EXPECT_LE((last.position() - target).norm(), 1.0e-6);
+    EXPECT_LE(last.velocity().norm(), 1.0e-6);
+    EXPECT_LE(last.acceleration().norm(), 1.0e-6);
+    EXPECT_LE(std::abs(last.yaw_rate()), 1.0e-6);
+    EXPECT_LE(std::abs(last.yaw_acceleration()), 1.0e-6);
+    for (std::size_t index = 1; index < plan.prefix.references.size(); ++index) {
+        const double interval = plan.prefix.times_s[index] - plan.prefix.times_s[index - 1];
+        const double jerk = (
+            (plan.prefix.references[index].acceleration() -
+                plan.prefix.references[index - 1].acceleration()) / interval).norm();
+        EXPECT_LE(jerk, limits.max_jerk_m_s3 + 1.0e-4);
+    }
+
+    iii_drone::control::maneuver::ManeuverReferenceSafetyConfig guard_config;
+    guard_config.max_jerk_m_s3 = limits.max_jerk_m_s3;
+    iii_drone::control::maneuver::ManeuverReferenceSafetyGuard guard(guard_config);
+    using GuardClock = iii_drone::control::maneuver::ManeuverReferenceSafetyGuard::Clock;
+    const auto guard_start = GuardClock::time_point{};
+    const int plan_ticks = static_cast<int>(std::ceil(plan.prefixDurationS() / 0.05));
+    for (int tick = 0; tick <= plan_ticks; ++tick) {
+        const auto sample = plan.sample(std::min(tick * 0.05, plan.prefixDurationS())).reference;
+        const auto decision = guard.observeReference(
+            sample, guard_start + std::chrono::milliseconds(tick * 50));
+        EXPECT_EQ(decision.decision,
+            iii_drone::control::maneuver::ManeuverReferenceSafetyDecision::ACCEPT)
+            << "planned sample " << tick << ": " << decision.reason;
+    }
+    iii_drone::control::TerminalPositionTrackingController hold(last);
+    for (int tick = 1; tick <= 10; ++tick) {
+        const auto emission = rclcpp::Time(
+            1'000'000'000LL + static_cast<int64_t>(tick) * 50'000'000LL, RCL_ROS_TIME);
+        iii_drone::control::Reference held;
+        std::string reason;
+        const iii_drone::control::State biased_stationary(
+            target, iii_drone::types::vector_t(0.24F, 0.0F, 0.0F),
+            0.0, iii_drone::types::vector_t::Zero(), emission);
+        ASSERT_TRUE(hold.Update(biased_stationary, emission, 0, emission, 0.4, held, reason))
+            << reason;
+        const auto decision = guard.observeReference(
+            held, guard_start + std::chrono::milliseconds((plan_ticks + tick) * 50));
+        EXPECT_EQ(decision.decision,
+            iii_drone::control::maneuver::ManeuverReferenceSafetyDecision::ACCEPT)
+            << "terminal hold sample " << tick << ": " << decision.reason;
+    }
+}
+
+TEST(WaypointPathPlannerTest, FinalBlendWithoutSuccessorIsStillAStationaryEndpoint) {
+    const auto plan = WaypointPathPlanner().plan(
+        Reference(point_t(-1.0F, 0.0F, 0.0F), 0.0),
+        {blend(0.0, 0.0, 0.0)}, false, 0, constraints());
+    const auto end = plan.sample(plan.prefixDurationS()).reference;
+    EXPECT_LE(end.position().norm(), 1.0e-6);
+    EXPECT_LE(end.velocity().norm(), 1.0e-6);
+    EXPECT_LE(end.acceleration().norm(), 1.0e-6);
+    EXPECT_LE(std::abs(end.yaw_rate()), 1.0e-6);
+    EXPECT_LE(std::abs(end.yaw_acceleration()), 1.0e-6);
+}
+
+TEST(WaypointPathPlannerTest, FinalYawIsFlownAlongTheLastSegmentWithinTheYawRateLimit) {
+    // Corridor entry: blend through the boundary, turn 90 degrees to the
+    // cable axis along the last 3 m segment and stop at the sensing point.
+    auto limits = constraints();
+    limits.max_yaw_rate_rad_s = 0.5;
+    const double final_yaw = M_PI / 2.0;
+    const auto plan = WaypointPathPlanner().plan(
+        Reference(point_t(-6.0, 0.0, 5.0), 0.0),
+        {
+            blend(0.0, 0.0, 5.0),
+            {point_t(0.0, 3.0, 5.0), final_yaw, WaypointTransition::Stop, 0.0, 0.0},
+        },
+        false,
+        0,
+        limits
+    );
+    ASSERT_FALSE(plan.prefix.references.empty());
+    const auto & end = plan.prefix.references.back();
+    EXPECT_NEAR(end.yaw(), final_yaw, 1.0e-9);
+    EXPECT_LE(end.velocity().norm(), 1.0e-5);
+
+    double max_yaw_rate = 0.0;
+    bool turned_before_last_segment = false;
+    for (std::size_t index = 0; index < plan.prefix.references.size(); ++index) {
+        const auto & reference = plan.prefix.references[index];
+        max_yaw_rate = std::max(max_yaw_rate, std::abs(reference.yaw_rate()));
+        // Before and through the blended boundary corner the transit yaw holds.
+        if (plan.prefix.primitive_indices[index] < 2 && std::abs(reference.yaw()) > 1.0e-6) {
+            turned_before_last_segment = true;
+        }
+    }
+    EXPECT_FALSE(turned_before_last_segment);
+    EXPECT_LE(max_yaw_rate, 0.5 * 1.01 + 1.0e-6);
+    EXPECT_GT(max_yaw_rate, 0.05);
+
+    // The turn begins and ends without a yaw-rate step: the planned yaw rate
+    // is continuous in time across the whole path.
+    for (double t = 0.0; t + 0.05 <= plan.prefixDurationS(); t += 0.05) {
+        const double before = plan.sample(t).reference.yaw_rate();
+        const double after = plan.sample(t + 0.05).reference.yaw_rate();
+        EXPECT_LE(std::abs(after - before), 0.15) << t;
+    }
+}
+
+TEST(WaypointPathPlannerTest, YawRateLimitSlowsOnlyTheTurningSegment) {
+    auto limits = constraints();
+    limits.max_yaw_rate_rad_s = 0.3;
+    const auto straight = WaypointPathPlanner().plan(
+        Reference(point_t(0.0, 0.0, 5.0), 0.0),
+        {{point_t(10.0, 0.0, 5.0), 0.0, WaypointTransition::Stop, 0.0, 0.0}},
+        false, 0, limits);
+    const auto turning = WaypointPathPlanner().plan(
+        Reference(point_t(0.0, 0.0, 5.0), 0.0),
+        {{point_t(10.0, 0.0, 5.0), 1.5, WaypointTransition::Stop, 0.0, 0.0}},
+        false, 0, limits);
+    EXPECT_GT(turning.prefixDurationS(), straight.prefixDurationS());
+    double max_speed = 0.0;
+    for (const auto & reference : straight.prefix.references) {
+        max_speed = std::max(max_speed, static_cast<double>(reference.velocity().norm()));
+    }
+    // A path without a turn still reaches the configured speed.
+    EXPECT_GT(max_speed, 0.9 * limits.nominal_speed_m_s);
+}
+
+TEST(WaypointPathPlannerTest, ClimbAndDescentLimitsSlowOnlyTheVerticalLegs) {
+    auto limits = constraints();
+    limits.nominal_speed_m_s = 2.1;
+    limits.max_acceleration_m_s2 = 1.2;
+    limits.max_up_velocity_m_s = 1.5;
+    limits.max_down_velocity_m_s = 1.0;
+    const auto plan = WaypointPathPlanner().plan(
+        Reference(point_t(0.0, 0.0, 5.0), 0.0),
+        {
+            blend(0.0, 0.0, 12.0),   // climb 7 m
+            blend(15.0, 0.0, 12.0),  // 15 m level
+            {point_t(15.0, 0.0, 4.0), 0.0, WaypointTransition::Stop, 0.0, 0.0},  // descend 8 m
+        },
+        false, 0, limits);
+    double peak_up = 0.0;
+    double peak_down = 0.0;
+    double peak_level = 0.0;
+    for (std::size_t index = 0; index < plan.prefix.references.size(); ++index) {
+        const auto & velocity = plan.prefix.references[index].velocity();
+        peak_up = std::max(peak_up, static_cast<double>(velocity.z()));
+        peak_down = std::max(peak_down, static_cast<double>(-velocity.z()));
+        if (std::abs(velocity.z()) < 1.0e-3) {
+            peak_level = std::max(peak_level, static_cast<double>(velocity.norm()));
+        }
+    }
+    EXPECT_LE(peak_up, 1.5 * 1.01 + 1.0e-6);
+    EXPECT_LE(peak_down, 1.0 * 1.01 + 1.0e-6);
+    EXPECT_GT(peak_up, 1.2);
+    EXPECT_GT(peak_level, 1.8);  // The level leg still flies near 2.1 m/s.
 }

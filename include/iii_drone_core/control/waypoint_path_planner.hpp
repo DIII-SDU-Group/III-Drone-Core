@@ -27,6 +27,14 @@ struct WaypointPathConstraints {
     double max_acceleration_m_s2 = 0.5;
     double max_jerk_m_s3 = 0.5;
     double geometry_sample_spacing_m = 0.03;
+    // Upper bound on the planned yaw rate; non-positive leaves yaw unbounded.
+    // A yaw change along a segment slows the path locally to stay within it.
+    double max_yaw_rate_rad_s = 0.0;
+    // Upper bounds on the climb and descent speed (z up); non-positive leaves
+    // them to the speed limit. A climbing or descending segment is slowed
+    // so its vertical speed stays within them.
+    double max_up_velocity_m_s = 0.0;
+    double max_down_velocity_m_s = 0.0;
 };
 
 struct TimedWaypointPath {

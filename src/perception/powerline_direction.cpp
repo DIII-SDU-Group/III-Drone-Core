@@ -4,7 +4,27 @@
 
 #include "iii_drone_core/perception/powerline_direction.hpp"
 
+#include <cmath>
+
 using namespace iii_drone::perception;
+
+namespace {
+
+constexpr char kCorridorToleranceParameter[] = "/perception/pl_dir_computer/corridor_axis_tolerance_rad";
+
+// Conservative fallback when the configuration view does not carry the
+// tolerance (unit tests with a partial configuration).
+constexpr double kDefaultCorridorToleranceRad = 0.35;
+
+double wrapPi(double angle) {
+    return std::atan2(std::sin(angle), std::cos(angle));
+}
+
+bool quaternionFinite(const iii_drone::types::quaternion_t & quat) {
+    return quat.allFinite() && quat.norm() > 1e-6F;
+}
+
+}  // namespace
 
 /*****************************************************************************/
 // Implementation
@@ -27,8 +47,15 @@ void PowerlineDirection::Reset() {
 
     drone_quat_history_.clear();
     pl_quat_history_.clear();
+    world_pl_yaw_ = 0.0F;
     resetKalmanFilter();
     stamp_.Update();
+
+}
+
+bool PowerlineDirection::HasEstimate() const {
+
+    return !pl_quat_history_.empty();
 
 }
 
@@ -81,22 +108,47 @@ const geometry_msgs::msg::QuaternionStamped PowerlineDirection::ToQuaternionStam
 
 }
 
-void PowerlineDirection::Update(float pl_yaw) {
+PowerlineDirection::UpdateResult PowerlineDirection::Update(float pl_yaw) {
 
     using namespace iii_drone::types;
     using namespace iii_drone::math;
 
     if (drone_quat_history_.empty()) {
 
-        return;
+        return UpdateResult::skipped;
 
     }
 
     quaternion_t drone_quat = drone_quat_history_[0];
 
+    if (!std::isfinite(pl_yaw) || !quaternionFinite(drone_quat)) {
+
+        return UpdateResult::rejected_non_finite;
+
+    }
+
+    // Validate against the corridor axis before anything is retained: a
+    // measurement off the corridor neither initializes nor moves the
+    // estimate, nor the continuity reference (12-08 15-30-16Z: image-vertical
+    // detections 90 degrees off the cable were fused and the direction
+    // wandered by about 90 degrees).
+    const std::optional<double> corridor_yaw = corridor_axis_world_yaw();
+    if (corridor_yaw) {
+        const std::optional<double> measured_world_yaw = lineWorldYaw(pl_yaw, drone_quat);
+        if (!measured_world_yaw) {
+            return UpdateResult::rejected_non_finite;
+        }
+        if (AxisDeviationRad(*measured_world_yaw, *corridor_yaw) > corridorAxisToleranceRad()) {
+            return UpdateResult::rejected_outside_corridor;
+        }
+    }
+
     if (pl_quat_history_.empty()) {
 
         euler_angles_t pl_eul = computePowerlineEulerAngles(pl_yaw, drone_quat);
+        if (!pl_eul.allFinite()) {
+            return UpdateResult::rejected_non_finite;
+        }
         quaternion_t pl_quat = eulToQuat(pl_eul);
 
         pl_quat_history_ = pl_quat;
@@ -105,54 +157,188 @@ void PowerlineDirection::Update(float pl_yaw) {
 
         stamp_.Update();
 
-        return;
+        return UpdateResult::initialized;
 
     }
 
     if (!anyCableInFOV()) {
 
-        return;
+        return UpdateResult::skipped;
 
     }
 
 
     euler_angles_t D_eul_P = computePowerlineEulerAngles(pl_yaw, drone_quat);
+    if (!D_eul_P.allFinite()) {
+        return UpdateResult::rejected_non_finite;
+    }
+
+    const double kf_r = configuration_->GetParameter("/perception/pl_dir_computer/kf_r").as_double();
 
     for (int i = 0; i < 3; i++) {
 
-        float angle = false ? mapAngle2(pl_angle_est_[i].state_est, D_eul_P(i)) : D_eul_P(i);
+        // The innovation is wrapped: a state of +3.13 rad and a measurement
+        // of -3.13 rad are 0.03 rad apart, not 6.26.
+        float y_bar = static_cast<float>(wrapPi(D_eul_P(i) - pl_angle_est_[i].state_est));
+        float s = pl_angle_est_[i].var_est + kf_r;
 
-        // if (!received_angle_) {
+        float k = pl_angle_est_[i].var_est / s;
 
-        //     pl_angle_est_[i].state_est = backmapAngle(angle);
+        pl_angle_est_[i].state_est += k*y_bar;
+        pl_angle_est_[i].var_est *= 1-k;
 
-        //     if (i==2) {
-
-        //         received_angle_ = true;
-
-        //     }
-
-        // } else {
-
-            float y_bar = angle - pl_angle_est_[i].state_est;
-            float s = pl_angle_est_[i].var_est + configuration_->GetParameter("/perception/pl_dir_computer/kf_r").as_double();
-
-            float k = pl_angle_est_[i].var_est / s;
-
-            pl_angle_est_[i].state_est += k*y_bar;
-            pl_angle_est_[i].var_est *= 1-k;
-
-            pl_angle_est_[i].state_est = backmapAngle(pl_angle_est_[i].state_est);
-
-        // }
+        pl_angle_est_[i].state_est = backmapAngle(pl_angle_est_[i].state_est);
 
         D_eul_P(i) = pl_angle_est_[i].state_est;
 
-        pl_quat_history_ = eulToQuat(D_eul_P);
-
     }
 
+    pl_quat_history_ = eulToQuat(D_eul_P);
+
     stamp_.Update();
+
+    return UpdateResult::accepted;
+
+}
+
+void PowerlineDirection::SetCorridorAxis(std::optional<double> corridor_axis_world_yaw) {
+
+    if (corridor_axis_world_yaw && !std::isfinite(*corridor_axis_world_yaw)) {
+        corridor_axis_world_yaw.reset();
+    }
+
+    std::lock_guard<std::mutex> lock(corridor_mutex_);
+    corridor_axis_world_yaw_ = corridor_axis_world_yaw;
+
+}
+
+std::optional<double> PowerlineDirection::corridor_axis_world_yaw() const {
+
+    std::lock_guard<std::mutex> lock(corridor_mutex_);
+    return corridor_axis_world_yaw_;
+
+}
+
+double PowerlineDirection::corridorAxisToleranceRad() const {
+
+    try {
+        if (configuration_ && configuration_->HasParameter(kCorridorToleranceParameter)) {
+            const double tolerance = configuration_->GetParameter(kCorridorToleranceParameter).as_double();
+            if (std::isfinite(tolerance) && tolerance > 0.0) {
+                return tolerance;
+            }
+        }
+    } catch (const std::exception &) {
+        // Not readable: the conservative default applies.
+    }
+
+    return kDefaultCorridorToleranceRad;
+
+}
+
+double PowerlineDirection::AxisDeviationRad(double yaw_a, double yaw_b) {
+
+    double difference = wrapPi(yaw_a - yaw_b);
+    if (difference > M_PI_2) {
+        difference -= M_PI;
+    } else if (difference < -M_PI_2) {
+        difference += M_PI;
+    }
+    return std::fabs(difference);
+
+}
+
+std::optional<double> PowerlineDirection::lineWorldYaw(
+    float pl_yaw,
+    const iii_drone::types::quaternion_t & drone_quat
+) {
+
+    using namespace iii_drone::types;
+    using namespace iii_drone::math;
+
+    if (!std::isfinite(pl_yaw) || !quaternionFinite(drone_quat)) {
+        return std::nullopt;
+    }
+
+    // drone_quat rotates world vectors into the drone frame (the
+    // drone <- world transform); its transpose takes the line direction
+    // from the drone frame to the world frame.
+    const rotation_matrix_t D_R_W = quatToMat(drone_quat);
+    const vector_t D_v = eulToMat(euler_angles_t(0, 0, pl_yaw)) * vector_t(1, 0, 0);
+    const vector_t W_v = D_R_W.transpose() * D_v;
+
+    if (!W_v.allFinite() || std::hypot(W_v(0), W_v(1)) < 1e-3) {
+        return std::nullopt;
+    }
+
+    return std::atan2(W_v(1), W_v(0));
+
+}
+
+std::optional<double> PowerlineDirection::MeasurementWorldYaw(float pl_yaw) const {
+
+    if (drone_quat_history_.empty()) {
+        return std::nullopt;
+    }
+
+    return lineWorldYaw(pl_yaw, drone_quat_history_[0]);
+
+}
+
+std::optional<double> PowerlineDirection::FusedWorldYaw() const {
+
+    using namespace iii_drone::types;
+    using namespace iii_drone::math;
+
+    if (pl_quat_history_.empty() || drone_quat_history_.empty()) {
+        return std::nullopt;
+    }
+
+    const quaternion_t drone_quat = drone_quat_history_[0];
+    const quaternion_t pl_quat = pl_quat_history_[0];
+    if (!quaternionFinite(drone_quat) || !quaternionFinite(pl_quat)) {
+        return std::nullopt;
+    }
+
+    const rotation_matrix_t D_R_W = quatToMat(drone_quat);
+    const vector_t D_v = quatToMat(pl_quat) * vector_t(1, 0, 0);
+    const vector_t W_v = D_R_W.transpose() * D_v;
+
+    if (!W_v.allFinite() || std::hypot(W_v(0), W_v(1)) < 1e-3) {
+        return std::nullopt;
+    }
+
+    return std::atan2(W_v(1), W_v(0));
+
+}
+
+bool PowerlineDirection::FusedDirectionConsistent(double * deviation_rad) const {
+
+    if (pl_quat_history_.empty()) {
+        return true;
+    }
+
+    if (!quaternionFinite(pl_quat_history_[0])) {
+        return false;
+    }
+
+    const std::optional<double> corridor_yaw = corridor_axis_world_yaw();
+    if (!corridor_yaw) {
+        return true;
+    }
+
+    const std::optional<double> fused_yaw = FusedWorldYaw();
+    if (!fused_yaw) {
+        // No attitude yet: nothing to compare.
+        return drone_quat_history_.empty();
+    }
+
+    const double deviation = AxisDeviationRad(*fused_yaw, *corridor_yaw);
+    if (deviation_rad) {
+        *deviation_rad = deviation;
+    }
+
+    return deviation <= corridorAxisToleranceRad();
 
 }
 
@@ -160,6 +346,12 @@ void PowerlineDirection::Predict(const iii_drone::types::quaternion_t & drone_qu
 
     using namespace iii_drone::types;
     using namespace iii_drone::math;
+
+    if (!quaternionFinite(drone_quat)) {
+
+        return;
+
+    }
 
     drone_quat_history_ = drone_quat;
 
@@ -254,8 +446,6 @@ const iii_drone::types::euler_angles_t PowerlineDirection::computePowerlineEuler
     using namespace iii_drone::types;
     using namespace iii_drone::math;
 
-    static float W_pl_yaw_ = 0;
-
     quaternion_t W_Q_D = drone_quat;
 
     rotation_matrix_t W_R_D = quatToMat(W_Q_D);
@@ -272,8 +462,8 @@ const iii_drone::types::euler_angles_t PowerlineDirection::computePowerlineEuler
     );
 
     float pl_angle = atan2(W_v[1], W_v[0]);
-    pl_angle = mapAngle(W_pl_yaw_, pl_angle);
-    W_pl_yaw_ = pl_angle;
+    pl_angle = mapAngle(world_pl_yaw_, pl_angle);
+    world_pl_yaw_ = pl_angle;
 
     euler_angles_t W_pl_eul(0,0,pl_angle);
     W_v = eulToMat(W_pl_eul) * unit_x;
@@ -331,11 +521,11 @@ float PowerlineDirection::mapAngle(
     }
 
     float best_angle = angle_candidates[0];
-    float best_angle_diff = abs(angle_candidates[0]-curr_angle);
+    float best_angle_diff = std::fabs(angle_candidates[0]-curr_angle);
 
     for (int i = 0; i < 5; i++) {
 
-        float diff = abs(angle_candidates[i]-curr_angle);
+        float diff = std::fabs(angle_candidates[i]-curr_angle);
         if (diff < best_angle_diff) {
             best_angle_diff = diff;
             best_angle = angle_candidates[i];
@@ -358,11 +548,11 @@ float PowerlineDirection::mapAngle2(
     angle_candidates[2] = new_angle - M_PI;
 
     float best_angle = angle_candidates[0];
-    float best_angle_diff = abs(angle_candidates[0]-curr_angle);
+    float best_angle_diff = std::fabs(angle_candidates[0]-curr_angle);
 
     for (int i = 0; i < 3; i++) {
 
-        float diff = abs(angle_candidates[i]-curr_angle);
+        float diff = std::fabs(angle_candidates[i]-curr_angle);
         if (diff < best_angle_diff) {
             best_angle_diff = diff;
             best_angle = angle_candidates[i];

@@ -47,6 +47,9 @@ TrajectoryGeneratorClient::TrajectoryGeneratorClient(
 
 TrajectoryGeneratorClient::~TrajectoryGeneratorClient() {
 
+    // A response can still arrive for a request sent before destruction.
+    callback_lifetime_.Close();
+
     RCLCPP_DEBUG(node_->get_logger(), "TrajectoryGeneratorClient::~TrajectoryGeneratorClient(): Destructing.");
 
 }
@@ -58,21 +61,27 @@ void TrajectoryGeneratorClient::Reset(const State & state) {
         "TrajectoryGeneratorClient::Reset(): Resetting trajectory generator client."
     );
 
-    Cancel();
+    Reference reference(state);
 
-    Reference reference(
-        state.position(),
-        state.yaw()
-    );
+    auto history = std::make_shared<History<ReferenceTrajectoryAdapter>>(1);
+    history->Store(ReferenceTrajectoryAdapter(reference));
 
-    reference_trajectory_adapter_history_ = std::make_shared<History<ReferenceTrajectoryAdapter>>(1);
-
-    reference_trajectory_adapter_history_->Store(ReferenceTrajectoryAdapter(reference));
+    std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+    ++trajectory_request_generation_;
+    reference_trajectory_adapter_history_ = std::move(history);
+    last_request_success_ = true;
+    last_error_message_ = std::string();
+    busy_ = false;
+    done_ = false;
 
 }
 
 void TrajectoryGeneratorClient::Cancel() {
 
+    std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+    ++trajectory_request_generation_;
+    last_request_success_ = true;
+    last_error_message_ = std::string();
     busy_ = false;
     done_ = false;
 
@@ -83,11 +92,8 @@ Reference TrajectoryGeneratorClient::ComputeReference(
     const Reference & reference,
     bool set_reference,
     bool reset,
-    trajectory_mode_t trajectory_mode,
-    bool use_mpc
+    trajectory_mode_t trajectory_mode
 ) {
-
-    Reference ref_out;
 
     if (reset) {
 
@@ -95,77 +101,23 @@ Reference TrajectoryGeneratorClient::ComputeReference(
 
     }
 
-    if (use_mpc && configuration_->GetParameter("/control/maneuver_controller/generate_trajectories_asynchronously_with_delay").as_bool()) {
-
-        if (reset) {
-
-            ref_out = GetReferenceTrajectory().references()[0];
-
-        } else {
-
-            if (!done()) {
-                RCLCPP_DEBUG(
-                    node_->get_logger(),
-                    "TrajectoryGeneratorClient::ComputeReference(): Asynchronous trajectory is still pending. Reusing latest reference trajectory."
-                );
-            }
-
-            ReferenceTrajectory latest_trajectory = GetReferenceTrajectory();
-            ref_out = latest_trajectory.references().size() > 1 ?
-                latest_trajectory.references()[1] :
-                latest_trajectory.references()[0];
-
-        }
-
-        if (!busy()) {
-            ComputeReferenceTrajectoryAsync(
-                state,
-                reference,
-                set_reference,
-                reset,
-                trajectory_mode,
-                use_mpc
-            );
-        } else {
-            RCLCPP_DEBUG(
-                node_->get_logger(),
-                "TrajectoryGeneratorClient::ComputeReference(): Previous asynchronous trajectory request is still busy; not submitting a new request."
-            );
-        }
-
+    if (!busy()) {
+        ComputeReferenceTrajectoryBlocking(
+            state,
+            reference,
+            set_reference,
+            reset,
+            trajectory_mode,
+            configuration_->GetParameter("/control/maneuver_controller/generate_trajectories_poll_period_ms").as_int()
+        );
     } else {
-
-        if (!busy()) {
-            ComputeReferenceTrajectoryBlocking(
-                state,
-                reference,
-                set_reference,
-                reset,
-                trajectory_mode,
-                configuration_->GetParameter("/control/maneuver_controller/generate_trajectories_poll_period_ms").as_int(),
-                use_mpc
-            );
-        } else {
-            RCLCPP_WARN(
-                node_->get_logger(),
-                "TrajectoryGeneratorClient::ComputeReference(): Previous blocking trajectory request is still busy; reusing latest reference trajectory."
-            );
-        }
-
-        ref_out = GetReferenceTrajectory().references()[0];
-
+        RCLCPP_WARN(
+            node_->get_logger(),
+            "TrajectoryGeneratorClient::ComputeReference(): Previous blocking trajectory request is still busy; reusing latest reference trajectory."
+        );
     }
 
-    // RCLCPP_DEBUG(
-    //     node_->get_logger(), 
-    //     "TrajectoryGeneratorClient::ComputeReference(): Reference computed: %f, %f, %f, %f.",
-    //     ref_out.position()[0],
-    //     ref_out.position()[1],
-    //     ref_out.position()[2],
-    //     ref_out.yaw()
-    // );
-
-    return ref_out;
+    return GetReferenceTrajectory().references()[0];
 
 }
 
@@ -178,8 +130,15 @@ Reference TrajectoryGeneratorClient::ComputeReference(
 ) {
 
     if (reset) {
-        reference_trajectory_adapter_history_ = std::make_shared<History<ReferenceTrajectoryAdapter>>(1);
-        reference_trajectory_adapter_history_->Store(ReferenceTrajectoryAdapter(start_reference));
+        auto history = std::make_shared<History<ReferenceTrajectoryAdapter>>(1);
+        history->Store(ReferenceTrajectoryAdapter(start_reference));
+        std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+        ++trajectory_request_generation_;
+        reference_trajectory_adapter_history_ = std::move(history);
+        last_request_success_ = true;
+        last_error_message_ = std::string();
+        busy_ = false;
+        done_ = false;
     }
 
     if (!busy()) {
@@ -211,27 +170,28 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     const Reference & reference,
     bool set_reference,
     bool reset,
-    trajectory_mode_t trajectory_mode,
-    bool use_mpc
+    trajectory_mode_t trajectory_mode
 ) {
 
-    if (busy()) {
+    std::uint64_t request_generation;
+    {
+        std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+        if (busy_) {
 
-        std::string error_message = "TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(): Trajectory generator is busy.";
+            std::string error_message = "TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(): Trajectory generator is busy.";
 
-        RCLCPP_ERROR(node_->get_logger(), error_message.c_str());
+            RCLCPP_ERROR(node_->get_logger(), error_message.c_str());
 
-        throw std::runtime_error(error_message);
+            throw std::runtime_error(error_message);
 
+        }
+
+        busy_ = true;
+        done_ = false;
+        last_request_success_ = true;
+        last_error_message_ = "";
+        request_generation = ++trajectory_request_generation_;
     }
-
-    // Set busy flag
-    busy_ = true;
-
-    // Set done flag
-    done_ = false;
-    last_request_success_ = true;
-    last_error_message_ = "";
 
     // Create request
     auto request = std::make_shared<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Request>();
@@ -247,19 +207,24 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
 
     request->trajectory_mode.mode = trajectory_mode;
 
-    request->use_mpc = use_mpc;
-
     // Send request
     auto future = client_->async_send_request(
         request,
-        std::bind(
-            &TrajectoryGeneratorClient::serviceResultCallback,
-            this, 
-            std::placeholders::_1
-        )
+        [this, request_generation, lifetime = callback_lifetime_.token()](
+            rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture response_future
+        ) {
+            const auto alive = lifetime.Enter();
+            if (!alive.owns_lock()) return;
+            serviceResultCallback(response_future, request_generation);
+        }
     );
 
-    future_ = future.future;
+    {
+        std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+        if (request_generation == trajectory_request_generation_) {
+            future_ = future.future;
+        }
+    }
 
 }
 
@@ -271,7 +236,10 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     trajectory_mode_t trajectory_mode
 ) {
 
-    if (busy()) {
+    std::uint64_t request_generation;
+    {
+        std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+        if (busy_) {
 
         std::string error_message = "TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(): Trajectory generator is busy.";
 
@@ -279,12 +247,14 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
 
         throw std::runtime_error(error_message);
 
-    }
+        }
 
-    busy_ = true;
-    done_ = false;
-    last_request_success_ = true;
-    last_error_message_ = "";
+        busy_ = true;
+        done_ = false;
+        last_request_success_ = true;
+        last_error_message_ = "";
+        request_generation = ++trajectory_request_generation_;
+    }
 
     auto request = std::make_shared<iii_drone_interfaces::srv::ComputeReferenceTrajectory::Request>();
 
@@ -302,18 +272,24 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     request->set_reference = set_reference;
     request->reset = reset;
     request->trajectory_mode.mode = trajectory_mode;
-    request->use_mpc = false;
 
     auto future = client_->async_send_request(
         request,
-        std::bind(
-            &TrajectoryGeneratorClient::serviceResultCallback,
-            this,
-            std::placeholders::_1
-        )
+        [this, request_generation, lifetime = callback_lifetime_.token()](
+            rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture response_future
+        ) {
+            const auto alive = lifetime.Enter();
+            if (!alive.owns_lock()) return;
+            serviceResultCallback(response_future, request_generation);
+        }
     );
 
-    future_ = future.future;
+    {
+        std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+        if (request_generation == trajectory_request_generation_) {
+            future_ = future.future;
+        }
+    }
 
 }
 
@@ -323,8 +299,7 @@ bool TrajectoryGeneratorClient::ComputeReferenceTrajectoryBlocking(
     bool set_reference,
     bool reset,
     trajectory_mode_t trajectory_mode,
-    unsigned int poll_period_ms,
-    bool use_mpc
+    unsigned int poll_period_ms
 ) {
 
     ComputeReferenceTrajectoryAsync(
@@ -332,8 +307,7 @@ bool TrajectoryGeneratorClient::ComputeReferenceTrajectoryBlocking(
         reference, 
         set_reference, 
         reset, 
-        trajectory_mode,
-        use_mpc
+        trajectory_mode
     );
 
     rclcpp::Time wait_start_time = node_->now();
@@ -411,7 +385,15 @@ bool TrajectoryGeneratorClient::ComputeReferenceTrajectoryBlocking(
 
 ReferenceTrajectory TrajectoryGeneratorClient::GetReferenceTrajectory() const {
 
-    ReferenceTrajectory ref_traj = (*reference_trajectory_adapter_history_)[0].reference_trajectory();
+    History<ReferenceTrajectoryAdapter>::SharedPtr history;
+    {
+        std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+        history = reference_trajectory_adapter_history_;
+    }
+    if (!history || history->empty()) {
+        throw std::runtime_error("TrajectoryGeneratorClient::GetReferenceTrajectory(): no trajectory is available");
+    }
+    ReferenceTrajectory ref_traj = (*history)[0].reference_trajectory();
 
     return ref_traj;
 
@@ -441,8 +423,10 @@ std::string TrajectoryGeneratorClient::lastErrorMessage() const {
 
 }
 
+// log: per-request (one trajectory request)
 void TrajectoryGeneratorClient::serviceResultCallback(
-    rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture future
+    rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture future,
+    std::uint64_t request_generation
 ) {
 
     // Get response
@@ -459,19 +443,33 @@ void TrajectoryGeneratorClient::serviceResultCallback(
 
     }
 
-    last_request_success_ = response->success;
-    last_error_message_ = response->error_message;
+    std::lock_guard<std::mutex> lock(trajectory_state_mutex_);
+    if (request_generation != trajectory_request_generation_) {
+        RCLCPP_DEBUG(
+            node_->get_logger(),
+            "TrajectoryGeneratorClient::serviceResultCallback(): Ignoring superseded trajectory response generation %lu (active %lu).",
+            static_cast<unsigned long>(request_generation),
+            static_cast<unsigned long>(trajectory_request_generation_)
+        );
+        return;
+    }
 
-    // Create reference trajectory adapter
-    ReferenceTrajectoryAdapter reference_trajectory_adapter(response->reference_trajectory);
+    const bool has_references = !response->reference_trajectory.references.empty();
+    const bool response_success = response->success && has_references;
+    last_request_success_ = response_success;
+    last_error_message_ = response->success && !has_references ?
+        "TrajectoryGeneratorClient::serviceResultCallback(): Successful response contained no references." :
+        (!response_success && response->error_message.empty() ?
+            "TrajectoryGeneratorClient::serviceResultCallback(): Trajectory generation failed." :
+            response->error_message);
+    if (response_success) {
+        // A failed or empty replan must not overwrite this generation's last
+        // usable trajectory.
+        ReferenceTrajectoryAdapter reference_trajectory_adapter(response->reference_trajectory);
+        reference_trajectory_adapter_history_->Store(reference_trajectory_adapter);
+    }
 
-    // Add reference trajectory adapter to history
-    reference_trajectory_adapter_history_->Store(reference_trajectory_adapter);
-
-    // Set busy flag
     busy_ = false;
-
-    // Set done flag
     done_ = true;
 
 }

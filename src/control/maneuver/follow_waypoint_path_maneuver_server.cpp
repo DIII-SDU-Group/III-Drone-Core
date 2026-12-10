@@ -12,6 +12,8 @@
 #include <iii_drone_core/adapters/reference_trajectory_adapter.hpp>
 #include <iii_drone_core/adapters/state_adapter.hpp>
 #include <iii_drone_core/adapters/target_adapter.hpp>
+#include <iii_drone_core/control/flight_speed_limits.hpp>
+#include <iii_drone_core/control/maneuver/fly_to_position_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/hover_maneuver_server.hpp>
 #include <iii_drone_core/utils/math.hpp>
 
@@ -35,6 +37,43 @@ double shortestYawError(double current_yaw, double target_yaw) {
 
 }  // namespace
 
+void WaypointPathTerminalStopProof::reset() {
+    settled_since_.reset();
+    yaw_rate_.reset();
+    last_speed_m_s_ = 0.0;
+}
+
+bool WaypointPathTerminalStopProof::observe(
+    bool path_finished_and_at_target,
+    const State & measured_state,
+    const ControlledCancellationConfig & config,
+    Clock::time_point now
+) {
+    const auto velocity = measured_state.velocity();
+    const auto angular_velocity = measured_state.angular_velocity();
+    const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
+    if (!path_finished_and_at_target ||
+        !velocity.allFinite() ||
+        !angular_velocity.allFinite() ||
+        !yaw_rate_.add(now_s, angular_velocity(2))) {
+        reset();
+        return false;
+    }
+    last_speed_m_s_ = velocity.norm();
+    // The yaw rate is judged by its windowed mean: the EKF yaw rate of a
+    // settled hover exceeds the threshold in single samples (field
+    // 2026-12-08: 17-25 % above 0.08 rad/s), which restarted every dwell.
+    if (velocity.norm() > config.velocity_threshold_m_s ||
+        std::abs(yaw_rate_.mean()) > config.yaw_rate_threshold_rad_s) {
+        settled_since_.reset();
+        return false;
+    }
+    if (!settled_since_.has_value()) {
+        settled_since_ = now;
+    }
+    return std::chrono::duration<double>(now - *settled_since_).count() >= config.settle_time_s;
+}
+
 FollowWaypointPathManeuverServer::FollowWaypointPathManeuverServer(
     rclcpp_lifecycle::LifecycleNode * node,
     CombinedDroneAwarenessHandler::SharedPtr awareness_handler,
@@ -49,8 +88,38 @@ FollowWaypointPathManeuverServer::FollowWaypointPathManeuverServer(
         wait_for_execute_poll_ms,
         evaluate_done_poll_ms
     ),
-    configuration_(configuration) {
+    configuration_(configuration),
+    runtime_profile_(ProcessRuntimeProfile()) {
     createServer<FollowWaypointPath>();
+}
+
+void FollowWaypointPathManeuverServer::RegisterAppliedRestReferenceCallback(
+    std::function<bool(const std::string &, const Reference &)> callback
+) {
+    applied_rest_reference_ = std::move(callback);
+}
+
+std::shared_ptr<TerminalTrackingHold> FollowWaypointPathManeuverServer::createTerminalHold(
+    const Reference & nominal, const std::string & request_identity, bool quiescent
+) {
+    // The hold (and the Hover that adopts it) reads the arrival tolerance at
+    // every evaluation.
+    const auto configuration = configuration_;
+    auto hold = std::make_shared<TerminalTrackingHold>(
+        nominal, awareness_handler(), node()->get_clock(),
+        TerminalTrackingHold::Clearance{}, TerminalTrackingHold::ParameterSource{},
+        [configuration] {
+            return configuration->GetParameter(
+                "/control/maneuver_controller/reached_position_euclidean_distance_threshold"
+            ).as_double();
+        });
+    if (quiescent && !hold->RequestQuiescence()) {
+        throw std::runtime_error("waypoint terminal hold could not be frozen at its rest endpoint");
+    }
+    auto hover = std::static_pointer_cast<HoverManeuverServer>(
+        registered_maneuvers().at(MANEUVER_TYPE_HOVER));
+    hover->AdoptTerminalHold(hold, request_identity);
+    return hold;
 }
 
 bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
@@ -58,11 +127,28 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
     const CombinedDroneAwarenessAdapter & awareness
 ) const {
     if (maneuver.maneuver_type() != MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH) {
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH");
         return false;
     }
     if (!isFlightCapable(awareness) || !awareness.offboard()) {
         RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath: drone is not ready for position flight");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed, flying with a valid position and under offboard control");
         return false;
+    }
+    {
+        // A path plans from rest (or from a retained terminal hold): it cannot
+        // continue a blended FlyToPosition in motion without a velocity step.
+        const auto maneuvers = registered_maneuvers();
+        const auto fly_to_position = maneuvers.find(MANEUVER_TYPE_FLY_TO_POSITION);
+        if (fly_to_position != maneuvers.end() && fly_to_position->second &&
+            std::static_pointer_cast<FlyToPositionManeuverServer>(
+                fly_to_position->second)->HasPendingBlendHandover()) {
+            RCLCPP_WARN(node()->get_logger(),
+                "FollowWaypointPath: refusing to take over a blended FlyToPosition in motion");
+            iii_drone::control::maneuver::NoteGoalRejectionReason(
+                "a blended FlyToPosition (blend_to_next) can only hand over to another FlyToPosition");
+            return false;
+        }
     }
     return validateManeuverParameters(
         follow_waypoint_path_maneuver_params_t(maneuver.maneuver_params())
@@ -94,13 +180,22 @@ maneuver_type_t FollowWaypointPathManeuverServer::maneuver_type() const {
 }
 
 void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
+    {
+        std::lock_guard<std::mutex> lock(plan_mutex_);
+        terminal_stop_proof_.reset();
+        cancellation_motion_proof_.reset();
+        terminal_hold_.reset();
+        cancellation_proof_started_.reset();
+        cancellation_proof_failed_ = false;
+    }
     const auto params = follow_waypoint_path_maneuver_params_t(maneuver.maneuver_params());
     const State state = awareness_handler()->GetState();
+    const auto terminal_seed = consumeTerminalStartReference(maneuver.requestIdentity());
     try {
         const auto waypoints = transformWaypoints(params);
-        const auto constraints = resolveConstraints(params);
+        const auto constraints = resolveConstraints();
         WaypointPathPlan new_plan = planner_.plan(
-            Reference(state),
+            terminal_seed.value_or(Reference(state)),
             waypoints,
             params.repeat,
             params.repeat_from_index,
@@ -109,7 +204,6 @@ void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
         std::lock_guard<std::mutex> lock(plan_mutex_);
         plan_ = std::move(new_plan);
         active_waypoints_ = waypoints;
-        active_constraints_ = constraints;
         active_repeat_ = params.repeat;
         active_repeat_from_index_ = params.repeat_from_index;
         active_sample_ = plan_.sample(0.0);
@@ -138,11 +232,62 @@ FollowWaypointPathManeuverServer::controlledCancellationConfig() const {
     return controlledCancellationConfigFrom(configuration_);
 }
 
+bool FollowWaypointPathManeuverServer::controlledCancellationFailure() const {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    return cancellation_proof_failed_;
+}
+
+bool FollowWaypointPathManeuverServer::controlledCancellationComplete(
+    const ControlledCancellationConfig & config
+) {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    if (!controlledCancellationProfileComplete()) {
+        cancellation_motion_proof_.reset();
+        return false;
+    }
+    if (!cancellation_proof_started_) {
+        cancellation_proof_started_ = std::chrono::steady_clock::now();
+    }
+    const auto rest = controlledCancellationFinalReference();
+    const auto owner = current_maneuver().Load().requestIdentity();
+    const bool exact_applied_rest = rest && applied_rest_reference_ &&
+        applied_rest_reference_(owner, *rest);
+    const auto measured = awareness_handler()->GetMeasuredOdometry();
+    const bool proved = exact_applied_rest && measured &&
+        cancellation_motion_proof_.observe(true, *measured, config, node()->now());
+    if (proved) {
+        try {
+            terminal_hold_ = createTerminalHold(*rest, owner, true);
+            RCLCPP_INFO(node()->get_logger(),
+                "FollowWaypointPath cancellation retained finite rest after estimated-motion proof");
+            return true;
+        } catch (const std::exception & error) {
+            RCLCPP_ERROR(node()->get_logger(),
+                "FollowWaypointPath cancellation could not retain its rest command: %s", error.what());
+            cancellation_proof_failed_ = true;
+            return false;
+        }
+    }
+    if (!exact_applied_rest || !measured) cancellation_motion_proof_.reset();
+    if (std::chrono::steady_clock::now() - *cancellation_proof_started_ >
+        std::chrono::seconds(10)) {
+        cancellation_proof_failed_ = true;
+        RCLCPP_ERROR(node()->get_logger(),
+            "FollowWaypointPath cancellation could not prove a current applied rest command and estimated stop");
+    }
+    return false;
+}
+
 bool FollowWaypointPathManeuverServer::rebaseExecution(
     const State & stopped_state,
     std::string & reason
 ) {
     std::lock_guard<std::mutex> lock(plan_mutex_);
+    terminal_stop_proof_.reset();
+    cancellation_motion_proof_.reset();
+    terminal_hold_.reset();
+    cancellation_proof_started_.reset();
+    cancellation_proof_failed_ = false;
     if (active_waypoints_.empty()) {
         reason = "waypoint path has no remaining objective";
         return false;
@@ -176,7 +321,9 @@ bool FollowWaypointPathManeuverServer::rebaseExecution(
 
     try {
         plan_ = planner_.plan(
-            Reference(stopped_state), remaining, repeat, repeat_from, active_constraints_
+            Reference(stopped_state), remaining, repeat, repeat_from,
+            // The limits as configured now (read at use, not kept per goal).
+            resolveConstraints()
         );
         active_waypoints_ = std::move(remaining);
         active_repeat_ = repeat;
@@ -197,33 +344,143 @@ Reference FollowWaypointPathManeuverServer::computeReference(const State & state
     if (has_failed_ || plan_.prefix.empty()) {
         return Reference(state);
     }
+    if (terminal_hold_) return terminal_hold_->GetReference();
     const double elapsed_s = (node()->now() - execution_start_time_).seconds();
     active_sample_ = plan_.sample(elapsed_s);
+    if (!active_repeat_ && elapsed_s >= plan_.prefixDurationS() &&
+        !plan_.prefix.references.empty()) {
+        const Reference nominal = plan_.prefix.references.back();
+        if (nominal.position().allFinite() && nominal.velocity().allFinite() &&
+            nominal.acceleration().allFinite() &&
+            nominal.velocity().norm() <= 1.0e-5 &&
+            nominal.acceleration().norm() <= 1.0e-5 &&
+            std::isfinite(nominal.yaw_rate()) && std::abs(nominal.yaw_rate()) <= 1.0e-5 &&
+            std::isfinite(nominal.yaw_acceleration()) &&
+            std::abs(nominal.yaw_acceleration()) <= 1.0e-5) {
+            try {
+                terminal_hold_ = createTerminalHold(
+                    nominal, current_maneuver().Load().requestIdentity(), false);
+                RCLCPP_INFO(node()->get_logger(),  // log: once-per-goal (terminal tracking starts once)
+                    "FollowWaypointPath terminal tracking started: nominal error %.3f m, correction authority 0.4 m",
+                    (state.position() - nominal.position()).norm());
+                return terminal_hold_->GetReference();
+            } catch (const std::exception & error) {
+                has_failed_ = true;
+                RCLCPP_ERROR(node()->get_logger(),  // log: once-per-goal (the maneuver fails)
+                    "FollowWaypointPath terminal tracking failed to start: %s", error.what());
+            }
+        }
+    }
     return active_sample_.reference.CopyWithNewStamp(node()->now());
+}
+
+bool FollowWaypointPathManeuverServer::terminalBlocked(
+    const char * reason, double position_error, double yaw_error
+) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!terminal_blocked_since_) {
+        terminal_blocked_since_ = now;
+    }
+    const double blocked_s = std::chrono::duration<double>(now - *terminal_blocked_since_).count();
+    // Field 2026-12-08: spline holds of 10-15 s inside the arrival thresholds
+    // logged nothing before 30 s. Name the blocking check once the terminal
+    // phase has lasted 1 s, at most once per second.
+    if (blocked_s >= 1.0 && now - terminal_block_logged_at_ >= std::chrono::seconds(1)) {
+        terminal_block_logged_at_ = now;
+        const State state = awareness_handler()->GetState();
+        RCLCPP_INFO(node()->get_logger(),
+            "FollowWaypointPath terminal phase blocked for %.1f s: %s "
+            "(position error %.3f m, yaw error %.3f rad, speed %.3f m/s, "
+            "yaw rate %.3f rad/s, filtered yaw rate %.3f rad/s, hold phase %d)",
+            blocked_s, reason, position_error, yaw_error,
+            static_cast<double>(state.velocity().norm()),
+            static_cast<double>(state.angular_velocity()(2)),
+            terminal_stop_proof_.filteredYawRateRadS(),
+            terminal_hold_ ? static_cast<int>(terminal_hold_->phase()) : -1);
+    }
+    return false;
 }
 
 bool FollowWaypointPathManeuverServer::hasSucceeded(Maneuver & maneuver) {
     const auto params = follow_waypoint_path_maneuver_params_t(maneuver.maneuver_params());
-    if (params.repeat || has_failed_) {
+    if (params.repeat) {
         return false;
     }
     std::lock_guard<std::mutex> lock(plan_mutex_);
-    if ((node()->now() - execution_start_time_).seconds() < plan_.prefixDurationS()) {
+    if (has_failed_ || plan_.prefix.references.empty()) {
+        terminal_stop_proof_.reset();
+        terminal_blocked_since_.reset();
+        return false;
+    }
+    const double elapsed_s = (node()->now() - execution_start_time_).seconds();
+    if (elapsed_s < plan_.prefixDurationS()) {
+        terminal_stop_proof_.reset();
+        terminal_blocked_since_.reset();
         return false;
     }
     const State state = awareness_handler()->GetState();
     const Reference target = plan_.prefix.references.back();
-    return
-        (state.position() - target.position()).norm() < configuration_->GetParameter(
+    const double position_error = (state.position() - target.position()).norm();
+    const double yaw_error = std::abs(shortestYawError(state.yaw(), target.yaw()));
+    if (!terminal_hold_ && target.velocity().allFinite() &&
+        target.acceleration().allFinite() &&
+        target.velocity().norm() <= 1.0e-5 &&
+        target.acceleration().norm() <= 1.0e-5) {
+        // computeReference starts the terminal hold at the stationary end.
+        terminal_stop_proof_.reset();
+        return terminalBlocked("terminal hold not started", position_error, yaw_error);
+    }
+    if (terminal_hold_ && terminal_hold_->phase() != TerminalTrackingHold::Phase::Tracking) {
+        terminal_stop_proof_.reset();
+        return terminalBlocked("terminal hold not tracking", position_error, yaw_error);
+    }
+    // The same completion as FlyToPosition: the planned path has been
+    // streamed to its end, the terminal hold tracks it, and the vehicle is
+    // within the arrival thresholds. A short settle (speed, and the
+    // windowed-mean yaw rate, under the controlled-stop thresholds for the
+    // settle time) replaces the former rest handshake and one-second
+    // measured-position proof, whose instantaneous yaw-rate gate restarted on
+    // single noisy EKF samples (field 2026-12-08: 10-15 s holds).
+    const bool terminal_pose_reached =
+        position_error < configuration_->GetParameter(
             "/control/maneuver_controller/reached_position_euclidean_distance_threshold"
         ).as_double() &&
-        std::abs(shortestYawError(state.yaw(), target.yaw())) < configuration_->GetParameter(
+        yaw_error < configuration_->GetParameter(
             "/control/maneuver_controller/reached_yaw_error_threshold"
         ).as_double();
+    if (!terminal_pose_reached) {
+        terminal_stop_proof_.reset();
+        return terminalBlocked("terminal pose not reached", position_error, yaw_error);
+    }
+    if (!terminal_stop_proof_.observe(
+            true, state, controlledCancellationConfigFrom(configuration_),
+            WaypointPathTerminalStopProof::Clock::now())) {
+        return terminalBlocked(
+            "settling (speed or filtered yaw rate above the controlled-stop thresholds)",
+            position_error, yaw_error);
+    }
+    RCLCPP_INFO(node()->get_logger(),
+        "FollowWaypointPath completed %.2f s after the planned end "
+        "(position error %.3f m, yaw error %.3f rad, filtered yaw rate %.3f rad/s)",
+        elapsed_s - plan_.prefixDurationS(), position_error, yaw_error,
+        terminal_stop_proof_.filteredYawRateRadS());
+    terminal_blocked_since_.reset();
+    return true;
 }
 
 bool FollowWaypointPathManeuverServer::hasFailed(Maneuver &) {
     const auto awareness = awareness_handler()->adapter();
+    {
+        std::lock_guard<std::mutex> lock(plan_mutex_);
+        if (terminal_hold_ &&
+            (terminal_hold_->phase() == TerminalTrackingHold::Phase::Degraded ||
+             terminal_hold_->phase() == TerminalTrackingHold::Phase::Unrecoverable)) {
+            RCLCPP_ERROR(node()->get_logger(),
+                "FollowWaypointPath terminal tracking failed: %s",
+                terminal_hold_->failureReason().c_str());
+            return true;
+        }
+    }
     return
         has_failed_ ||
         !isFlightCapable(awareness) ||
@@ -284,7 +541,7 @@ void FollowWaypointPathManeuverServer::publishResultAndFinalize(
     }
 }
 
-void FollowWaypointPathManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver &) {
+void FollowWaypointPathManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver & maneuver) {
     const auto hover = std::static_pointer_cast<HoverManeuverServer>(
         registered_maneuvers().at(MANEUVER_TYPE_HOVER)
     );
@@ -293,7 +550,13 @@ void FollowWaypointPathManeuverServer::registerReferenceCallbackOnSuccess(const 
         std::lock_guard<std::mutex> lock(plan_mutex_);
         final_reference = active_sample_.reference;
     }
-    hover->Update(final_reference);
+    std::shared_ptr<TerminalTrackingHold> hold;
+    {
+        std::lock_guard<std::mutex> lock(plan_mutex_);
+        hold = terminal_hold_;
+    }
+    if (hold) hover->AdoptTerminalHold(hold, maneuver.requestIdentity());
+    else hover->Update(final_reference);
     registerCallback(std::bind(&HoverManeuverServer::GetReference, hover, std::placeholders::_1));
 }
 
@@ -302,6 +565,11 @@ bool FollowWaypointPathManeuverServer::validateManeuverParameters(
 ) const {
     if (params.waypoints.empty()) {
         RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath requires at least one waypoint");
+        return false;
+    }
+    if (params.use_final_yaw && (params.repeat || !std::isfinite(params.final_yaw))) {
+        RCLCPP_WARN(node()->get_logger(),
+            "FollowWaypointPath final yaw requires a finite yaw and a non-repeating path");
         return false;
     }
     if (params.repeat && (
@@ -330,7 +598,7 @@ bool FollowWaypointPathManeuverServer::validateManeuverParameters(
             RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath repeat seam must be blended");
             return false;
         }
-        (void)resolveConstraints(params);
+        (void)resolveConstraints();
     } catch (const std::exception & error) {
         RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath parameters invalid: %s", error.what());
         return false;
@@ -382,32 +650,51 @@ std::vector<WaypointPathWaypoint> FollowWaypointPathManeuverServer::transformWay
             waypoint.speed_limit_m_s,
         });
     }
+    if (params.use_final_yaw && !result.empty()) {
+        // The final heading is flown along the last segment (the planner
+        // turns with zero yaw rate at both of its ends), not as a separate
+        // turn at the endpoint.
+        geometry_msgs::msg::QuaternionStamped orientation;
+        orientation.header.frame_id = params.frame_id;
+        orientation.header.stamp = node()->now();
+        orientation.quaternion = quaternionMsgFromQuaternion(
+            eulToQuat(euler_angles_t(0.0, 0.0, params.final_yaw))
+        );
+        const auto transformed = params.frame_id == world_frame
+            ? orientation
+            : awareness_handler()->tf_buffer()->transform(orientation, world_frame);
+        result.back().yaw = quatToEul(quaternionFromQuaternionMsg(transformed.quaternion))(2);
+    }
     return result;
 }
 
-WaypointPathConstraints FollowWaypointPathManeuverServer::resolveConstraints(
-    const follow_waypoint_path_maneuver_params_t & params
-) const {
+WaypointPathConstraints FollowWaypointPathManeuverServer::resolveConstraints() const {
+    // Every path flies at the configured trajectory interpolation limits, the
+    // same ones FlyToPosition uses; a goal cannot override them.
+    // Speed, climb and descent stay below the runtime profile's PX4 limits.
+    const FlightSpeedLimits speed_limits =
+        ConfiguredFlightSpeedLimits(*configuration_, runtime_profile_);
     WaypointPathConstraints result;
-    result.nominal_speed_m_s = params.nominal_speed_m_s > 0.0F
-        ? params.nominal_speed_m_s
-        : configuration_->GetParameter(
-            "/control/trajectory_interpolator/interpolation_max_velocity_m_s"
-        ).as_double();
-    result.max_acceleration_m_s2 = params.max_acceleration_m_s2 > 0.0F
-        ? params.max_acceleration_m_s2
-        : configuration_->GetParameter(
-            "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2"
-        ).as_double();
-    result.max_jerk_m_s3 = params.max_jerk_m_s3 > 0.0F
-        ? params.max_jerk_m_s3
-        : configuration_->GetParameter(
-            "/control/trajectory_interpolator/interpolation_max_jerk_m_s3"
-        ).as_double();
+    result.nominal_speed_m_s = speed_limits.max_speed_m_s;
+    result.max_up_velocity_m_s = speed_limits.max_up_m_s;
+    result.max_down_velocity_m_s = speed_limits.max_down_m_s;
+    result.max_acceleration_m_s2 = configuration_->GetParameter(
+        "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2"
+    ).as_double();
+    result.max_jerk_m_s3 = configuration_->GetParameter(
+        "/control/trajectory_interpolator/interpolation_max_jerk_m_s3"
+    ).as_double();
+    result.max_yaw_rate_rad_s = configuration_->GetParameter(
+        "/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s"
+    ).as_double();
     if (
         result.nominal_speed_m_s <= 0.0 ||
         result.max_acceleration_m_s2 <= 0.0 ||
-        result.max_jerk_m_s3 <= 0.0
+        result.max_jerk_m_s3 <= 0.0 ||
+        result.max_yaw_rate_rad_s <= 0.0 ||
+        !(result.max_up_velocity_m_s > 0.0) || !(result.max_down_velocity_m_s > 0.0) ||
+        !std::isfinite(result.nominal_speed_m_s) ||
+        !std::isfinite(result.max_up_velocity_m_s) || !std::isfinite(result.max_down_velocity_m_s)
     ) {
         throw std::invalid_argument("path dynamics limits must be positive");
     }

@@ -13,7 +13,10 @@
 /*****************************************************************************/
 // Std:
 
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 /*****************************************************************************/
 // III-Drone-Configuration:
@@ -38,6 +41,7 @@
 #include <iii_drone_core/control/maneuver/maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/maneuver.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_types.hpp>
+#include <iii_drone_core/control/maneuver/cable_push_profile.hpp>
 
 /*****************************************************************************/
 // III-Drone-Interfaces:
@@ -114,7 +118,8 @@ namespace maneuver {
         void RegisterOnFailCallback(std::function<void()> on_fail_callback);
 
         /**
-         * @brief Updates the hover on cable reference.
+         * @brief Updates the hover on cable reference. The vertical axis
+         * becomes a velocity setpoint again, ending any push.
          * 
          * @param target_cable_id The target cable id.
          * @param target_z_velocity The target z velocity.
@@ -129,7 +134,23 @@ namespace maneuver {
         );
 
         /**
+         * @brief Updates the hover on cable reference without a goal (after a
+         * cable landing): the z velocity and yaw rate are the configured
+         * defaults (/control/maneuver_controller/hover_on_cable_default_*),
+         * read at every reference so an operator change applies to the
+         * running hover. Ends any push.
+         *
+         * @param target_cable_id The target cable id.
+         *
+         * @return bool Whether the update was successful (false, as for
+         * Update(), when the default z velocity is negative now).
+         */
+        bool UpdateWithDefaultRates(int target_cable_id);
+
+        /**
          * @brief Gets the hover on cable reference. Will call the on fail callback if the drone is not on the cable.
+         * During a push the vertical axis is an upward acceleration and its
+         * velocity is NaN.
          * 
          * @param state The current state, is not used.
          * 
@@ -241,6 +262,21 @@ namespace maneuver {
         double target_yaw_rate_;
 
         /**
+         * @brief Whether the rates are the configured defaults, read at use,
+         * instead of a goal's target_z_velocity_ and target_yaw_rate_.
+         */
+        std::atomic<bool> use_default_rates_{false};
+
+        /**
+         * @brief The z velocity and yaw rate of the reference now: the goal's,
+         * or the configured defaults read now. A default that is not finite
+         * (or a negative z velocity) gives 0.0, a zero-rate hold.
+         */
+        void currentRates(double & z_velocity, double & yaw_rate) const;
+
+        bool updateTarget(int target_cable_id);
+
+        /**
          * @brief Validates that the drone is on the cable.
          * 
          * @param drone_awareness The drone awareness.
@@ -266,6 +302,43 @@ namespace maneuver {
          * @brief The start time of the hover maneuver.
          */
         iii_drone::utils::Atomic<rclcpp::Time> hover_start_time_;
+
+        /**
+         * @brief What PX4 reports about the push: airborne and commanding
+         * thrust, not, or unknown (stale samples).
+         */
+        CablePushProfile::Px4 px4Push(std::chrono::steady_clock::time_point now) const;
+
+        /**
+         * @brief Once PX4 applies the push, sizes it so PX4 commands
+         * cable_push_thrust_over_hover times the hover thrust measured in free
+         * flight, whatever hover thrust PX4 assumes; keeps the goal's
+         * acceleration when nothing was measured. Call with push_mutex_ held.
+         */
+        void calibratePush(std::chrono::steady_clock::time_point now);
+
+        /**
+         * @brief Whether the active push has been sized.
+         */
+        bool push_calibrated_ = false;
+
+        /**
+         * @brief The active pre-release push, if the goal requested one.
+         */
+        std::optional<CablePushProfile> push_;
+
+        /**
+         * @brief Bounds the push's vertical speed once nothing holds the
+         * vehicle down (gripper open, slipped off); see CablePushRiseGuard.
+         */
+        CablePushRiseGuard push_rise_guard_;
+
+        bool push_rise_guard_logged_ = false;
+
+        /**
+         * @brief Guards push_ between reference and evaluation threads.
+         */
+        mutable std::mutex push_mutex_;
 
     };
 

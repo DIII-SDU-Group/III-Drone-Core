@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <queue>
@@ -71,6 +72,22 @@ int getInt(const Configuration::SharedPtr & configuration, const std::string & n
     return fallback;
 }
 
+// The speed, climb and descent limits under the profile's PX4 caps; a
+// missing configuration (unit tests) leaves the configured ones unbounded.
+FlightSpeedLimits plannerSpeedLimits(
+    const Configuration::SharedPtr & configuration, const std::string & runtime_profile
+) {
+    constexpr double unbounded = std::numeric_limits<double>::infinity();
+    FlightSpeedLimits limits;
+    limits.max_speed_m_s = getDouble(configuration,
+        "/control/trajectory_interpolator/interpolation_max_velocity_m_s", unbounded);
+    limits.max_up_m_s = getDouble(configuration,
+        "/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", unbounded);
+    limits.max_down_m_s = getDouble(configuration,
+        "/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", unbounded);
+    return CapFlightSpeedLimits(limits, ProfileSpeedCaps(runtime_profile));
+}
+
 point_t minPoint(const point_t & a, const point_t & b) {
     return point_t(std::min(a.x(), b.x()), std::min(a.y(), b.y()), std::min(a.z(), b.z()));
 }
@@ -78,6 +95,9 @@ point_t minPoint(const point_t & a, const point_t & b) {
 point_t maxPoint(const point_t & a, const point_t & b) {
     return point_t(std::max(a.x(), b.x()), std::max(a.y(), b.y()), std::max(a.z(), b.z()));
 }
+
+// Rounding allowance for an escape that runs parallel to a conductor.
+constexpr double kEscapeDepthToleranceM = 0.05;
 
 double yawLerp(double yaw0, double yaw1, double alpha) {
     const double delta = std::atan2(std::sin(yaw1 - yaw0), std::cos(yaw1 - yaw0));
@@ -89,7 +109,7 @@ double yawLerp(double yaw0, double yaw1, double alpha) {
 CableAwareTrajectoryPlanner::CableAwareTrajectoryPlanner(
     Configuration::SharedPtr configuration,
     rclcpp_lifecycle::LifecycleNode * node
-) : configuration_(configuration), node_(node) { }
+) : configuration_(configuration), runtime_profile_(ProcessRuntimeProfile()), node_(node) { }
 
 ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
     const State & start_state,
@@ -105,8 +125,20 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
         active_trajectory_ = smoothPathLeastSquares(waypoints, start_state, goal_reference);
         const bool start_requires_terminal_exception = !pointIsSafe(start_state.position(), powerline);
         const bool goal_requires_terminal_exception = false;
-        const bool smoothing_boundary_valid = trajectoryMeetsBoundaryContract(
-            active_trajectory_, start_state, goal_reference);
+        // The smoothed polynomial is not speed-certified: it must stay within
+        // the speed, climb and descent limits (below the profile's PX4
+        // limits), or the piecewise trajectory, built within them, flies.
+        const FlightSpeedLimits speed_limits =
+            plannerSpeedLimits(configuration_, runtime_profile_);
+        bool smoothing_within_speed_limits = true;
+        for (const auto & reference : active_trajectory_.references()) {
+            if (!(VelocityLimitRatio(speed_limits, reference.velocity()) <= 1.0 + 1.0e-6)) {
+                smoothing_within_speed_limits = false;
+                break;
+            }
+        }
+        const bool smoothing_boundary_valid = smoothing_within_speed_limits &&
+            trajectoryMeetsBoundaryContract(active_trajectory_, start_state, goal_reference);
         if (!smoothing_boundary_valid || !trajectoryIsSafe(
                 active_trajectory_,
                 powerline,
@@ -115,7 +147,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
                 start_requires_terminal_exception,
                 goal_requires_terminal_exception
             )) {
-            RCLCPP_WARN(
+            RCLCPP_INFO(
                 node_->get_logger(),
                 "CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(): LLS-smoothed trajectory violates cable clearance or terminal constraints; using piecewise-linear A* trajectory."
             );
@@ -129,7 +161,16 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
                 start_requires_terminal_exception,
                 goal_requires_terminal_exception
             )) {
-            throw std::runtime_error("CableAwareTrajectoryPlanner: generated trajectory violates cable clearance.");
+            throw std::runtime_error(
+                "CableAwareTrajectoryPlanner: generated trajectory violates cable clearance: " +
+                describeFirstUnsafeReference(
+                    active_trajectory_,
+                    powerline,
+                    start_state.position(),
+                    goal_reference.position(),
+                    start_requires_terminal_exception,
+                    goal_requires_terminal_exception
+                ));
         }
         goal_reference_ = goal_reference;
         start_time_ = start_state.stamp();
@@ -162,7 +203,7 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         throw std::runtime_error("CableAwareTrajectoryPlanner: goal position violates cable clearance.");
     }
     if (start_requires_terminal_exception) {
-        RCLCPP_WARN(
+        RCLCPP_INFO(
             node_->get_logger(),
             "CableAwareTrajectoryPlanner::planAStarPath(): Start position violates cable clearance; allowing bounded terminal exception while planning escape path."
         );
@@ -555,51 +596,131 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::buildPiecewiseLinearTrajectory(
     const double dt = getDouble(configuration_, "/control/dt", 0.2);
 
     double path_length = 0.0;
-    std::vector<double> cumulative{0.0};
     for (std::size_t i = 1; i < waypoints.size(); ++i) {
         path_length += (waypoints[i] - waypoints[i - 1]).norm();
-        cumulative.push_back(path_length);
     }
 
-    duration_s_ = std::max(path_length / std::max(avg_velocity, 1.0e-3), dt * (horizon_count - 1));
-    const int sample_count = std::max(horizon_count, static_cast<int>(std::ceil(duration_s_ / dt)) + horizon_count);
-
+    // Sample every validated A* edge independently.  Sampling uniformly over
+    // total arc length can place one reference before a waypoint and the next
+    // after it; the segment joining those references then cuts the corner and
+    // may cross a conductor clearance volume even though both A* edges are
+    // safe.  Every step therefore ends on the current edge or exactly on its
+    // end waypoint.
+    //
+    // The speed along the path is rate limited from the start state's
+    // along-path speed, through each corner and down to rest at the goal.  A
+    // cruise-speed step directly after the (measured) start velocity is a
+    // velocity discontinuity that the consumer's continuity guard rejects.
     std::vector<Reference> references;
-    references.reserve(sample_count);
-    for (int i = 0; i < sample_count; ++i) {
-        const double t = std::min(duration_s_, i * dt);
-        const double distance = duration_s_ > 1.0e-6 ? (t / duration_s_) * path_length : path_length;
+    references.emplace_back(
+        start_state.position(),
+        start_state.yaw(),
+        start_state.velocity(),
+        0.0,
+        vector_t::Zero(),
+        0.0,
+        start_state.stamp()
+    );
 
-        std::size_t segment = 1;
-        while (segment < cumulative.size() - 1 && cumulative[segment] < distance) {
-            ++segment;
+    const double max_acceleration = std::max(getDouble(configuration_,
+        "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", 0.5), 1.0e-3);
+    const FlightSpeedLimits speed_limits =
+        plannerSpeedLimits(configuration_, runtime_profile_);
+    const double cruise_speed = std::max(std::min(avg_velocity, speed_limits.max_speed_m_s), 1.0e-3);
+    // Each edge flies at most its own limit: a climbing or descending edge is
+    // slowed to the climb or descent limit (below the profile's PX4 limits).
+    const auto edge_cruise_speed = [&](std::size_t end_index) {
+        const vector_t edge = waypoints[end_index] - waypoints[end_index - 1];
+        return std::max(std::min(cruise_speed, DirectionalSpeedLimit(speed_limits, edge)), 1.0e-3);
+    };
+    const double speed_step = max_acceleration * dt;
+
+    // Admissible speed at each waypoint: a corner may change the velocity
+    // direction by at most one acceleration step; the goal is reached at rest.
+    std::vector<double> waypoint_speed(waypoints.size(), cruise_speed);
+    for (std::size_t i = 1; i + 1 < waypoints.size(); ++i) {
+        waypoint_speed[i] = std::min(edge_cruise_speed(i), edge_cruise_speed(i + 1));
+    }
+    waypoint_speed.back() = 0.0;
+    for (std::size_t i = 1; i + 1 < waypoints.size(); ++i) {
+        const vector_t in = waypoints[i] - waypoints[i - 1];
+        const vector_t out = waypoints[i + 1] - waypoints[i];
+        if (in.norm() < 1.0e-6 || out.norm() < 1.0e-6) continue;
+        const double cos_turn = std::clamp(
+            static_cast<double>(in.normalized().dot(out.normalized())), -1.0, 1.0);
+        const double half_turn_sin = std::sin(0.5 * std::acos(cos_turn));
+        if (half_turn_sin > 1.0e-6) {
+            waypoint_speed[i] = std::min(waypoint_speed[i], speed_step / (2.0 * half_turn_sin));
         }
+    }
+    for (std::size_t i = waypoints.size() - 1; i-- > 1;) {
+        const double edge = (waypoints[i + 1] - waypoints[i]).norm();
+        waypoint_speed[i] = std::min(waypoint_speed[i],
+            std::sqrt(waypoint_speed[i + 1] * waypoint_speed[i + 1] +
+                2.0 * max_acceleration * edge));
+    }
 
-        const double segment_length = std::max(cumulative[segment] - cumulative[segment - 1], 1.0e-6);
-        const double segment_alpha = std::clamp((distance - cumulative[segment - 1]) / segment_length, 0.0, 1.0);
+    double speed = 0.0;
+    {
+        const vector_t first_edge = waypoints[1] - waypoints[0];
+        if (first_edge.norm() > 1.0e-6) {
+            speed = std::clamp(
+                static_cast<double>(start_state.velocity().dot(first_edge.normalized())),
+                0.0, edge_cruise_speed(1));
+        }
+    }
+
+    double distance_travelled = 0.0;
+    std::size_t max_steps = 100000;
+    for (std::size_t segment = 1; segment < waypoints.size(); ++segment) {
         const vector_t segment_delta = waypoints[segment] - waypoints[segment - 1];
-        const point_t position = waypoints[segment - 1] + segment_alpha * segment_delta;
-        vector_t velocity = vector_t::Zero();
-        if (segment_delta.norm() > 1.0e-6) {
-            velocity = segment_delta.normalized() * avg_velocity;
-        }
-        const double alpha = duration_s_ > 1.0e-6 ? std::clamp(t / duration_s_, 0.0, 1.0) : 1.0;
+        const double segment_length = segment_delta.norm();
+        if (segment_length <= 1.0e-6) continue;
+        const vector_t direction = segment_delta / segment_length;
+        const double segment_cruise_speed = edge_cruise_speed(segment);
+        double along = 0.0;
+        while (along < segment_length) {
+            if (max_steps-- == 0) {
+                throw std::runtime_error(
+                    "CableAwareTrajectoryPlanner: piecewise-linear speed profile did not converge.");
+            }
+            const double remaining = segment_length - along;
+            double step_speed = std::min({segment_cruise_speed, speed + speed_step,
+                std::sqrt(waypoint_speed[segment] * waypoint_speed[segment] +
+                    2.0 * max_acceleration * remaining)});
+            step_speed = std::max(step_speed, 1.0e-3);
+            const double step_length = std::min(step_speed * dt, remaining);
+            along = step_length >= remaining ? segment_length : along + step_length;
+            // A shortened step that lands on a waypoint keeps the planned
+            // speed; its position lag (< one step) stays within tolerance.
+            speed = step_speed;
 
-        const rclcpp::Time stamp = start_state.stamp() + rclcpp::Duration::from_seconds(t);
-        if (t >= duration_s_) {
-            references.push_back(goal_reference.CopyWithNewStamp(stamp));
-        } else {
+            const double global_alpha = path_length > 1.0e-6
+                ? std::clamp((distance_travelled + along) / path_length, 0.0, 1.0)
+                : 1.0;
+            const double t = references.size() * dt;
             references.emplace_back(
-                position,
-                yawLerp(start_state.yaw(), goal_reference.yaw(), alpha),
-                i == 0 ? start_state.velocity() : velocity,
+                waypoints[segment - 1] + along * direction,
+                yawLerp(start_state.yaw(), goal_reference.yaw(), global_alpha),
+                direction * speed,
                 0.0,
                 vector_t::Zero(),
                 0.0,
-                stamp
+                start_state.stamp() + rclcpp::Duration::from_seconds(t)
             );
         }
+        distance_travelled += segment_length;
     }
+
+    while (static_cast<int>(references.size()) < horizon_count) {
+        const double t = references.size() * dt;
+        references.push_back(goal_reference.CopyWithNewStamp(
+            start_state.stamp() + rclcpp::Duration::from_seconds(t)));
+    }
+
+    duration_s_ = (references.size() - 1) * dt;
+    references.back() = goal_reference.CopyWithNewStamp(
+        start_state.stamp() + rclcpp::Duration::from_seconds(duration_s_));
 
     return ReferenceTrajectory(references);
 }
@@ -654,6 +775,59 @@ bool CableAwareTrajectoryPlanner::trajectoryIsSafe(
         }
     }
     return true;
+}
+
+std::string CableAwareTrajectoryPlanner::describeFirstUnsafeReference(
+    const ReferenceTrajectory & trajectory,
+    const PowerlineAdapter & powerline,
+    const point_t & start,
+    const point_t & goal,
+    bool start_requires_terminal_exception,
+    bool goal_requires_terminal_exception
+) const {
+    const double clearance_m = clearance();
+    const double resolution = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5);
+    const auto describe = [&](std::size_t index, const point_t & point) -> std::string {
+        for (const auto & line : powerline.single_line_adapters()) {
+            const double distance = distanceToCable(point, powerline, line);
+            if (distance >= clearance_m ||
+                (start_requires_terminal_exception && pointIsAllowedByTerminalException(point, start, powerline, line)) ||
+                (goal_requires_terminal_exception && pointIsAllowedByTerminalException(point, goal, powerline, line))) {
+                continue;
+            }
+            char buffer[400];
+            std::snprintf(
+                buffer, sizeof(buffer),
+                "reference %zu of %zu at [%.2f, %.2f, %.2f] is %.2f m from line %d (clearance %.2f m); "
+                "start [%.2f, %.2f, %.2f] is %.2f m from it (escape allowed: %s)",
+                index, trajectory.references().size(),
+                point.x(), point.y(), point.z(), distance, line.id(), clearance_m,
+                start.x(), start.y(), start.z(), distanceToCable(start, powerline, line),
+                start_requires_terminal_exception ? "yes" : "no");
+            return buffer;
+        }
+        return "";
+    };
+    const auto & references = trajectory.references();
+    for (std::size_t i = 0; i < references.size(); ++i) {
+        auto found = describe(i, references[i].position());
+        if (!found.empty()) {
+            return found;
+        }
+        if (i == 0) {
+            continue;
+        }
+        const point_t a = references[i - 1].position();
+        const point_t b = references[i].position();
+        const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
+        for (int k = 1; k < samples; ++k) {
+            found = describe(i, a + (static_cast<double>(k) / samples) * (b - a));
+            if (!found.empty()) {
+                return "between references: " + found;
+            }
+        }
+    }
+    return "no unsafe reference found";
 }
 
 bool CableAwareTrajectoryPlanner::segmentIsSafe(
@@ -753,12 +927,16 @@ bool CableAwareTrajectoryPlanner::pointIsAllowedByTerminalException(
     const vector_t direction = cableDirection(powerline, line);
     const vector_t delta = point - terminal;
     const double along_error = std::abs(delta.dot(direction));
-    const vector_t cross_delta = delta - delta.dot(direction) * direction;
-
-    const double cross_exception_radius = clearance_m + resolution;
     const double along_exception_radius = 2.0 * clearance_m + resolution;
-    return cross_delta.norm() <= cross_exception_radius
-        && along_error <= along_exception_radius;
+    if (along_error > along_exception_radius) {
+        return false;
+    }
+    // Inside the clearance an escape may stay as deep as it started but
+    // never get closer to this conductor. (A fixed 3 m radius around the
+    // start refused a trajectory still settling from a take-off, 0.01 m
+    // inside the clearance but farther out than its start, and would have
+    // allowed one moving towards the conductor.)
+    return distanceToCable(point, powerline, line) >= terminal_distance_to_line - kEscapeDepthToleranceM;
 }
 
 vector_t CableAwareTrajectoryPlanner::cableDirection(

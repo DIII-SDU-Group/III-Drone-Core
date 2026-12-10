@@ -31,6 +31,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <memory>
+#include <optional>
 
 /*****************************************************************************/
 // ROS2:
@@ -83,11 +84,79 @@ namespace perception {
         const geometry_msgs::msg::QuaternionStamped ToQuaternionStampedMsg(const std::string & drone_frame_id) const;
 
         /**
+         * @brief What Update() did with one camera measurement.
+         */
+        enum class UpdateResult {
+            /** The measurement initialized the estimate. */
+            initialized,
+            /** The measurement updated the estimate. */
+            accepted,
+            /** No drone attitude yet, or no cable in view: not used. */
+            skipped,
+            /** The measurement or the drone attitude is not finite. */
+            rejected_non_finite,
+            /** The measured line axis differs from the corridor axis by more
+             * than /perception/pl_dir_computer/corridor_axis_tolerance_rad. */
+            rejected_outside_corridor,
+        };
+
+        /**
          * @brief Runs the Kalman Filter update step from an observed yaw angle.
+         *
+         * With a corridor axis set (SetCorridorAxis), a measurement whose
+         * line axis in the world frame differs from it by more than the
+         * tolerance is rejected and never initializes or moves the estimate.
          * 
          * @param pl_yaw The observed powerline yaw.
+         *
+         * @return What was done with the measurement.
          */
-        void Update(float pl_yaw);
+        UpdateResult Update(float pl_yaw);
+
+        /**
+         * @brief Sets the known corridor axis: the world-frame yaw of the
+         * conductors from the stored overview (pylon span or overview
+         * projection plane). No value: measurements are not validated.
+         */
+        void SetCorridorAxis(std::optional<double> corridor_axis_world_yaw);
+
+        /**
+         * @brief The corridor axis in use, if any.
+         */
+        std::optional<double> corridor_axis_world_yaw() const;
+
+        /**
+         * @brief The world-frame yaw of the line a camera measurement
+         * describes, for the latest drone attitude. No value without an
+         * attitude or for non-finite input.
+         */
+        std::optional<double> MeasurementWorldYaw(float pl_yaw) const;
+
+        /**
+         * @brief The world-frame yaw of the fused direction estimate. No
+         * value without an estimate or attitude.
+         */
+        std::optional<double> FusedWorldYaw() const;
+
+        /**
+         * @brief Whether the fused estimate is finite and, with a corridor
+         * axis set, within the tolerance of it. Without an estimate: true.
+         *
+         * @param deviation_rad Set to the axis deviation when a corridor
+         * axis and an estimate exist.
+         */
+        bool FusedDirectionConsistent(double * deviation_rad = nullptr) const;
+
+        /**
+         * @brief The corridor tolerance in radians.
+         */
+        double corridorAxisToleranceRad() const;
+
+        /**
+         * @brief The axis difference of two line yaws, in [0, pi/2]: a line
+         * has no direction, so yaw and yaw + pi are the same axis.
+         */
+        static double AxisDeviationRad(double yaw_a, double yaw_b);
 
         /**
          * @brief Runs the Kalman Filter predict step from a drone quaternion.
@@ -100,6 +169,15 @@ namespace perception {
          * @brief Clears retained direction and Kalman-filter state.
          */
         void Reset();
+
+        /**
+         * @brief Whether at least one camera observation has initialized the
+         * powerline direction estimate.
+         *
+         * An identity quaternion is a valid direction, so callers must not use
+         * its numeric value as an initialization sentinel.
+         */
+        bool HasEstimate() const;
 
         /**
          * @brief Updates the PowerlineAdapter object.
@@ -203,6 +281,33 @@ namespace perception {
          * @brief Kalman filter estimates
         */
         kf_est_t pl_angle_est_[3];
+
+        /**
+         * @brief The world yaw of the previous accepted measurement, which
+         * keeps the line direction continuous between measurements (was a
+         * function-static shared by every instance and never reset).
+        */
+        float world_pl_yaw_ = 0.0F;
+
+        /**
+         * @brief The corridor axis (world yaw) the measurements are
+         * validated against.
+        */
+        std::optional<double> corridor_axis_world_yaw_;
+
+        /**
+         * @brief Mutex for the corridor axis.
+        */
+        mutable std::mutex corridor_mutex_;
+
+        /**
+         * @brief The world-frame yaw of the line described by pl_yaw in the
+         * drone frame for the attitude drone_quat.
+        */
+        static std::optional<double> lineWorldYaw(
+            float pl_yaw,
+            const iii_drone::types::quaternion_t & drone_quat
+        );
 
         /**
          * @brief Resets the Kalman filter estimates

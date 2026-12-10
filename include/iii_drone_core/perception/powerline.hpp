@@ -124,8 +124,13 @@ namespace perception {
         iii_drone::types::point_t UpdateLine(const iii_drone::types::point_t & point);
 
         /**
-         * @brief Updates from one sensor scan. Each tracked line can consume at most one
-         * measurement from the scan; unmatched measurements register new lines.
+         * @brief Updates from one sensor scan. The projected points are first grouped
+         * (single linkage, /perception/pl_mapper/point_cluster_radius) and each group
+         * yields one measurement, its centroid: points close to each other in one scan
+         * belong to the same cable. Each tracked line can consume at most one
+         * measurement from the scan; an unmatched measurement registers a new line
+         * unless it lies within /perception/pl_mapper/new_line_exclusion_radius of an
+         * existing line, in which case it is dropped. A radius of 0 disables each step.
          *
          * @param points Points to update from.
          *
@@ -298,18 +303,38 @@ namespace perception {
         int findMatchingLine(const iii_drone::types::point_t & point) const;
 
         /**
-         * @brief Registers a new line.
-         * 
-         * @param point The point to register the new line from.
-         */
-        void registerNewLine(const iii_drone::types::point_t & point);
-
-        /**
          * @brief Registers a new line. Caller must hold lines_mutex_ exclusively.
          *
          * @param point The point to register.
          */
         void registerNewLineLocked(const iii_drone::types::point_t & point);
+
+        /**
+         * @brief Whether a line lies closer than /perception/pl_mapper/new_line_exclusion_radius
+         * to the point, in which case the point must not register a new line.
+         * Caller must hold lines_mutex_.
+         *
+         * @param point The projected point.
+         *
+         * @return Whether a new line from the point is excluded.
+         */
+        bool newLineExcludedLocked(const iii_drone::types::point_t & point) const;
+
+        /**
+         * @brief Groups the points of one scan by single linkage: points closer than
+         * the radius to each other, directly or through a chain of points, form one group.
+         * Returns each group's centroid, ordered by the group's first point.
+         * A radius of 0 returns the points unchanged.
+         *
+         * @param points The projected points of one scan.
+         * @param radius The linkage radius.
+         *
+         * @return The centroids of the groups.
+         */
+        static std::vector<iii_drone::types::point_t> clusterPoints(
+            const std::vector<iii_drone::types::point_t> & points,
+            double radius
+        );
 
         /**
          * @brief Projects a point onto the powerline projection plane.

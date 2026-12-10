@@ -4,12 +4,38 @@
 
 #include <iii_drone_core/control/maneuver/cable_takeoff_maneuver_server.hpp>
 
+#include <cmath>
+
 using namespace iii_drone::control::maneuver;
 using namespace iii_drone::control;
 using namespace iii_drone::types;
 using namespace iii_drone::math;
 using namespace iii_drone::utils;
 using namespace iii_drone::adapters;
+
+namespace {
+
+double CableTakeoffPoseNorm(const State & state, const Reference & reference) {
+    const Eigen::Vector4d state_position_and_yaw = {
+        state.position()[0], state.position()[1], state.position()[2], state.yaw()
+    };
+    const Eigen::Vector4d target_position_and_yaw = {
+        reference.position()[0], reference.position()[1], reference.position()[2], reference.yaw()
+    };
+    return (state_position_and_yaw - target_position_and_yaw).norm();
+}
+
+// A retry of an aborted airborne takeoff follows the Delay decorator within
+// about a second; a stale target from an earlier cycle is never resumed.
+constexpr auto kDepartureRetryWindow = std::chrono::seconds(10);
+
+// The streamed takeoff command has settled on the frozen target.
+constexpr double kFinalReferencePositionToleranceM = 1.0e-2;
+constexpr double kFinalReferenceYawToleranceRad = 1.0e-2;
+constexpr double kFinalReferenceVelocityToleranceMps = 1.0e-2;
+constexpr double kFinalReferenceAccelerationToleranceMps2 = 5.0e-2;
+
+}  // namespace
 
 /*****************************************************************************/
 // Implementation
@@ -43,11 +69,21 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
 
     cable_takeoff_maneuver_params_t cable_takeoff_maneuver_params(maneuver.maneuver_params());
 
+    if (!awareness_handler()->state_available()) {
+        RCLCPP_DEBUG(
+            node()->get_logger(),
+            "CableTakeoffManeuverServer::CanExecuteManeuver(): Vehicle state is incomplete; waiting for PX4 odometry."
+        );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("vehicle state is incomplete; waiting for PX4 odometry");
+        return false;
+    }
+
     if (maneuver.maneuver_type() != MANEUVER_TYPE_CABLE_TAKEOFF) {
         RCLCPP_DEBUG(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Maneuver type is not MANEUVER_TYPE_CABLE_TAKEOFF."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_CABLE_TAKEOFF");
         return false;
     }
 
@@ -56,6 +92,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone is not armed."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not armed");
         return false;
     }
 
@@ -64,6 +101,7 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone is not offboard."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not offboard");
         return false;
     }
 
@@ -71,6 +109,24 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
         RCLCPP_DEBUG(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Gripper is not open."
+        );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("gripper is not open");
+        return false;
+    }
+
+    // Leaving the cable pulls the vehicle down from it: only a confirmed
+    // release (two consecutive fresh OPEN frames over a board period) shows
+    // the gripper released; a single frame is not trusted (2026-12-08: the
+    // board's status flickers). A status the board stopped refreshing is
+    // unknown (the gripper may have latched since).
+    if (drone_awareness.on_cable() && !awareness_handler()->gripper_release_confirmed()) {
+        const auto now = std::chrono::steady_clock::now();
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "cable take-off refused: the gripper release is not confirmed (%s)",
+            awareness_handler()->gripper_evidence().DescribeStatus(now).c_str());
+        RCLCPP_DEBUG(
+            node()->get_logger(),
+            "CableTakeoffManeuverServer::CanExecuteManeuver(): Gripper release not confirmed."
         );
         return false;
     }
@@ -80,22 +136,37 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone is neither on cable nor in flight."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is neither on cable nor in flight");
         return false;
     }
 
-    if (!drone_awareness.has_target()) {
+    // An aborted airborne takeoff cleared its cable target. Its immediate
+    // retry may resume the same frozen departure target; nothing else may.
+    const bool departure_retry = !drone_awareness.has_target() &&
+        drone_awareness.in_flight() &&
+        retryDepartureTarget(
+            cable_takeoff_maneuver_params.target_cable_id, drone_awareness.state()).has_value();
+
+    if (!drone_awareness.has_target() && !departure_retry) {
         RCLCPP_DEBUG(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Drone does not have a target."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("drone does not have a target");
         return false;
     }
 
-    if (drone_awareness.target_adapter().target_type() != TARGET_TYPE_CABLE) {
+    if (departure_retry) {
+        RCLCPP_DEBUG(
+            node()->get_logger(),
+            "CableTakeoffManeuverServer::CanExecuteManeuver(): Accepting airborne retry of the aborted departure target."
+        );
+    } else if (drone_awareness.target_adapter().target_type() != TARGET_TYPE_CABLE) {
         RCLCPP_DEBUG(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): Target type is not TARGET_TYPE_CABLE."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target type is not TARGET_TYPE_CABLE");
         return false;
     }
 
@@ -115,6 +186,9 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             cable_takeoff_maneuver_params.target_cable_distance,
             configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance").as_double()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target_cable_distance %.3f is below minimum %.3f",
+            cable_takeoff_maneuver_params.target_cable_distance,
+            configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance").as_double());
         return false;
     }
 
@@ -125,6 +199,9 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
             cable_takeoff_maneuver_params.target_cable_distance,
             configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance").as_double()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("target_cable_distance %.3f is above maximum %.3f",
+            cable_takeoff_maneuver_params.target_cable_distance,
+            configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance").as_double());
         return false;
     }
 
@@ -207,6 +284,10 @@ void CableTakeoffManeuverServer::startExecution(Maneuver & maneuver) {
     first_iteration_ = true;
     has_failed_ = false;
     abort_because_gripper_closed_ = false;
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        terminal_hold_.reset();
+    }
     start_on_cable_ = cda_handler->on_cable();
     in_flight_since_.reset();
     started_at_ = std::chrono::steady_clock::now();
@@ -219,6 +300,26 @@ void CableTakeoffManeuverServer::startExecution(Maneuver & maneuver) {
         start_state_->position() - vector_t(0, 0, cable_takeoff_maneuver_params.target_cable_distance),
         start_state_->yaw()
     );
+
+    // After an aborted airborne attempt the vehicle has already departed; a
+    // new target below its current position would descend another full
+    // clearance distance. Resume the original frozen departure target.
+    const auto resumed_target = start_on_cable_.Load() ? std::nullopt :
+        retryDepartureTarget(cable_takeoff_maneuver_params.target_cable_id, start_state_.Load());
+    {
+        std::lock_guard<std::mutex> lock(departure_target_mutex_);
+        departure_target_.reset();
+        if (resumed_target) target_reference_ = *resumed_target;
+        execution_departure_target_ = DepartureTarget{
+            target_reference_.Load(), cable_takeoff_maneuver_params.target_cable_id,
+            cable_takeoff_maneuver_params.target_cable_distance, {}};
+    }
+    if (resumed_target) {
+        RCLCPP_INFO(
+            node()->get_logger(),
+            "CableTakeoffManeuverServer::startExecution(): Retrying airborne departure toward the previous frozen clearance target."
+        );
+    }
 
     const Reference frozen_target_reference = target_reference_;
 
@@ -255,40 +356,41 @@ bool CableTakeoffManeuverServer::rebaseExecution(
     in_flight_since_.reset();
     started_at_ = std::chrono::steady_clock::now();
     last_distance_improvement_at_ = started_at_;
-    best_distance_to_target_ =
-        (stopped_state.position() - target_reference_->position()).norm();
+    best_distance_to_target_ = CableTakeoffPoseNorm(stopped_state, *target_reference_);
     reason = "replanned remaining cable takeoff from stopped state";
     return true;
 }
 
 Reference CableTakeoffManeuverServer::computeReference(const State & state) {
 
+    if (const auto hold = terminalHold()) return hold->GetReference();
+
     Reference target_reference = getUpdatedTargetReference(
         state,
         false
     );
 
-    const bool use_mpc = configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_use_mpc").as_bool();
-    bool reset = first_iteration_;
-    bool set_reference = true;
-    bool compute_with_mpc = use_mpc;
+    const bool initialize_trajectory = first_iteration_;
 
     Reference ref;
     
     try {
 
+        // Cable takeoff always builds one jerk-bounded quintic from the
+        // measured moving state and samples that fixed segment on subsequent
+        // ticks, which stays within the reference continuity envelope from
+        // rest.
         ref = trajectory_generator_client_->ComputeReference(
-            state,
+            Reference(state),
             target_reference,
-            set_reference,
-            reset,
-            trajectory_mode_t::cable_takeoff,
-            compute_with_mpc
+            initialize_trajectory,
+            initialize_trajectory,
+            trajectory_mode_t::cable_takeoff
         );
 
     } catch (const std::runtime_error &e) {
 
-        RCLCPP_ERROR(node()->get_logger(), "CableTakeoffManeuverServer::computeReference(): %s", e.what());
+        RCLCPP_ERROR(node()->get_logger(), "CableTakeoffManeuverServer::computeReference(): %s", e.what());  // log: once-per-goal (the maneuver fails)
 
         has_failed_ = true;
 
@@ -298,6 +400,51 @@ Reference CableTakeoffManeuverServer::computeReference(const State & state) {
 
     if (first_iteration_) {
         first_iteration_ = false;
+    }
+
+    // Once the airborne command has settled on the frozen target, a bounded
+    // terminal correction removes PX4's steady position offset (the same
+    // mechanism FlyToPosition uses). Its offset stays well clear of the cable.
+    const double yaw_error = std::abs(std::atan2(
+        std::sin(ref.yaw() - target_reference.yaw()),
+        std::cos(ref.yaw() - target_reference.yaw())));
+    if (!has_failed_ && awareness_handler()->in_flight() &&
+        (ref.position() - target_reference.position()).norm() <= kFinalReferencePositionToleranceM &&
+        yaw_error <= kFinalReferenceYawToleranceRad &&
+        ref.velocity().allFinite() &&
+        ref.velocity().norm() <= kFinalReferenceVelocityToleranceMps &&
+        ref.acceleration().allFinite() &&
+        ref.acceleration().norm() <= kFinalReferenceAccelerationToleranceMps2) {
+        auto limits = TerminalPositionTrackingController::Limits{};
+        {
+            std::lock_guard<std::mutex> lock(departure_target_mutex_);
+            if (execution_departure_target_) {
+                limits.max_offset_m = std::min(limits.max_offset_m,
+                    0.5 * execution_departure_target_->target_cable_distance);
+            }
+        }
+        // The hold (and the Hover that adopts it) reads the arrival tolerance
+        // at every evaluation.
+        const auto configuration = configuration_;
+        auto hold = std::make_shared<TerminalTrackingHold>(
+            target_reference, awareness_handler(), node()->get_clock(),
+            TerminalTrackingHold::Clearance{}, TerminalTrackingHold::ParameterSource{},
+            [configuration] {
+                return configuration->GetParameter(
+                    "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold").as_double();
+            },
+            limits);
+        {
+            std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+            terminal_hold_ = hold;
+        }
+        auto hover = std::static_pointer_cast<HoverManeuverServer>(
+            registered_maneuvers().at(MANEUVER_TYPE_HOVER));
+        hover->AdoptTerminalHold(hold, current_maneuver().Load().requestIdentity());
+        RCLCPP_INFO(node()->get_logger(),  // log: once-per-goal (terminal tracking starts once)
+            "CableTakeoff terminal tracking started: pose error %.3f, correction authority %.3f m",
+            CableTakeoffPoseNorm(state, target_reference), limits.max_offset_m);
+        return hold->GetReference();
     }
 
     return ref;
@@ -317,23 +464,11 @@ bool CableTakeoffManeuverServer::hasSucceeded(Maneuver &) {
 
     Reference target_reference = getUpdatedTargetReference(state);
 
-    Eigen::Vector4d euc_pos = {
-        state.position()[0], 
-        state.position()[1], 
-        state.position()[2], 
-        state.yaw()
-    };
-
-    Eigen::Vector4d target_euc_pos = {
-        target_reference.position()[0], 
-        target_reference.position()[1], 
-        target_reference.position()[2], 
-        target_reference.yaw()
-    };
-
-    double distance = (euc_pos - target_euc_pos).norm();
-
-    const bool reached = distance < configuration_->GetParameter("/control/maneuver_controller/reached_position_euclidean_distance_threshold").as_double();
+    const double distance = CableTakeoffPoseNorm(state, target_reference);
+    const double target_norm_threshold = configuration_->GetParameter(
+        "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold"
+    ).as_double();
+    const bool reached = distance < target_norm_threshold;
     if (distance + 0.05 < best_distance_to_target_) {
         best_distance_to_target_ = distance;
         last_distance_improvement_at_ = std::chrono::steady_clock::now();
@@ -345,6 +480,12 @@ bool CableTakeoffManeuverServer::hasSucceeded(Maneuver &) {
     }
 
     if (!reached) {
+        in_flight_since_.reset();
+        return false;
+    }
+
+    if (const auto hold = terminalHold();
+        hold && hold->phase() != TerminalTrackingHold::Phase::Tracking) {
         in_flight_since_.reset();
         return false;
     }
@@ -362,8 +503,10 @@ bool CableTakeoffManeuverServer::hasSucceeded(Maneuver &) {
 
     RCLCPP_INFO(
         node()->get_logger(),
-        "CableTakeoffManeuverServer::hasSucceeded(): in-flight and target reached for %.2f seconds.",
-        std::chrono::duration<double>(stable_duration).count()
+        "CableTakeoffManeuverServer::hasSucceeded(): in-flight and target reached for %.2f seconds (pose_norm=%.3f threshold=%.3f).",
+        std::chrono::duration<double>(stable_duration).count(),
+        distance,
+        target_norm_threshold
     );
 
     return true;
@@ -373,6 +516,14 @@ bool CableTakeoffManeuverServer::hasSucceeded(Maneuver &) {
 bool CableTakeoffManeuverServer::hasFailed(Maneuver &) {
 
     auto cda_handler = awareness_handler();
+
+    const auto hold = terminalHold();
+    if (hold && (hold->phase() == TerminalTrackingHold::Phase::Degraded ||
+                 hold->phase() == TerminalTrackingHold::Phase::Unrecoverable)) {
+        RCLCPP_ERROR(node()->get_logger(),
+            "CableTakeoff terminal tracking failed: %s", hold->failureReason().c_str());
+        return true;
+    }
 
     if (has_failed_) {
         RCLCPP_WARN(
@@ -392,10 +543,7 @@ bool CableTakeoffManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (!cda_handler->offboard()) {
-        RCLCPP_WARN(
-            node()->get_logger(),
-            "CableTakeoffManeuverServer::hasFailed(): Drone is not offboard."
-        );
+        logNotOffboard("CableTakeoffManeuverServer::hasFailed(): Drone is not offboard.");
         return true;
     }
 
@@ -416,7 +564,9 @@ bool CableTakeoffManeuverServer::hasFailed(Maneuver &) {
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if (started_at_.has_value() && last_distance_improvement_at_.has_value()) {
+    // An active terminal correction has its own bounded convergence and
+    // authority-exhaustion failures; the nominal stall rule does not apply.
+    if (!hold && started_at_.has_value() && last_distance_improvement_at_.has_value()) {
         const auto elapsed = now - started_at_.value();
         const auto since_improvement = now - last_distance_improvement_at_.value();
         if (
@@ -425,12 +575,16 @@ bool CableTakeoffManeuverServer::hasFailed(Maneuver &) {
         ) {
             const State state = cda_handler->GetState();
             const Reference target_reference = getUpdatedTargetReference(state);
-            const double distance = (state.position() - target_reference.position()).norm();
+            const double distance = CableTakeoffPoseNorm(state, target_reference);
+            const double target_norm_threshold = configuration_->GetParameter(
+                "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold"
+            ).as_double();
             RCLCPP_WARN(
                 node()->get_logger(),
-                "CableTakeoffManeuverServer::hasFailed(): Target distance stalled. distance=%.3f best_distance=%.3f elapsed=%.2f since_improvement=%.2f start_on_cable=%s",
+                "CableTakeoffManeuverServer::hasFailed(): Target pose norm stalled. distance=%.3f best_distance=%.3f threshold=%.3f elapsed=%.2f since_improvement=%.2f start_on_cable=%s",
                 distance,
                 best_distance_to_target_,
+                target_norm_threshold,
                 std::chrono::duration<double>(elapsed).count(),
                 std::chrono::duration<double>(since_improvement).count(),
                 start_on_cable_.Load() ? "true" : "false"
@@ -468,6 +622,20 @@ void CableTakeoffManeuverServer::publishResultAndFinalize(
     maneuver_result_type_t maneuver_result_type
 ) {
 
+    {
+        // Only a started airborne attempt that aborted may be resumed, and
+        // only by an immediate retry (see retryDepartureTarget()).
+        std::lock_guard<std::mutex> lock(departure_target_mutex_);
+        departure_target_.reset();
+        if (maneuver_result_type == MANEUVER_RESULT_TYPE_ABORT &&
+            execution_departure_target_ && !abort_because_gripper_closed_.Load() &&
+            awareness_handler()->in_flight()) {
+            departure_target_ = execution_departure_target_;
+            departure_target_->aborted_at = std::chrono::steady_clock::now();
+        }
+        execution_departure_target_.reset();
+    }
+
     auto result = std::make_shared<iii_drone_interfaces::action::CableTakeoff::Result>();
     auto goal_handle = std::static_pointer_cast<GoalHandleCableTakeoff>(maneuver.goal_handle());
 
@@ -497,13 +665,18 @@ void CableTakeoffManeuverServer::publishResultAndFinalize(
 
 }
 
-void CableTakeoffManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver &) {
+void CableTakeoffManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver & maneuver) {
 
-    auto registered_hover_maneuver = registered_maneuvers().find(MANEUVER_TYPE_HOVER);
+    // registered_maneuvers() returns a copy: take the server within this
+    // statement, never an iterator into the temporary map.
+    std::shared_ptr<HoverManeuverServer> hover_maneuver_server = std::static_pointer_cast<HoverManeuverServer>(
+        registered_maneuvers().at(MANEUVER_TYPE_HOVER));
 
-    std::shared_ptr<HoverManeuverServer> hover_maneuver_server = std::static_pointer_cast<HoverManeuverServer>(registered_hover_maneuver->second);
-
-    hover_maneuver_server->Update(target_reference_);
+    if (const auto hold = terminalHold()) {
+        hover_maneuver_server->AdoptTerminalHold(hold, maneuver.requestIdentity());
+    } else {
+        hover_maneuver_server->Update(target_reference_);
+    }
 
     registerCallback(
         std::bind(
@@ -524,4 +697,24 @@ Reference CableTakeoffManeuverServer::getUpdatedTargetReference(
 
     return target_reference_;
 
+}
+
+std::shared_ptr<TerminalTrackingHold> CableTakeoffManeuverServer::terminalHold() const {
+    std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+    return terminal_hold_;
+}
+
+std::optional<Reference> CableTakeoffManeuverServer::retryDepartureTarget(
+    int target_cable_id,
+    const State & state
+) const {
+    std::lock_guard<std::mutex> lock(departure_target_mutex_);
+    if (!departure_target_ || departure_target_->target_cable_id != target_cable_id ||
+        std::chrono::steady_clock::now() - departure_target_->aborted_at > kDepartureRetryWindow ||
+        !state.position().allFinite() ||
+        (state.position() - departure_target_->reference.position()).norm() >
+            departure_target_->target_cable_distance) {
+        return std::nullopt;
+    }
+    return departure_target_->reference;
 }

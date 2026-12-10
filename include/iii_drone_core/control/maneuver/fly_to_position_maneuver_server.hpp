@@ -12,6 +12,7 @@
 
 #include <mutex>
 #include <optional>
+#include <functional>
 
 #include <tf2/convert.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -104,6 +105,17 @@ namespace maneuver {
          * @return The expected awareness after execution.
          */
         iii_drone::adapters::CombinedDroneAwarenessAdapter ExpectedAwarenessAfterExecution(const Maneuver & maneuver) override;
+
+        /** True while a blended (blend_to_next) goal's in-motion handover reference is pending. */
+        bool HasPendingBlendHandover() const;
+
+        /** Scheduler-owned check for an applied reference from this goal's stream generation. */
+        void RegisterBlendReferenceAppliedCallback(
+            std::function<bool(const std::string &)> callback
+        );
+
+    protected:
+        iii_drone::control::Reference initializationReference(const State & state) const override;
 
     private:
         /**
@@ -224,29 +236,9 @@ namespace maneuver {
          */
         iii_drone::utils::Atomic<bool> has_failed_ = false;
 
-        /**
-         * @brief Whether an MPC maneuver has entered its final interpolation
-         * settle phase.
-         */
-        iii_drone::utils::Atomic<bool> mpc_settle_active_ = false;
-
-        /**
-         * @brief Whether the final interpolation settle trajectory needs a
-         * reset on the next reference computation.
-         */
-        iii_drone::utils::Atomic<bool> mpc_settle_first_iteration_ = false;
-
-        /**
-         * @brief Frozen target streamed during the final post-MPC interpolation
-         * settle phase.
-         */
-        iii_drone::utils::Atomic<iii_drone::control::Reference> mpc_settle_target_reference_;
-
         rclcpp::Time maneuver_start_time_;
 
         bool threshold_reached_logged_ = false;
-
-        bool settle_threshold_reached_logged_ = false;
 
         bool final_reference_streamed_logged_ = false;
 
@@ -269,7 +261,11 @@ namespace maneuver {
 
         bool active_blend_to_next_ = false;
 
+        std::function<bool(const std::string &)> blend_reference_applied_;
+
         double active_completion_position_tolerance_m_ = 0.0;
+        mutable std::mutex terminal_hold_mutex_;
+        std::shared_ptr<TerminalTrackingHold> terminal_hold_;
 
         /**
          * @brief True when the latest streamed interpolation reference is the
@@ -280,6 +276,17 @@ namespace maneuver {
         ) const;
 
         bool consumePendingBlendStartReference(iii_drone::control::Reference & start_reference);
+        // The blended successor's start: the predecessor's most recently
+        // streamed reference (it keeps flying its own trajectory until the
+        // successor takes over), propagated to now with its own velocity and
+        // acceleration, so position, velocity and acceleration are continuous
+        // at the handover. Requires blend_mutex_ and a fresh pending handover.
+        iii_drone::control::Reference blendStartReferenceLocked(const rclcpp::Time & now) const;
+
+        bool hasFreshPendingBlendStartReferenceLocked(
+            const rclcpp::Time & now,
+            double & age_s
+        ) const;
 
         iii_drone::control::Reference latestStreamedReferenceOrState(const iii_drone::control::State & state) const;
 
@@ -288,8 +295,6 @@ namespace maneuver {
         void prepareBlendCompletionReference(const iii_drone::control::State & state);
 
         iii_drone::control::Reference successReferenceForResult() const;
-
-        iii_drone::control::State stateFromReference(const iii_drone::control::Reference & reference) const;
 
         /**
          * @brief Validates the maneuver parameters.

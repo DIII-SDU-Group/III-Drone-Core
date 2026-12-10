@@ -1,0 +1,271 @@
+#pragma once
+
+/*****************************************************************************/
+// Includes
+/*****************************************************************************/
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <optional>
+#include <stdexcept>
+
+/*****************************************************************************/
+// Class
+/*****************************************************************************/
+
+namespace iii_drone {
+namespace control {
+namespace maneuver {
+
+    /**
+     * @brief Upward push of a vehicle holding a cable from below, commanded as
+     * a vertical acceleration setpoint.
+     *
+     * PX4 turns an acceleration setpoint into thrust = hover thrust * (1 + a/g),
+     * so the push force is set by the target. A velocity setpoint cannot bound
+     * it: the cable stops the vehicle, the velocity error never closes and
+     * PX4's integrator winds thrust up to its maximum.
+     *
+     * PX4 keeps thrust at zero until an upward setpoint takes it out of its
+     * takeoff state machine (and for its spool-up time after arming). The
+     * profile therefore first requests takeoff with a small acceleration and
+     * ramps to the target at a bounded jerk only while PX4 applies the push:
+     * it reports the vehicle airborne and its position controller commands
+     * thrust. Far above the ground PX4 reports airborne as soon as it arms,
+     * so the land detector alone does not show that thrust is on.
+     */
+    class CablePushProfile {
+    public:
+        using Clock = std::chrono::steady_clock;
+
+        /**
+         * @brief What PX4 reports about the push.
+         */
+        enum class Px4 {
+            /** Airborne and commanding at least kMinPushingThrust. */
+            kPushing,
+            /** Fresh evidence of landed, maybe landed, ground contact or no thrust. */
+            kNotPushing,
+            /** No fresh land-detector or thrust sample. */
+            kUnknown,
+        };
+
+        /**
+         * @brief Normalized thrust above which PX4 applies the push; before
+         * takeoff PX4 commands zero, any push is near hover thrust.
+         */
+        static constexpr double kMinPushingThrust = 0.1;
+
+        static Px4 Classify(bool evidence_fresh, bool airborne, double thrust_up) {
+            if (!evidence_fresh) return Px4::kUnknown;
+            return airborne && thrust_up >= kMinPushingThrust ? Px4::kPushing : Px4::kNotPushing;
+        }
+
+        struct Limits {
+            /**
+             * @brief Acceleration commanded until PX4 applies the push; it
+             * only has to be upward to request takeoff.
+             */
+            double takeoff_request_acceleration_m_s2 = 0.2;
+
+            /**
+             * @brief Ramp rate between accelerations while PX4 pushes.
+             */
+            double jerk_m_s3 = 1.0;
+
+            /**
+             * @brief Time from start within which PX4 must apply the push.
+             */
+            std::chrono::duration<double> start_timeout{8.0};
+        };
+
+        CablePushProfile(
+            double target_acceleration_m_s2,
+            Limits limits,
+            Clock::time_point started_at
+        ) : target_(target_acceleration_m_s2),
+            limits_(limits),
+            started_at_(started_at),
+            acceleration_(limits.takeoff_request_acceleration_m_s2) {
+            if (!(target_ > 0.0) || !std::isfinite(target_)) {
+                throw std::invalid_argument("cable push target acceleration must be positive and finite");
+            }
+            if (!(limits_.takeoff_request_acceleration_m_s2 > 0.0) ||
+                limits_.takeoff_request_acceleration_m_s2 > target_ ||
+                !(limits_.jerk_m_s3 > 0.0) ||
+                !(limits_.start_timeout.count() > 0.0)) {
+                throw std::invalid_argument(
+                    "cable push limits need 0 < takeoff request <= target, a positive jerk and timeout");
+            }
+        }
+
+        /**
+         * @brief Advances the push to now and returns the upward acceleration
+         * to command. The ramp advances only while PX4 applies the push;
+         * unknown holds it. Once PX4 has applied the push, explicit evidence
+         * that it no longer does fails it.
+         */
+        double Update(Clock::time_point now, Px4 px4) {
+            if (px4 == Px4::kPushing) {
+                pushing_seen_ = true;
+            } else if (px4 == Px4::kNotPushing && pushing_seen_) {
+                pushing_lost_ = true;
+            }
+            if (px4 == Px4::kPushing && px4_ == Px4::kPushing && last_update_) {
+                const double dt = std::max(
+                    0.0, std::chrono::duration<double>(now - *last_update_).count());
+                const double step = limits_.jerk_m_s3 * dt;
+                const double remaining = target_ - acceleration_;
+                acceleration_ = std::abs(remaining) <= step
+                    ? target_ : acceleration_ + std::copysign(step, remaining);
+            }
+            last_update_ = now;
+            px4_ = px4;
+            return acceleration_;
+        }
+
+        /**
+         * @brief Changes the acceleration the push ramps to (at least the
+         * takeoff request acceleration).
+         */
+        void SetTarget(double target_acceleration_m_s2) {
+            if (!std::isfinite(target_acceleration_m_s2)) {
+                throw std::invalid_argument("cable push target acceleration must be finite");
+            }
+            target_ = std::max(target_acceleration_m_s2, limits_.takeoff_request_acceleration_m_s2);
+        }
+
+        /**
+         * @brief The push acceleration that makes PX4 command push_ratio times
+         * the thrust the vehicle actually needs to hover.
+         *
+         * PX4 realizes an acceleration setpoint as px4_hover_thrust *
+         * (1 + a/g), with the hover thrust it assumes; measured_hover_thrust is
+         * the thrust the vehicle actually hovers at. The result is capped so
+         * the commanded thrust stays at or below max_thrust and is at least
+         * min_acceleration.
+         */
+        static double CalibratedAcceleration(
+            double push_ratio,
+            double measured_hover_thrust,
+            double px4_hover_thrust,
+            double max_thrust,
+            double min_acceleration
+        ) {
+            constexpr double g = 9.80665;
+            const double wanted = g * (push_ratio * measured_hover_thrust / px4_hover_thrust - 1.0);
+            const double cap = g * (max_thrust / px4_hover_thrust - 1.0);
+            return std::max(min_acceleration, std::min(wanted, cap));
+        }
+
+        double acceleration() const { return acceleration_; }
+
+        double target() const { return target_; }
+
+        /**
+         * @brief PX4 applies the push and it has reached its target.
+         */
+        bool established() const {
+            return px4_ == Px4::kPushing && !pushing_lost_ && acceleration_ == target_;
+        }
+
+        /**
+         * @brief PX4 never applied the push within the timeout, or stopped
+         * applying it (landed, maybe landed, ground contact or no thrust).
+         */
+        bool failed(Clock::time_point now) const {
+            return pushing_lost_ ||
+                (!pushing_seen_ && now - started_at_ > limits_.start_timeout);
+        }
+
+        bool pushingLost() const { return pushing_lost_; }
+
+    private:
+        double target_;
+        Limits limits_;
+        Clock::time_point started_at_;
+        double acceleration_;
+        std::optional<Clock::time_point> last_update_;
+        Px4 px4_ = Px4::kUnknown;
+        bool pushing_seen_ = false;
+        bool pushing_lost_ = false;
+    };
+
+    /**
+     * @brief Bounds the vertical speed of the cable push.
+     *
+     * Pressed against the conductor the vehicle does not move, so the
+     * acceleration setpoint only sets the push force. Once the gripper has
+     * opened, or if the vehicle slips off the conductor, nothing stops it:
+     * the push's acceleration above hover would accelerate it upward without
+     * bound until CableTakeoff takes over. The guard trips when the vehicle
+     * rises faster than kMaxRiseVelocity for kRiseVelocityHold (filters
+     * estimator noise) or more than kMaxRise above where the push started;
+     * from then on the push commands a zero vertical velocity instead (a
+     * hover hold) for the rest of this push. With a 1.8 m/s^2 push above
+     * hover the vehicle trips the guard about 0.25 s after it is free, at
+     * about 0.45 m/s and 0.06 m of rise.
+     *
+     * The cable landing's latch push starts at a contact declared from the
+     * conductor estimate (the gripper at capture height), while the vehicle
+     * still ascends at the line PID's 0.2 m/s; in SIM the gripper was then
+     * 5-13 cm below the conductor and reached it rising at about 0.4 m/s, so
+     * the speed criterion aborted genuine landings (2026-12-10). That push
+     * gives the speed criterion a contact allowance: it applies only once the
+     * vehicle has risen more than the allowance above where the push started
+     * (kMaxRise still applies throughout).
+     */
+    class CablePushRiseGuard {
+    public:
+        using Clock = std::chrono::steady_clock;
+
+        CablePushRiseGuard() = default;
+        /** The speed criterion applies only above this rise (m). */
+        explicit CablePushRiseGuard(double contact_allowance_m)
+        : contact_allowance_m_(std::isfinite(contact_allowance_m) && contact_allowance_m > 0.0
+            ? std::min(contact_allowance_m, kMaxRise) : 0.0) {}
+
+        static constexpr double kMaxRiseVelocity = 0.3;
+        static constexpr std::chrono::milliseconds kRiseVelocityHold{100};
+        static constexpr double kMaxRise = 0.3;
+
+        /**
+         * @brief Advances the guard with the vehicle's vertical position and
+         * velocity (z up); returns whether the push must hold altitude.
+         * Non-finite samples leave it unchanged.
+         */
+        bool Update(Clock::time_point now, double z, double vz) {
+            if (tripped_) return true;
+            if (!std::isfinite(z) || !std::isfinite(vz)) return false;
+            if (!start_z_) start_z_ = z;
+            if (vz > kMaxRiseVelocity && z - *start_z_ > contact_allowance_m_) {
+                if (!rising_since_) rising_since_ = now;
+            } else {
+                rising_since_.reset();
+            }
+            const bool rising = rising_since_ && now - *rising_since_ >= kRiseVelocityHold;
+            if (rising || z - *start_z_ > kMaxRise) {
+                tripped_ = true;
+                trip_vz_ = vz;
+                trip_rise_ = z - *start_z_;
+            }
+            return tripped_;
+        }
+
+        bool tripped() const { return tripped_; }
+        double trip_vz() const { return trip_vz_; }
+        double trip_rise() const { return trip_rise_; }
+
+    private:
+        double contact_allowance_m_ = 0.0;
+        std::optional<double> start_z_;
+        std::optional<Clock::time_point> rising_since_;
+        bool tripped_ = false;
+        double trip_vz_ = 0.0;
+        double trip_rise_ = 0.0;
+    };
+
+} // namespace maneuver
+} // namespace control
+} // namespace iii_drone

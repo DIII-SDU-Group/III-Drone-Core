@@ -5,6 +5,7 @@
 #include <iii_drone_core/control/maneuver/fly_to_position_maneuver_server.hpp>
 
 #include <cmath>
+#include <utility>
 
 using namespace iii_drone::control::maneuver;
 using namespace iii_drone::control;
@@ -65,6 +66,12 @@ FlyToPositionManeuverServer::FlyToPositionManeuverServer(
 
 }
 
+void FlyToPositionManeuverServer::RegisterBlendReferenceAppliedCallback(
+    std::function<bool(const std::string &)> callback
+) {
+    blend_reference_applied_ = std::move(callback);
+}
+
 bool FlyToPositionManeuverServer::CanExecuteManeuver(
     const Maneuver & maneuver,
     const iii_drone::adapters::CombinedDroneAwarenessAdapter & drone_awareness
@@ -75,6 +82,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver type is not FlyToPosition"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not FlyToPosition");
         return false;
     }
 
@@ -83,14 +91,13 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not flight-capable"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed and flying with a valid position");
         return false;
     }
 
     if (!drone_awareness.offboard()) {
-        RCLCPP_WARN(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode"
-        );
+        logNotOffboard("FlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
         return false;
     }
 
@@ -103,6 +110,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver parameters are invalid"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver parameters are invalid");
         return false;
     }
 
@@ -159,7 +167,7 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
 
     std::lock_guard<std::mutex> reference_generation_lock(reference_generation_mutex_);
 
-    RCLCPP_INFO(
+    RCLCPP_DEBUG(
         node()->get_logger(),
         "FlyToPositionManeuverServer::startExecution(): Starting execution of maneuver."
     );
@@ -197,7 +205,7 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
 
     RCLCPP_INFO(
         node()->get_logger(),
-        "FlyToPositionManeuverServer::startExecution(): Target position=[%.3f, %.3f, %.3f], raw target yaw=%.3f, shortest target yaw=%.3f, current yaw=%.3f, yaw error=%.3f",
+        "fly_to_position started: target [%.3f, %.3f, %.3f] m, raw target yaw %.3f rad, shortest target yaw %.3f rad, current yaw %.3f rad, yaw error %.3f rad",
         target_position_in_world_frame[0],
         target_position_in_world_frame[1],
         target_position_in_world_frame[2],
@@ -218,30 +226,34 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
     }
 
     first_iteration_ = true;
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        terminal_hold_.reset();
+    }
     has_failed_ = false;
-    mpc_settle_active_ = false;
-    mpc_settle_first_iteration_ = false;
     active_blend_to_next_ = fly_to_position_maneuver_params.blend_to_next;
     active_completion_position_tolerance_m_ =
         fly_to_position_maneuver_params.completion_position_tolerance_m;
     maneuver_start_time_ = node()->now();
     threshold_reached_logged_ = false;
-    settle_threshold_reached_logged_ = false;
     final_reference_streamed_logged_ = false;
     success_timing_logged_ = false;
 
     Reference blend_start_reference;
+    // Take the blended predecessor's start before clearing its latest
+    // streamed reference: the handover continues from where it is now.
+    const bool has_blend_start = consumePendingBlendStartReference(blend_start_reference);
     {
         std::lock_guard<std::mutex> lock(blend_mutex_);
         latest_streamed_reference_.reset();
         blend_completion_reference_.reset();
         initial_blend_start_reference_.reset();
     }
-    if (consumePendingBlendStartReference(blend_start_reference)) {
+    if (has_blend_start) {
         std::lock_guard<std::mutex> lock(blend_mutex_);
         initial_blend_start_reference_ = blend_start_reference;
         latest_streamed_reference_ = blend_start_reference;
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
             node()->get_logger(),
             "FlyToPositionManeuverServer::startExecution(): Consuming pending blend start reference. position=[%.3f, %.3f, %.3f], yaw=%.3f, velocity=[%.3f, %.3f, %.3f], yaw_rate=%.3f, acceleration=[%.3f, %.3f, %.3f], yaw_acceleration=%.3f",
             blend_start_reference.position()(0),
@@ -258,6 +270,17 @@ void FlyToPositionManeuverServer::startExecution(Maneuver & maneuver) {
             blend_start_reference.yaw_acceleration()
         );
     }
+    if (const auto terminal_seed = consumeTerminalStartReference(maneuver.requestIdentity())) {
+        if (active_blend_to_next_) {
+            has_failed_ = true;
+            RCLCPP_ERROR(node()->get_logger(),
+                "FlyToPosition: a terminal hold cannot seed a blended goal");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(blend_mutex_);
+        initial_blend_start_reference_ = *terminal_seed;
+        latest_streamed_reference_ = *terminal_seed;
+    }
 
     cda_handler->ClearTarget();
 
@@ -272,6 +295,31 @@ FlyToPositionManeuverServer::controlledCancellationConfig() const {
     return controlledCancellationConfigFrom(configuration_);
 }
 
+Reference FlyToPositionManeuverServer::initializationReference(const State & state) const {
+    const rclcpp::Time now = node()->now();
+    const auto terminal_initialization = ManeuverServer::initializationReference(state);
+    if (terminal_initialization.position().allFinite() &&
+        terminal_initialization.velocity().allFinite() &&
+        terminal_initialization.acceleration().allFinite()) {
+        return terminal_initialization.CopyWithNewStamp(now);
+    }
+    {
+        std::lock_guard<std::mutex> lock(blend_mutex_);
+        double age_s = 0.0;
+        if (hasFreshPendingBlendStartReferenceLocked(now, age_s)) {
+            return blendStartReferenceLocked(now).CopyWithNans();
+        }
+        if (pending_blend_start_reference_) {
+            RCLCPP_DEBUG(
+                node()->get_logger(),
+                "FlyToPositionManeuverServer::initializationReference(): Ignoring stale pending blend reference. age=%.3f s",
+                age_s
+            );
+        }
+    }
+    return ManeuverServer::initializationReference(state);
+}
+
 bool FlyToPositionManeuverServer::rebaseExecution(
     const State & stopped_state,
     std::string & reason
@@ -284,8 +332,6 @@ bool FlyToPositionManeuverServer::rebaseExecution(
     const Reference anchor(stopped_state);
     first_iteration_ = true;
     has_failed_ = false;
-    mpc_settle_active_ = false;
-    mpc_settle_first_iteration_ = false;
     maneuver_start_time_ = node()->now();
     {
         std::lock_guard<std::mutex> blend_lock(blend_mutex_);
@@ -300,40 +346,23 @@ bool FlyToPositionManeuverServer::rebaseExecution(
 Reference FlyToPositionManeuverServer::computeReference(const State & state) {
 
     std::lock_guard<std::mutex> reference_generation_lock(reference_generation_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        if (terminal_hold_) return terminal_hold_->GetReference();
+    }
 
-    const bool use_mpc = configuration_->GetParameter("/control/maneuver_controller/fly_to_position_use_mpc").as_bool();
-    bool reset, set_reference;
+    const bool reset = first_iteration_;
+    const bool set_reference = first_iteration_;
     Reference target_reference = target_reference_;
-    bool compute_with_mpc = use_mpc;
 
-    if (mpc_settle_active_) {
-        reset = set_reference = mpc_settle_first_iteration_;
-        target_reference = mpc_settle_target_reference_;
-        compute_with_mpc = false;
-        RCLCPP_DEBUG(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::computeReference(): Using post-MPC interpolation settle"
-        );
-    } else {
-        reset = set_reference = first_iteration_;
-    }
-
-    if (!mpc_settle_active_ && use_mpc) {
-        RCLCPP_DEBUG(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::computeReference(): Using MPC"
-        );
-    } else {
-        RCLCPP_DEBUG(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::computeReference(): Using interpolation"
-        );
-    }
+    RCLCPP_DEBUG(
+        node()->get_logger(),
+        "FlyToPositionManeuverServer::computeReference(): Using interpolation"
+    );
 
     Reference ref;
     
     try {
-        State computation_state = state;
         std::optional<Reference> computation_start_reference;
         {
             std::lock_guard<std::mutex> lock(blend_mutex_);
@@ -342,8 +371,8 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
                 initial_blend_start_reference_.reset();
             }
         }
-        if (computation_start_reference && !compute_with_mpc) {
-            RCLCPP_INFO(
+        if (computation_start_reference) {
+            RCLCPP_DEBUG(
                 node()->get_logger(),
                 "FlyToPositionManeuverServer::computeReference(): Generating blended interpolation from full start reference. acceleration=[%.3f, %.3f, %.3f], yaw_acceleration=%.3f",
                 computation_start_reference->acceleration()(0),
@@ -359,20 +388,16 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
                 trajectory_mode_t::positional
             );
         } else {
-            if (computation_start_reference) {
-                computation_state = stateFromReference(*computation_start_reference);
-            }
             ref = trajectory_generator_client_->ComputeReference(
-                computation_state,
+                state,
                 target_reference,
                 set_reference,
                 reset,
-                trajectory_mode_t::positional,
-                compute_with_mpc
+                trajectory_mode_t::positional
             );
         }
     } catch (std::runtime_error & e) {
-        RCLCPP_ERROR(
+        RCLCPP_ERROR(  // log: once-per-goal (the maneuver fails)
             node()->get_logger(),
             "FlyToPositionManeuverServer::computeReference(): %s",
             e.what()
@@ -389,19 +414,42 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
 
     }
 
-    if (mpc_settle_first_iteration_) {
-
-        mpc_settle_first_iteration_ = false;
-
-    }
-
     storeLatestStreamedReference(ref);
+
+    // The nominal interpolation must have reached its original stationary
+    // endpoint before correction begins.
+    // The normal FTP contract has no CableAware clearance envelope.
+    if (!has_failed_ && !active_blend_to_next_ &&
+        interpolationFinalReferenceStreamed(target_reference_) &&
+        (ref.position() - target_reference_->position()).norm() <= kFinalReferencePositionToleranceM &&
+        ref.velocity().norm() <= kFinalReferenceVelocityToleranceMps &&
+        ref.acceleration().norm() <= kFinalReferenceAccelerationToleranceMps2) {
+        auto limits = TerminalPositionTrackingController::Limits{};
+        limits.arrival_tolerance_m = active_completion_position_tolerance_m_ > 0.0
+            ? active_completion_position_tolerance_m_
+            : configuration_->GetParameter(
+                "/control/maneuver_controller/reached_position_euclidean_distance_threshold").as_double();
+        auto hold = std::make_shared<TerminalTrackingHold>(
+            target_reference_, awareness_handler(), node()->get_clock(),
+            TerminalTrackingHold::Clearance{}, 0.0, limits);
+        {
+            std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+            terminal_hold_ = hold;
+        }
+        auto hover = std::static_pointer_cast<HoverManeuverServer>(
+            registered_maneuvers().at(MANEUVER_TYPE_HOVER));
+        hover->AdoptTerminalHold(hold, current_maneuver().Load().requestIdentity());
+        RCLCPP_INFO(node()->get_logger(),  // log: once-per-goal (terminal tracking starts once)
+            "FlyToPosition terminal tracking started: nominal error %.3f m, correction authority %.3f m",
+            (state.position() - target_reference_->position()).norm(), limits.max_offset_m);
+        return hold->GetReference();
+    }
 
     return ref;
 
 }
 
-bool FlyToPositionManeuverServer::hasSucceeded(Maneuver &) {
+bool FlyToPositionManeuverServer::hasSucceeded(Maneuver & maneuver) {
 
     auto cda_handler = awareness_handler();
 
@@ -423,14 +471,13 @@ bool FlyToPositionManeuverServer::hasSucceeded(Maneuver &) {
         distance < active_position_threshold
         && yaw_error < configuration_->GetParameter("/control/maneuver_controller/reached_yaw_error_threshold").as_double();
 
-    const bool use_mpc = configuration_->GetParameter("/control/maneuver_controller/fly_to_position_use_mpc").as_bool();
     bool succeeded = vehicle_reached_target;
     Reference final_target_reference = target_reference_;
     bool final_reference_streamed = false;
 
     if (vehicle_reached_target && !threshold_reached_logged_) {
         threshold_reached_logged_ = true;
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
             node()->get_logger(),
             "FlyToPositionManeuverServer::hasSucceeded(): timing: vehicle reached threshold after %.3f s. distance=%.3f threshold=%.3f yaw_error=%.3f blend_to_next=%s",
             (node()->now() - maneuver_start_time_).seconds(),
@@ -442,6 +489,9 @@ bool FlyToPositionManeuverServer::hasSucceeded(Maneuver &) {
     }
 
     if (active_blend_to_next_ && vehicle_reached_target) {
+        if (!blend_reference_applied_ || !blend_reference_applied_(maneuver.requestIdentity())) {
+            return false;
+        }
         prepareBlendCompletionReference(state);
         if (!success_timing_logged_) {
             success_timing_logged_ = true;
@@ -457,84 +507,30 @@ bool FlyToPositionManeuverServer::hasSucceeded(Maneuver &) {
         return true;
     }
 
-    if (use_mpc) {
-        if (!mpc_settle_active_) {
-            if (!vehicle_reached_target) {
-                return false;
-            }
+    final_reference_streamed = interpolationFinalReferenceStreamed(final_target_reference);
+    if (final_reference_streamed && !final_reference_streamed_logged_) {
+        final_reference_streamed_logged_ = true;
+        RCLCPP_DEBUG(
+            node()->get_logger(),
+            "FlyToPositionManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
+            (node()->now() - maneuver_start_time_).seconds(),
+            distance,
+            yaw_error,
+            vehicle_reached_target ? "true" : "false"
+        );
+    }
+    succeeded = vehicle_reached_target && final_reference_streamed;
+    if (vehicle_reached_target && !succeeded) {
+        RCLCPP_DEBUG(
+            node()->get_logger(),
+            "FlyToPositionManeuverServer::hasSucceeded(): vehicle is within threshold, waiting for interpolation final reference to stream."
+        );
+    }
 
-            mpc_settle_target_reference_ = final_target_reference;
-            mpc_settle_active_ = true;
-            mpc_settle_first_iteration_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): MPC reached threshold; entering final interpolation settle to target position=[%.3f, %.3f, %.3f], yaw=%.3f",
-                final_target_reference.position()(0),
-                final_target_reference.position()(1),
-                final_target_reference.position()(2),
-                final_target_reference.yaw()
-            );
-            return false;
-        }
-
-        final_target_reference = mpc_settle_target_reference_;
-        const double settle_distance = (state.position() - final_target_reference.position()).norm();
-        const double settle_yaw_error = std::abs(shortestYawError(state.yaw(), final_target_reference.yaw()));
-        const bool vehicle_reached_settle_target =
-            settle_distance < terminal_position_threshold
-            && settle_yaw_error < configuration_->GetParameter("/control/maneuver_controller/reached_yaw_error_threshold").as_double();
-        final_reference_streamed = interpolationFinalReferenceStreamed(final_target_reference);
-        if (vehicle_reached_settle_target && !settle_threshold_reached_logged_) {
-            settle_threshold_reached_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): timing: post-MPC settle reached threshold after %.3f s. distance=%.3f yaw_error=%.3f final_reference_streamed=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                settle_distance,
-                settle_yaw_error,
-                final_reference_streamed ? "true" : "false"
-            );
-        }
-        if (final_reference_streamed && !final_reference_streamed_logged_) {
-            final_reference_streamed_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                settle_distance,
-                settle_yaw_error,
-                vehicle_reached_settle_target ? "true" : "false"
-            );
-        }
-        succeeded = vehicle_reached_settle_target && final_reference_streamed;
-        if (!succeeded) {
-            RCLCPP_DEBUG(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): waiting for post-MPC interpolation settle. distance=%.3f yaw_error=%.3f",
-                settle_distance,
-                settle_yaw_error
-            );
-        }
-    } else {
-        final_reference_streamed = interpolationFinalReferenceStreamed(final_target_reference);
-        if (final_reference_streamed && !final_reference_streamed_logged_) {
-            final_reference_streamed_logged_ = true;
-            RCLCPP_INFO(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): timing: interpolation final reference streamed after %.3f s. distance=%.3f yaw_error=%.3f vehicle_reached_threshold=%s",
-                (node()->now() - maneuver_start_time_).seconds(),
-                distance,
-                yaw_error,
-                vehicle_reached_target ? "true" : "false"
-            );
-        }
-        succeeded = vehicle_reached_target && final_reference_streamed;
-        if (vehicle_reached_target && !succeeded) {
-            RCLCPP_DEBUG(
-                node()->get_logger(),
-                "FlyToPositionManeuverServer::hasSucceeded(): vehicle is within threshold, waiting for interpolation final reference to stream."
-            );
-        }
+    if (!active_blend_to_next_) {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        succeeded = succeeded && terminal_hold_ &&
+            terminal_hold_->phase() == TerminalTrackingHold::Phase::Tracking;
     }
 
     if (succeeded) {
@@ -611,6 +607,18 @@ bool FlyToPositionManeuverServer::interpolationFinalReferenceStreamed(
 
 bool FlyToPositionManeuverServer::hasFailed(Maneuver &) {
 
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        if (terminal_hold_ &&
+            (terminal_hold_->phase() == TerminalTrackingHold::Phase::Degraded ||
+             terminal_hold_->phase() == TerminalTrackingHold::Phase::Unrecoverable)) {
+            RCLCPP_ERROR(node()->get_logger(),
+                "FlyToPosition terminal tracking failed: %s",
+                terminal_hold_->failureReason().c_str());
+            return true;
+        }
+    }
+
     auto cda_handler = awareness_handler();
     const auto drone_awareness = cda_handler->adapter();
 
@@ -627,10 +635,7 @@ bool FlyToPositionManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (!cda_handler->offboard()) {
-        RCLCPP_WARN(
-            node()->get_logger(),
-            "FlyToPositionManeuverServer::hasFailed(): Drone is not in offboard mode"
-        );
+        logNotOffboard("FlyToPositionManeuverServer::hasFailed(): Drone is not in offboard mode");
         return true;
     }
 
@@ -685,14 +690,14 @@ void FlyToPositionManeuverServer::publishResultAndFinalize(
             break;
         case MANEUVER_RESULT_TYPE_ABORT:
             result->success = false;
-            result->target_reference = ReferenceAdapter(mpc_settle_active_ ? mpc_settle_target_reference_.Load() : target_reference_.Load()).ToMsg();
+            result->target_reference = ReferenceAdapter(target_reference_.Load()).ToMsg();
             goal_handle->abort(result);
             break;
         case MANEUVER_RESULT_TYPE_CANCEL:
             result->success = false;
             result->target_reference = ReferenceAdapter(
                 controlledCancellationFinalReference().value_or(
-                    mpc_settle_active_ ? mpc_settle_target_reference_.Load() : target_reference_.Load()
+                    target_reference_.Load()
                 )
             ).ToMsg();
             goal_handle->canceled(result);
@@ -701,21 +706,28 @@ void FlyToPositionManeuverServer::publishResultAndFinalize(
 
 }
 
-void FlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver &) {
+void FlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver & maneuver) {
 
     if (active_blend_to_next_) {
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
             node()->get_logger(),
             "FlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(): Keeping FTP reference callback active for blended successor."
         );
         return;
     }
 
-    auto registered_hover_maneuver = registered_maneuvers().find(MANEUVER_TYPE_HOVER);
+    // registered_maneuvers() returns a copy: take the server within this
+    // statement, never an iterator into the temporary map.
+    std::shared_ptr<HoverManeuverServer> hover_maneuver_server = std::static_pointer_cast<HoverManeuverServer>(
+        registered_maneuvers().at(MANEUVER_TYPE_HOVER));
 
-    std::shared_ptr<HoverManeuverServer> hover_maneuver_server = std::static_pointer_cast<HoverManeuverServer>(registered_hover_maneuver->second);
-
-    hover_maneuver_server->Update(successReferenceForResult());
+    std::shared_ptr<TerminalTrackingHold> hold;
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        hold = terminal_hold_;
+    }
+    if (hold) hover_maneuver_server->AdoptTerminalHold(hold, maneuver.requestIdentity());
+    else hover_maneuver_server->Update(successReferenceForResult());
 
     registerCallback(
         std::bind(
@@ -727,6 +739,17 @@ void FlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(const Maneu
 
 }
 
+bool FlyToPositionManeuverServer::hasFreshPendingBlendStartReferenceLocked(
+    const rclcpp::Time & now,
+    double & age_s
+) const {
+    if (!pending_blend_start_reference_) {
+        return false;
+    }
+    age_s = (now - pending_blend_start_time_).seconds();
+    return std::isfinite(age_s) && age_s >= 0.0 && age_s <= kBlendStartReferenceMaxAgeS;
+}
+
 bool FlyToPositionManeuverServer::consumePendingBlendStartReference(Reference & start_reference) {
 
     std::lock_guard<std::mutex> lock(blend_mutex_);
@@ -735,8 +758,9 @@ bool FlyToPositionManeuverServer::consumePendingBlendStartReference(Reference & 
         return false;
     }
 
-    const double age_s = (node()->now() - pending_blend_start_time_).seconds();
-    if (age_s > kBlendStartReferenceMaxAgeS) {
+    const rclcpp::Time now = node()->now();
+    double age_s = 0.0;
+    if (!hasFreshPendingBlendStartReferenceLocked(now, age_s)) {
         RCLCPP_WARN(
             node()->get_logger(),
             "FlyToPositionManeuverServer::consumePendingBlendStartReference(): Discarding stale blend start reference. age=%.3f s",
@@ -746,9 +770,55 @@ bool FlyToPositionManeuverServer::consumePendingBlendStartReference(Reference & 
         return false;
     }
 
-    start_reference = pending_blend_start_reference_->CopyWithNewStamp(node()->now());
+    start_reference = blendStartReferenceLocked(now);
     pending_blend_start_reference_.reset();
     return true;
+
+}
+
+bool FlyToPositionManeuverServer::HasPendingBlendHandover() const {
+
+    std::lock_guard<std::mutex> lock(blend_mutex_);
+    double age_s = 0.0;
+    return hasFreshPendingBlendStartReferenceLocked(node()->now(), age_s);
+
+}
+
+Reference FlyToPositionManeuverServer::blendStartReferenceLocked(const rclcpp::Time & now) const {
+
+    Reference base = *pending_blend_start_reference_;
+    if (latest_streamed_reference_) {
+        try {
+            if (latest_streamed_reference_->stamp() >= base.stamp()) {
+                base = *latest_streamed_reference_;
+            }
+        } catch (const std::runtime_error &) {
+            // Different clock sources: keep the stored handover reference.
+        }
+    }
+    double dt = 0.0;
+    try {
+        dt = (now - base.stamp()).seconds();
+    } catch (const std::runtime_error &) {
+        dt = 0.0;
+    }
+    if (!std::isfinite(dt) || dt < 0.0) dt = 0.0;
+    dt = std::min(dt, kBlendStartReferenceMaxAgeS);
+    const bool derivatives_finite = base.velocity().allFinite() &&
+        base.acceleration().allFinite() && std::isfinite(base.yaw_rate()) &&
+        std::isfinite(base.yaw_acceleration());
+    if (!derivatives_finite || !base.position().allFinite() || !std::isfinite(base.yaw())) {
+        return base.CopyWithNewStamp(now);
+    }
+    return Reference(
+        base.position() + base.velocity() * dt + 0.5 * base.acceleration() * dt * dt,
+        base.yaw() + base.yaw_rate() * dt + 0.5 * base.yaw_acceleration() * dt * dt,
+        base.velocity() + base.acceleration() * dt,
+        base.yaw_rate() + base.yaw_acceleration() * dt,
+        base.acceleration(),
+        base.yaw_acceleration(),
+        now
+    );
 
 }
 
@@ -778,7 +848,7 @@ void FlyToPositionManeuverServer::prepareBlendCompletionReference(const State & 
     pending_blend_start_reference_ = blend_reference;
     pending_blend_start_time_ = node()->now();
 
-    RCLCPP_INFO(
+    RCLCPP_DEBUG(
         node()->get_logger(),
         "FlyToPositionManeuverServer::prepareBlendCompletionReference(): Stored blend handoff reference. position=[%.3f, %.3f, %.3f], yaw=%.3f, velocity=[%.3f, %.3f, %.3f], yaw_rate=%.3f",
         blend_reference.position()(0),
@@ -799,19 +869,7 @@ Reference FlyToPositionManeuverServer::successReferenceForResult() const {
     if (blend_completion_reference_) {
         return blend_completion_reference_->CopyWithNewStamp(node()->now());
     }
-    return mpc_settle_active_ ? mpc_settle_target_reference_.Load() : target_reference_.Load();
-
-}
-
-State FlyToPositionManeuverServer::stateFromReference(const Reference & reference) const {
-
-    return State(
-        reference.position(),
-        reference.velocity(),
-        reference.yaw(),
-        vector_t(0.0, 0.0, reference.yaw_rate()),
-        reference.stamp()
-    );
+    return target_reference_.Load();
 
 }
 
@@ -826,6 +884,9 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             "FlyToPositionManeuverServer::validateManeuverParameters(): Invalid completion position tolerance %.3f m",
             static_cast<double>(maneuver_params.completion_position_tolerance_m)
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "invalid completion position tolerance %.3f m",
+            static_cast<double>(maneuver_params.completion_position_tolerance_m));
         return false;
     }
 
@@ -842,6 +903,8 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             maneuver_params.frame_id.c_str(),
             ex.what()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target frame '%s' is not available", maneuver_params.frame_id.c_str());
         return false;
     }
 
@@ -862,6 +925,10 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             cda_handler->ground_altitude_estimate(),
             configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target is %.2f m above the ground, below the minimum of %.2f m",
+            target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate(),
+            configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double());
     }
 
     return target_position_valid;

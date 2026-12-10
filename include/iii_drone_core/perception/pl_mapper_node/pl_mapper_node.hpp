@@ -63,8 +63,11 @@
 #include <iii_drone_core/utils/math.hpp>
 #include <iii_drone_core/utils/types.hpp>
 #include <iii_drone_core/utils/atomic.hpp>
+#include <iii_drone_core/utils/sustained_condition.hpp>
 
 #include <iii_drone_core/perception/powerline.hpp>
+#include <iii_drone_core/perception/body_exclusion_filter.hpp>
+#include <iii_drone_core/perception/powerline_estimate.hpp>
 
 #include <iii_drone_core/adapters/powerline_adapter.hpp>
 #include <iii_drone_core/adapters/single_line_adapter.hpp>
@@ -254,8 +257,10 @@ private:
         std::shared_ptr<iii_drone_interfaces::srv::PLMapperCommand::Response> response
     );
 
-    std::shared_ptr<tf2_ros::TransformListener> transform_listener_{nullptr};
+    // Declared before the listener so it is destroyed after it: the
+    // listener's spin thread writes into the buffer until it is joined.
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+    std::shared_ptr<tf2_ros::TransformListener> transform_listener_{nullptr};
 
     /**
      * @brief Timer for predicting the powerline position estimates
@@ -268,19 +273,30 @@ private:
     Powerline::SharedPtr powerline_;
 
     /**
-     * @brief Rotation matrix from drone to mmWave frame
+     * @brief The static radar mount: maps points from the mmWave frame into
+     * the drone frame (looked up once at activation, applied with tf2's own
+     * transform math so it equals a per-point TF transform).
     */
-    iii_drone::types::rotation_matrix_t R_drone_to_mmw_;
-
-    /**
-     * @brief Translation vector from drone to mmWave frame
-    */
-    iii_drone::types::vector_t v_drone_to_mmw_;
+    tf2::Transform drone_from_mmwave_;
 
     /**
      * @brief Direction of detected powerline
     */
     iii_drone::types::quaternion_t pl_direction_;
+
+    /**
+     * @brief True only after a measured powerline direction has arrived.
+     *
+     * Radar points received before this gate opens are deliberately ignored;
+     * projecting them with a default quaternion permanently corrupts the
+     * overview geometry.
+     */
+    bool pl_direction_ready_{false};
+
+    /**
+     * @brief The state timer's check for a stopped radar stream (logging only).
+     */
+    void checkMmWaveStall();
 
     /**
      * @brief Callback for running predict step of Kalman filter when in running state,
@@ -315,7 +331,31 @@ private:
      * 
      * @return void
     */
-    void publishPowerline(const Powerline & powerline) const;
+    // The Powerline message's estimate for the lines a state publishes
+    // (PowerlineEstimate).
+    uint8_t EstimateForState(pl_mapper_state_t state) const;
+    static MapperState ToMapperState(pl_mapper_state_t state);
+
+    void publishPowerline(const Powerline & powerline, uint8_t estimate) const;
+
+    // Radar returns from the aircraft itself, dropped before the mapper:
+    // /perception/pl_mapper/body_exclusion_boxes, parsed when it changes.
+    BodyExclusionFilter body_filter_;
+    std::vector<double> body_filter_source_;
+    const BodyExclusionFilter & currentBodyFilter();
+
+    // Stamp of the last radar scan fused into the lines (0: none since reset).
+    std::atomic<int64_t> last_measurement_ns_{0};
+
+    // Logging (edge-triggered): a missing world->drone transform that lasts,
+    // a radar stream that stops while RUNNING (checked by the state timer),
+    // and the wait for the first powerline direction.
+    iii_drone::utils::SustainedCondition tf_missing_{std::chrono::seconds(2)};
+    std::atomic<int64_t> last_mmwave_receipt_steady_ns_{0};
+    int64_t mmwave_running_since_steady_ns_{0};
+    bool mmwave_was_running_{false};
+    bool mmwave_stall_reported_{false};
+    std::atomic<bool> waiting_for_direction_reported_{false};
 
     /**
      * @brief Publishes point cloud data on a given publisher

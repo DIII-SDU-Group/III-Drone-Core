@@ -1,6 +1,7 @@
 #include <iii_drone_core/control/maneuver/cable_aware_fly_to_position_maneuver_server.hpp>
 
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <future>
 #include <limits>
@@ -77,6 +78,7 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
 ) const {
     if (maneuver.maneuver_type() != MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION) {
         RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver type is not CableAwareFlyToPosition");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not CableAwareFlyToPosition");
         return false;
     }
     if (!isFlightCapableForPositionFlight(drone_awareness)) {
@@ -84,16 +86,19 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not flight-capable"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed and flying with a valid position");
         return false;
     }
     if (!drone_awareness.offboard()) {
-        RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode");
+        logNotOffboard("CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
         return false;
     }
 
     fly_to_position_maneuver_params_t maneuver_params(maneuver.maneuver_params());
     if (!validateManeuverParameters(maneuver_params)) {
         RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver parameters are invalid");
+        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver parameters are invalid");
         return false;
     }
     const auto stored_powerline = storedPowerlineOverview();
@@ -102,6 +107,7 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): No stored powerline overview available; rejecting cable-aware fly-to-position"
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason("no stored powerline overview to keep the clearance against");
         return false;
     }
     if (!targetSatisfiesCableClearance(maneuver_params, stored_powerline.value())) {
@@ -178,7 +184,21 @@ void CableAwareFlyToPositionManeuverServer::startExecution(Maneuver & maneuver) 
     first_iteration_ = true;
     waiting_for_initial_plan_ = false;
     has_failed_ = false;
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        terminal_hold_.reset();
+        execution_powerline_ = storedPowerlineOverview();
+    }
+    {
+        std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+        terminal_seed_ = consumeTerminalStartReference(maneuver.requestIdentity());
+    }
     cda_handler->ClearTarget();
+}
+
+Reference CableAwareFlyToPositionManeuverServer::planningHoldReference(const State & state) const {
+    std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+    return terminal_seed_ ? terminal_seed_->CopyWithNewStamp(node()->now()) : Reference(state);
 }
 
 bool CableAwareFlyToPositionManeuverServer::canCancel() {
@@ -201,12 +221,22 @@ bool CableAwareFlyToPositionManeuverServer::rebaseExecution(
     first_iteration_ = true;
     waiting_for_initial_plan_ = false;
     has_failed_ = false;
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        terminal_hold_.reset();
+    }
     reason = "replanned cable-aware flight from stopped state";
     return true;
 }
 
 Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & state) {
     try {
+        {
+            std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+            if (terminal_hold_) {
+                return terminal_hold_->GetReference();
+            }
+        }
         if (first_iteration_) {
             trajectory_generator_client_->Reset(state);
             trajectory_generator_client_->ComputeReferenceTrajectoryAsync(
@@ -214,25 +244,30 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 target_reference_,
                 true,
                 true,
-                trajectory_mode_t::cable_aware,
-                false
+                trajectory_mode_t::cable_aware
             );
             first_iteration_ = false;
             waiting_for_initial_plan_ = true;
-            RCLCPP_INFO(
+            bool seeded = false;
+            {
+                std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+                seeded = terminal_seed_.has_value();
+            }
+            RCLCPP_INFO(  // log: once-per-goal (first iteration)
                 node()->get_logger(),
-                "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request; holding current position until trajectory is available."
+                "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request; holding %s until trajectory is available.",
+                seeded ? "the predecessor's terminal rest command" : "current position"
             );
-            return Reference(state);
+            return planningHoldReference(state);
         }
 
         if (waiting_for_initial_plan_) {
             if (!trajectory_generator_client_->done()) {
                 RCLCPP_DEBUG(
                     node()->get_logger(),
-                    "CableAwareFlyToPositionManeuverServer::computeReference(): Waiting for initial cable-aware trajectory; holding current position."
+                    "CableAwareFlyToPositionManeuverServer::computeReference(): Waiting for initial cable-aware trajectory; holding."
                 );
-                return Reference(state);
+                return planningHoldReference(state);
             }
             if (!trajectory_generator_client_->lastRequestSucceeded()) {
                 throw std::runtime_error(
@@ -241,7 +276,11 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 );
             }
             waiting_for_initial_plan_ = false;
-            RCLCPP_INFO(
+            {
+                std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+                terminal_seed_.reset();
+            }
+            RCLCPP_INFO(  // log: edge waiting_for_initial_plan_
                 node()->get_logger(),
                 "CableAwareFlyToPositionManeuverServer::computeReference(): Initial cable-aware trajectory ready; streaming planned references."
             );
@@ -259,14 +298,58 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
 
         Reference ref = trajectory.references().front();
 
+        // The planner's stationary nominal endpoint is the only entry to the
+        // bounded terminal correction. Transit and cable-relative control
+        // retain their existing reference generation.
+        const bool terminal_reference =
+            (ref.position() - target_reference_->position()).norm() <= 1.0e-4 &&
+            ref.velocity().allFinite() && ref.velocity().norm() <= 1.0e-5 &&
+            ref.acceleration().allFinite() && ref.acceleration().norm() <= 1.0e-5 &&
+            std::isfinite(ref.yaw_rate()) && std::abs(ref.yaw_rate()) <= 1.0e-5 &&
+            std::isfinite(ref.yaw_acceleration()) &&
+            std::abs(ref.yaw_acceleration()) <= 1.0e-5;
+        if (terminal_reference && execution_powerline_) {
+            const auto powerline = *execution_powerline_;
+            auto clearance = [this, powerline](const point_t & point) {
+                double minimum = std::numeric_limits<double>::infinity();
+                for (const auto & line : powerline.single_line_adapters()) {
+                    minimum = std::min(minimum, distanceToCable(point, powerline, line));
+                }
+                return minimum;
+            };
+            // The hold (and the Hover that adopts it) reads the clearance and
+            // the arrival tolerance at every evaluation.
+            const auto configuration = configuration_;
+            auto hold = std::make_shared<TerminalTrackingHold>(
+                target_reference_, awareness_handler(), node()->get_clock(),
+                std::move(clearance),
+                [configuration] {
+                    return getDoubleParameter(configuration,
+                        "/control/trajectory_generator/cable_aware_clearance_m", 1.0);
+                },
+                [configuration] {
+                    return configuration->GetParameter(
+                        "/control/maneuver_controller/reached_position_euclidean_distance_threshold"
+                    ).as_double();
+                }
+            );
+            {
+                std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+                terminal_hold_ = hold;
+            }
+            std::static_pointer_cast<HoverManeuverServer>(
+                registered_maneuvers().at(MANEUVER_TYPE_HOVER))
+                ->AdoptTerminalHold(hold, current_maneuver().Load().requestIdentity());
+            return hold->GetReference();
+        }
+
         if (!trajectory_generator_client_->busy()) {
             trajectory_generator_client_->ComputeReferenceTrajectoryAsync(
                 state,
                 target_reference_,
                 false,
                 false,
-                trajectory_mode_t::cable_aware,
-                false
+                trajectory_mode_t::cable_aware
             );
         } else {
             RCLCPP_DEBUG(
@@ -277,13 +360,19 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
 
         return ref;
     } catch (std::runtime_error & e) {
-        RCLCPP_ERROR(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::computeReference(): %s", e.what());
+        RCLCPP_ERROR(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::computeReference(): %s", e.what());  // log: once-per-goal (the maneuver fails)
         has_failed_ = true;
         return Reference(state);
     }
 }
 
 bool CableAwareFlyToPositionManeuverServer::hasSucceeded(Maneuver &) {
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        if (terminal_hold_ && terminal_hold_->phase() != TerminalTrackingHold::Phase::Tracking) {
+            return false;
+        }
+    }
     auto cda_handler = awareness_handler();
     State state = cda_handler->GetState();
     double distance = (state.position() - target_reference_->position()).norm();
@@ -297,6 +386,16 @@ bool CableAwareFlyToPositionManeuverServer::hasSucceeded(Maneuver &) {
 }
 
 bool CableAwareFlyToPositionManeuverServer::hasFailed(Maneuver &) {
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        if (terminal_hold_ &&
+            (terminal_hold_->phase() == TerminalTrackingHold::Phase::Degraded ||
+             terminal_hold_->phase() == TerminalTrackingHold::Phase::Unrecoverable)) {
+            RCLCPP_ERROR(node()->get_logger(), "CableAware terminal tracking failed: %s",
+                terminal_hold_->failureReason().c_str());
+            return true;
+        }
+    }
     auto cda_handler = awareness_handler();
     const auto drone_awareness = cda_handler->adapter();
     if (!isFlightCapableForPositionFlight(drone_awareness)) {
@@ -310,7 +409,7 @@ bool CableAwareFlyToPositionManeuverServer::hasFailed(Maneuver &) {
         return true;
     }
     if (!cda_handler->offboard()) {
-        RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::hasFailed(): Drone is not in offboard mode");
+        logNotOffboard("CableAwareFlyToPositionManeuverServer::hasFailed(): Drone is not in offboard mode");
         return true;
     }
     if (!cda_handler->armed()) {
@@ -361,10 +460,21 @@ void CableAwareFlyToPositionManeuverServer::publishResultAndFinalize(
     }
 }
 
-void CableAwareFlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver &) {
-    auto registered_hover_maneuver = registered_maneuvers().find(MANEUVER_TYPE_HOVER);
-    std::shared_ptr<HoverManeuverServer> hover_maneuver_server = std::static_pointer_cast<HoverManeuverServer>(registered_hover_maneuver->second);
-    hover_maneuver_server->Update(target_reference_);
+void CableAwareFlyToPositionManeuverServer::registerReferenceCallbackOnSuccess(const Maneuver & maneuver) {
+    // registered_maneuvers() returns a copy: take the server within this
+    // statement, never an iterator into the temporary map.
+    std::shared_ptr<HoverManeuverServer> hover_maneuver_server = std::static_pointer_cast<HoverManeuverServer>(
+        registered_maneuvers().at(MANEUVER_TYPE_HOVER));
+    std::shared_ptr<TerminalTrackingHold> hold;
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        hold = terminal_hold_;
+    }
+    if (hold) {
+        hover_maneuver_server->AdoptTerminalHold(std::move(hold), maneuver.requestIdentity());
+    } else {
+        hover_maneuver_server->Update(target_reference_);
+    }
     registerCallback(std::bind(&HoverManeuverServer::GetReference, hover_maneuver_server, std::placeholders::_1));
 }
 
@@ -526,6 +636,9 @@ bool CableAwareFlyToPositionManeuverServer::targetSatisfiesCableClearance(
             minimum_distance_m,
             clearance_m
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target is %.2f m from conductor %d, inside the %.2f m cable clearance",
+            minimum_distance_m, closest_line_id, clearance_m);
         return false;
     }
 
