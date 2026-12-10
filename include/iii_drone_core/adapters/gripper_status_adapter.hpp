@@ -18,7 +18,7 @@
 /*****************************************************************************/
 // III-Drone-Interfaces:
 
-#include <iii_drone_interfaces/msg/gripper_status.hpp>
+#include <magnetic_charger_gripper_interfaces/msg/gripper_status.hpp>
 
 /*****************************************************************************/
 // Class
@@ -46,14 +46,14 @@ namespace adapters {
          * 
          * @param msg The III-Drone-Interfaces::GripperStatus msg.
          */
-        GripperStatusAdapter(const iii_drone_interfaces::msg::GripperStatus &msg);
+        GripperStatusAdapter(const magnetic_charger_gripper_interfaces::msg::GripperStatus &msg);
 
         /**
          * @brief Update the adapter from a III-Drone-Interfaces::GripperStatus msg.
          * 
          * @param msg The III-Drone-Interfaces::GripperStatus msg.
          */
-        void UpdateFromMsg(const iii_drone_interfaces::msg::GripperStatus &msg);
+        void UpdateFromMsg(const magnetic_charger_gripper_interfaces::msg::GripperStatus &msg);
 
         /**
          * @brief Is open getter.

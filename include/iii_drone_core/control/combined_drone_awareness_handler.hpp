@@ -47,9 +47,9 @@
 // III-Drone-Interfaces:
 
 #include <iii_drone_interfaces/msg/powerline.hpp>
-#include <iii_drone_interfaces/msg/gripper_status.hpp>
-#include <iii_drone_interfaces/msg/gripper_command_state.hpp>
-#include <iii_drone_interfaces/msg/charger_status.hpp>
+#include <magnetic_charger_gripper_interfaces/msg/gripper_status.hpp>
+#include <magnetic_charger_gripper_interfaces/msg/gripper_command_state.hpp>
+#include <magnetic_charger_gripper_interfaces/msg/charger_status.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <iii_drone_interfaces/msg/target.hpp>
 #include <iii_drone_interfaces/msg/combined_drone_awareness.hpp>
@@ -853,7 +853,7 @@ namespace control {
 		/**
 		 * @brief Gripper status subscription
 		 */
-		rclcpp::Subscription<iii_drone_interfaces::msg::GripperStatus>::SharedPtr gripper_status_sub_;
+		rclcpp::Subscription<magnetic_charger_gripper_interfaces::msg::GripperStatus>::SharedPtr gripper_status_sub_;
 
         /**
          * @brief Gripper status adapter history.
@@ -874,10 +874,10 @@ namespace control {
          * @brief The charger/gripper node's commanded state
          * (/payload/charger_gripper/gripper_commanded).
          */
-        rclcpp::Subscription<iii_drone_interfaces::msg::GripperCommandState>::SharedPtr gripper_commanded_sub_;
+        rclcpp::Subscription<magnetic_charger_gripper_interfaces::msg::GripperCommandState>::SharedPtr gripper_commanded_sub_;
 
         /** The charger's status and power (latch evidence with require_charging). */
-        rclcpp::Subscription<iii_drone_interfaces::msg::ChargerStatus>::SharedPtr charger_status_sub_;
+        rclcpp::Subscription<magnetic_charger_gripper_interfaces::msg::ChargerStatus>::SharedPtr charger_status_sub_;
         rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr charging_power_sub_;
 
         /**

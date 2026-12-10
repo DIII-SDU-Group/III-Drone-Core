@@ -34,6 +34,7 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(rclpy REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(iii_drone_interfaces REQUIRED)
+find_package(magnetic_charger_gripper_interfaces REQUIRED)
 find_package(iii_drone_configuration REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(px4_msgs REQUIRED)
@@ -72,6 +73,7 @@ set(dependencies
   cv_bridge
   image_transport
   iii_drone_interfaces
+  magnetic_charger_gripper_interfaces
   iii_drone_configuration
 )
 
@@ -367,13 +369,10 @@ install(TARGETS flight_recorder
 ############
 # Install ##
 ############
-# Install Python modules
+# Install Python modules (the charger/gripper driver itself is
+# magnetic_charger_gripper, src/magnetic-charger-gripper-ros2; III's bench
+# interlock for it is iii_drone_core.payload.bench_interlock).
 ament_python_install_package(${PROJECT_NAME})
-# Install Python executables
-install(PROGRAMS
-  "${PROJECT_SOURCE_DIR}/scripts/payload/charger_gripper_node/charger_gripper_node.py"
-  DESTINATION lib/${PROJECT_NAME}
-)
 
 # Export information to downstream packages
 ament_export_dependencies(ament_cmake ${dependencies})
@@ -416,20 +415,17 @@ if (BUILD_TESTING)
     test/test_logging_lint.py
   )
 
-  ament_add_pytest_test(iii_drone_core_charger_gripper_framing_test
-    test/payload/test_charger_gripper_framing.py
+  # III's bench interlock for the charger/gripper driver
+  # (magnetic_charger_gripper): the rule, and the driver loading it against a
+  # fake board on a pseudo-terminal with Core's awareness and the mission
+  # status faked.
+  ament_add_pytest_test(iii_drone_core_charger_gripper_bench_interlock_test
+    test/payload/test_bench_interlock.py
   )
-
-  ament_add_pytest_test(iii_drone_core_gripper_safety_test
-    test/payload/test_gripper_safety.py
-  )
-
-  # The real node against a fake board on a pseudo-terminal: lifecycle
-  # cycles, kills and respawns, the OPEN gate and the bench override.
-  ament_add_pytest_test(iii_drone_core_charger_gripper_node_integration_test
-    test/payload/test_charger_gripper_node_integration.py
+  ament_add_pytest_test(iii_drone_core_charger_gripper_bench_interlock_integration_test
+    test/payload/test_bench_interlock_integration.py
     RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/test/ros_domain_isolated_runner.py"
-    TIMEOUT 300
+    TIMEOUT 180
   )
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_history_test

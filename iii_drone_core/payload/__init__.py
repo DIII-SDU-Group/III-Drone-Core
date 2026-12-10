@@ -1,1 +1,1 @@
-"""Payload (charger/gripper) helpers without ROS dependencies."""
+"""III's integration of the charger/gripper driver (magnetic_charger_gripper)."""

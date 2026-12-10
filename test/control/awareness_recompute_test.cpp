@@ -13,7 +13,7 @@
 #include <tf2_msgs/msg/tf_message.hpp>
 #include <tf2_ros/buffer.h>
 
-#include <iii_drone_interfaces/msg/gripper_status.hpp>
+#include <magnetic_charger_gripper_interfaces/msg/gripper_status.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -82,7 +82,7 @@ public:
             "/fmu/out/vehicle_odometry", px4_qos);
         local_position_ = publisher_node_->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
             "/fmu/out/vehicle_local_position", px4_qos);
-        gripper_ = publisher_node_->create_publisher<iii_drone_interfaces::msg::GripperStatus>(
+        gripper_ = publisher_node_->create_publisher<magnetic_charger_gripper_interfaces::msg::GripperStatus>(
             "/payload/charger_gripper/gripper_status", 10);
         for (const auto & publisher : std::vector<rclcpp::PublisherBase *>{
                 status_.get(), odometry_.get(), local_position_.get(), gripper_.get()}) {
@@ -127,10 +127,10 @@ public:
     }
 
     void publishGripper(bool open) {
-        iii_drone_interfaces::msg::GripperStatus status;
+        magnetic_charger_gripper_interfaces::msg::GripperStatus status;
         status.gripper_status = open
-            ? iii_drone_interfaces::msg::GripperStatus::GRIPPER_STATUS_OPEN
-            : iii_drone_interfaces::msg::GripperStatus::GRIPPER_STATUS_CLOSED;
+            ? magnetic_charger_gripper_interfaces::msg::GripperStatus::GRIPPER_STATUS_OPEN
+            : magnetic_charger_gripper_interfaces::msg::GripperStatus::GRIPPER_STATUS_CLOSED;
         gripper_->publish(status);
     }
 
@@ -146,7 +146,7 @@ private:
     rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr status_;
     rclcpp::Publisher<px4_msgs::msg::VehicleOdometry>::SharedPtr odometry_;
     rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr local_position_;
-    rclcpp::Publisher<iii_drone_interfaces::msg::GripperStatus>::SharedPtr gripper_;
+    rclcpp::Publisher<magnetic_charger_gripper_interfaces::msg::GripperStatus>::SharedPtr gripper_;
     uint64_t sample_us_ = 1000000;
 };
 

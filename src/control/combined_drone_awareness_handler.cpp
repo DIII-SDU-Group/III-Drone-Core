@@ -373,17 +373,17 @@ void CombinedDroneAwarenessHandler::Start() {
 	rclcpp::QoS gripper_sub_qos(rclcpp::KeepLast(1));
 	gripper_sub_qos.best_effort();
 
-    gripper_status_sub_ = node_->create_subscription<iii_drone_interfaces::msg::GripperStatus>(
+    gripper_status_sub_ = node_->create_subscription<magnetic_charger_gripper_interfaces::msg::GripperStatus>(
         "/payload/charger_gripper/gripper_status",
         gripper_sub_qos,
-        [this](const iii_drone_interfaces::msg::GripperStatus::SharedPtr msg) {
+        [this](const magnetic_charger_gripper_interfaces::msg::GripperStatus::SharedPtr msg) {
             if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::gripper_status_sub_: Gripper status received");
             iii_drone::adapters::GripperStatusAdapter adapter(*msg);
             const auto received_at = std::chrono::steady_clock::now();
             {
                 std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
                 gripper_evidence_.OnStatus(
-                    msg->gripper_status == iii_drone_interfaces::msg::GripperStatus::GRIPPER_STATUS_CLOSED,
+                    msg->gripper_status == magnetic_charger_gripper_interfaces::msg::GripperStatus::GRIPPER_STATUS_CLOSED,
                     received_at);
             }
             gripper_status_adapter_history_->Store(adapter);
@@ -397,10 +397,10 @@ void CombinedDroneAwarenessHandler::Start() {
 
     // The charger's status and power arrive with every board frame, before
     // its gripper status: a latch with require_charging needs them.
-    charger_status_sub_ = node_->create_subscription<iii_drone_interfaces::msg::ChargerStatus>(
+    charger_status_sub_ = node_->create_subscription<magnetic_charger_gripper_interfaces::msg::ChargerStatus>(
         "/payload/charger_gripper/charger_status",
         gripper_sub_qos,
-        [this](const iii_drone_interfaces::msg::ChargerStatus::SharedPtr msg) {
+        [this](const magnetic_charger_gripper_interfaces::msg::ChargerStatus::SharedPtr msg) {
             std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
             gripper_evidence_.OnChargerStatus(msg->charger_status, std::chrono::steady_clock::now());
         }
@@ -416,10 +416,10 @@ void CombinedDroneAwarenessHandler::Start() {
 
     // The charger/gripper node's commanded state: CLOSE arms the magnetic
     // gripper. A cable landing needs a fresh commanded CLOSE.
-    gripper_commanded_sub_ = node_->create_subscription<iii_drone_interfaces::msg::GripperCommandState>(
+    gripper_commanded_sub_ = node_->create_subscription<magnetic_charger_gripper_interfaces::msg::GripperCommandState>(
         "/payload/charger_gripper/gripper_commanded",
         rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
-        [this](const iii_drone_interfaces::msg::GripperCommandState::SharedPtr msg) {
+        [this](const magnetic_charger_gripper_interfaces::msg::GripperCommandState::SharedPtr msg) {
             std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
             gripper_evidence_.OnCommanded(msg->command, std::chrono::steady_clock::now());
         }
