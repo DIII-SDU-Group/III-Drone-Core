@@ -9028,7 +9028,8 @@ TEST(ManeuverReferenceClientTransaction, MissionExitCoreStillRejectsUnregistrabl
     released[0] = id;
     EXPECT_EQ(fixture.handleGoal(kRequestA, released), rclcpp_action::GoalResponse::REJECT);
     EXPECT_EQ(fixture.register_calls, 5);
-    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "Could not register maneuver, rejecting goal"), 5U);
+    // One line per refused goal (handleGoal: "<maneuver> goal rejected: <why>").
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "goal rejected: "), 5U);
 }
 
 TEST(ManeuverReferenceClientTransaction, MissionExitAdmissionKeepsNotOffboardWarnUnderOperatorNativeControl) {
