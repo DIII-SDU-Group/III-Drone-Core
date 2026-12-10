@@ -28,6 +28,7 @@
 #include <iii_drone_core/control/maneuver/fly_to_object_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/cable_landing_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/cable_takeoff_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
 #undef protected
 #undef private
 #include <iii_drone_core/control/trajectory_interpolator.hpp>
@@ -10074,4 +10075,90 @@ TEST(FreshStartAfterAnotherConsumer, AHoldItsConsumerStillAppliesIsLeftToTheHand
     stream.last_ack = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     EXPECT_TRUE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
     EXPECT_FALSE(fixture.scheduler.retainedTerminalHold());
+}
+
+// SIM 2026-12-10 (int2, fault flicker): a cable landing whose latch push
+// found no latch switched from the push (2.69 m/s^2) to a position hold in
+// one reference. The mission executor's continuity envelope saw the step and
+// began its bounded reference-loss stop; the tree's cable_takeoff_retry was
+// then refused ("Another handoff or bounded recovery owns the stream"), the
+// recovery failed and the mode exited. A failed push now ramps down to hover
+// inside the envelope, then holds position, and the maneuver fails only then.
+TEST(CableLandingLatchFailure, AFailedPushRampsDownInsideTheContinuityEnvelopeBeforeTheManeuverFails) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    using iii_drone::control::maneuver::ManeuverReferenceSafetyConfig;
+    using iii_drone::control::maneuver::ManeuverReferenceSafetyDecision;
+    using iii_drone::control::maneuver::ManeuverReferenceSafetyGuard;
+    RclcppContext context;
+    CableLandingLockHarness harness("latch_failure_ramp");
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    const auto push = [](double acceleration) {
+        return iii_drone::control::Reference(
+            {NAN, NAN, NAN}, NAN, {0.0, 0.0, NAN}, 0.0, {NAN, NAN, static_cast<float>(acceleration)}, NAN);
+    };
+
+    for (const auto period : {std::chrono::milliseconds(20), std::chrono::milliseconds(100)}) {
+        ManeuverReferenceSafetyGuard guard{ManeuverReferenceSafetyConfig{}};
+        auto received = ManeuverReferenceSafetyGuard::Clock::time_point{};
+        {
+            std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+            landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kPush;
+            landing.latch_push_acceleration_ = 2.69;
+            landing.latch_failure_ramping_ = false;
+        }
+        ASSERT_EQ(guard.observeReference(push(2.69), received).decision, ManeuverReferenceSafetyDecision::ACCEPT);
+        {
+            std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+            landing.failLatchPhase(state, "no confirmed latch within 6.0 s of pushing up (test)");
+            ASSERT_TRUE(landing.latch_failure_ramping_) << "phase " << static_cast<int>(landing.latch_phase_)
+                << " ramp " << landing.latch_failure_ramp_.value();
+        }
+        iii_drone::control::maneuver::Maneuver maneuver;
+        auto now = std::chrono::steady_clock::now();
+        bool failed = false;
+        int references = 0;
+        while (!failed && references < 200) {
+            now += period;
+            received += period;
+            iii_drone::control::Reference reference;
+            {
+                std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+                reference = landing.latchPhaseReference(state, iii_drone::control::Reference(), now);
+            }
+            ++references;
+            const auto evaluation = guard.observeReference(reference, received);
+            ASSERT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::ACCEPT)
+                << "period " << period.count() << " ms, reference " << references << ": " << evaluation.reason
+                << " p=" << reference.position().transpose() << " v=" << reference.velocity().transpose()
+                << " a=" << reference.acceleration().transpose() << " yaw=" << reference.yaw();
+            failed = landing.hasFailed(maneuver);
+        }
+        EXPECT_TRUE(failed);
+        EXPECT_GT(references, 2) << "the maneuver failed before the push was ramped down";
+        // The last reference is the position hold, the vehicle's position.
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        EXPECT_FALSE(landing.latch_failure_ramping_);
+        EXPECT_NEAR(landing.latch_failure_hold_.position()(2), 3.0, 1e-6);
+        landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
+    }
+}
+
+// A hold check that reduced thrust (the vehicle may be sinking) returns to
+// the position hold at once: no ramp delays the failure.
+TEST(CableLandingLatchFailure, AFailedHoldCheckHoldsPositionAtOnce) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("latch_failure_hold_check");
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kHoldCheck;
+    landing.hold_check_ramp_.Reset(-2.1, std::chrono::steady_clock::now());
+    landing.failLatchPhase(state, "cable hold check failed (test)");
+    EXPECT_FALSE(landing.latch_failure_ramping_);
+    const auto reference = landing.latchPhaseReference(state, iii_drone::control::Reference(), std::chrono::steady_clock::now());
+    EXPECT_NEAR(reference.position()(2), 3.0, 1e-6);
 }

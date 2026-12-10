@@ -489,6 +489,8 @@ namespace maneuver {
         Reference latchPushReference(const State & state, std::chrono::steady_clock::time_point now);
         Reference holdCheckReference(const State & state, std::chrono::steady_clock::time_point now);
         void failLatchPhase(const State & state, const std::string & reason);
+        /** The failed latch phase's reference: the push ramped down, then the position hold. */
+        Reference failureReference(const State & state, std::chrono::steady_clock::time_point now);
         CableHoldCheck::Config holdCheckConfig() const;
 
         mutable std::mutex latch_phase_mutex_;
@@ -509,6 +511,13 @@ namespace maneuver {
         bool latch_phase_failure_logged_ = false;
         bool latch_phase_success_logged_ = false;
         Reference latch_failure_hold_;
+        // A failed push is ramped down to hover before the position hold:
+        // a step from the push acceleration violated the mission's reference
+        // continuity envelope and its bounded recovery refused the takeoff
+        // retry (SIM 2026-12-10). The maneuver fails once the ramp is done.
+        CableHoldCheck::AccelerationRamp latch_failure_ramp_;
+        bool latch_failure_ramping_ = false;
+        std::chrono::steady_clock::time_point latch_failure_ramp_started_{};
         // The hover thrust measured in free flight before this landing.
         std::optional<double> landing_hover_thrust_;
 
