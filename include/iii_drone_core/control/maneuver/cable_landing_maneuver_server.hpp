@@ -498,6 +498,13 @@ namespace maneuver {
         std::chrono::steady_clock::time_point latch_push_started_at_{};
         std::optional<std::chrono::steady_clock::time_point> stall_since_;
         CableHoldCheck hold_check_;
+        // The acceleration the push commanded last, the ramp from it to the
+        // hold check's thrust targets, and whether the hold check waits for
+        // the ramp (it starts once the push is ramped down to hover).
+        double latch_push_acceleration_ = std::nan("");
+        CableHoldCheck::AccelerationRamp hold_check_ramp_;
+        bool hold_check_settling_ = false;
+        std::chrono::steady_clock::time_point hold_check_settling_since_{};
         std::string latch_phase_failure_;
         bool latch_phase_failure_logged_ = false;
         bool latch_phase_success_logged_ = false;

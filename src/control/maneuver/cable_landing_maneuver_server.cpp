@@ -488,6 +488,9 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         latch_push_rise_guard_ = CablePushRiseGuard();
         stall_since_.reset();
         hold_check_ = CableHoldCheck();
+        latch_push_acceleration_ = std::nan("");
+        hold_check_ramp_ = CableHoldCheck::AccelerationRamp();
+        hold_check_settling_ = false;
         latch_phase_failure_.clear();
         latch_phase_failure_logged_ = false;
         latch_phase_success_logged_ = false;

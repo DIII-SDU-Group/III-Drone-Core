@@ -206,10 +206,25 @@ namespace maneuver {
      * hover hold) for the rest of this push. With a 1.8 m/s^2 push above
      * hover the vehicle trips the guard about 0.25 s after it is free, at
      * about 0.45 m/s and 0.06 m of rise.
+     *
+     * The cable landing's latch push starts at a contact declared from the
+     * conductor estimate (the gripper at capture height), while the vehicle
+     * still ascends at the line PID's 0.2 m/s; in SIM the gripper was then
+     * 5-13 cm below the conductor and reached it rising at about 0.4 m/s, so
+     * the speed criterion aborted genuine landings (2026-12-10). That push
+     * gives the speed criterion a contact allowance: it applies only once the
+     * vehicle has risen more than the allowance above where the push started
+     * (kMaxRise still applies throughout).
      */
     class CablePushRiseGuard {
     public:
         using Clock = std::chrono::steady_clock;
+
+        CablePushRiseGuard() = default;
+        /** The speed criterion applies only above this rise (m). */
+        explicit CablePushRiseGuard(double contact_allowance_m)
+        : contact_allowance_m_(std::isfinite(contact_allowance_m) && contact_allowance_m > 0.0
+            ? std::min(contact_allowance_m, kMaxRise) : 0.0) {}
 
         static constexpr double kMaxRiseVelocity = 0.3;
         static constexpr std::chrono::milliseconds kRiseVelocityHold{100};
@@ -224,7 +239,7 @@ namespace maneuver {
             if (tripped_) return true;
             if (!std::isfinite(z) || !std::isfinite(vz)) return false;
             if (!start_z_) start_z_ = z;
-            if (vz > kMaxRiseVelocity) {
+            if (vz > kMaxRiseVelocity && z - *start_z_ > contact_allowance_m_) {
                 if (!rising_since_) rising_since_ = now;
             } else {
                 rising_since_.reset();
@@ -243,6 +258,7 @@ namespace maneuver {
         double trip_rise() const { return trip_rise_; }
 
     private:
+        double contact_allowance_m_ = 0.0;
         std::optional<double> start_z_;
         std::optional<Clock::time_point> rising_since_;
         bool tripped_ = false;

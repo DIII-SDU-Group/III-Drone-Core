@@ -27,6 +27,14 @@ constexpr double kStallMinCommandedAscent = 0.05;
 constexpr std::chrono::milliseconds kStallHold{300};
 /** After the push timeout a CLOSED run still building gets this long to be confirmed. */
 constexpr double kPushConfirmationGraceS = 3.0;
+/**
+ * The latch push's rise guard ignores the rise speed for this rise above the
+ * push start: contact is declared from the conductor estimate, up to about
+ * 0.13 m before the gripper touches (SIM, 2026-12-10).
+ */
+constexpr double kLatchPushContactAllowanceM = 0.15;
+/** The push must ramp down to hover within this long after the latch is confirmed. */
+constexpr double kSettleRampTimeoutS = 3.0;
 
 double SecondsSince(std::chrono::steady_clock::time_point then, std::chrono::steady_clock::time_point now) {
     return std::chrono::duration<double>(now - then).count();
@@ -160,7 +168,7 @@ void CableLandingManeuverServer::startLatchPush(
     target = std::max(target, limits.takeoff_request_acceleration_m_s2);
 
     latch_push_.emplace(target, limits, now);
-    latch_push_rise_guard_ = CablePushRiseGuard();
+    latch_push_rise_guard_ = CablePushRiseGuard(kLatchPushContactAllowanceM);
     latch_push_started_at_ = now;
     latch_phase_ = LatchPhase::kPush;
     cda_handler->SetCableContact(true);
@@ -194,10 +202,15 @@ Reference CableLandingManeuverServer::latchPushReference(
             return latch_failure_hold_.CopyWithNewStamp();
         }
         latch_phase_ = LatchPhase::kHoldCheck;
+        // The push is ramped down to hover first (the reference continuity
+        // envelope admits no step); the check starts when it is there.
+        hold_check_ramp_.Reset(latch_push_acceleration_, now);
+        hold_check_settling_ = true;
+        hold_check_settling_since_ = now;
         RCLCPP_INFO(
             node()->get_logger(),
             "CableLandingManeuverServer: latch confirmed (%s) after %.1f s of push; verifying that the conductor "
-            "carries the aircraft (staged thrust reduction from hover thrust %.3f).",
+            "carries the aircraft (the push ramped down, then a staged thrust reduction from hover thrust %.3f).",
             evidence.DescribeStatus(now).c_str(), SecondsSince(latch_push_started_at_, now),
             hold_check_.hover_thrust()
         );
@@ -236,6 +249,7 @@ Reference CableLandingManeuverServer::latchPushReference(
         fresh, fresh && !land->landed && !land->maybe_landed && !land->ground_contact,
         setpoint ? setpoint->thrust_up : 0.0);
     const double acceleration = latch_push_->Update(now, px4);
+    latch_push_acceleration_ = acceleration;
     if (latch_push_->pushingLost()) {
         failLatchPhase(state, "PX4 stopped applying the latch push (landed, maybe landed, ground contact or "
             "no thrust)");
@@ -270,7 +284,7 @@ Reference CableLandingManeuverServer::holdCheckReference(
     }
 
     const auto setpoint = cda_handler->px4_thrust_setpoint(now);
-    if (latch_phase_ == LatchPhase::kHoldCheck) {
+    if (latch_phase_ == LatchPhase::kHoldCheck && !hold_check_settling_) {
         const auto previous_stage = hold_check_.stage();
         const auto phase = hold_check_.Update(
             now, state.position()(2), state.velocity()(2), setpoint ? setpoint->thrust_up : std::nan(""));
@@ -292,12 +306,39 @@ Reference CableLandingManeuverServer::holdCheckReference(
         }
     }
 
-    const double acceleration = setpoint
+    const double target = setpoint
         ? CableHoldCheck::AccelerationFor(hold_check_.TargetThrust(), setpoint->thrust_up, setpoint->acceleration_up)
         : std::nan("");
-    if (!std::isfinite(acceleration)) {
+    if (!std::isfinite(target)) {
         failLatchPhase(state, "cable hold check: no fresh PX4 thrust setpoint to derive the thrust reduction from");
         return latch_failure_hold_.CopyWithNewStamp();
+    }
+    const double acceleration = hold_check_ramp_.Step(target, now);
+
+    if (hold_check_settling_ && !hold_check_ramp_.Reached(target) &&
+        SecondsSince(hold_check_settling_since_, now) > kSettleRampTimeoutS) {
+        char text[192];
+        std::snprintf(text, sizeof(text),
+            "the push did not ramp down to hover thrust within %.1f s (setpoint %.2f m/s^2, target %.2f m/s^2)",
+            kSettleRampTimeoutS, acceleration, target);
+        failLatchPhase(state, text);
+        return latch_failure_hold_.CopyWithNewStamp();
+    }
+    if (hold_check_settling_ && hold_check_ramp_.Reached(target)) {
+        // Ramped down to hover: the check (its settle stage first) starts now.
+        hold_check_settling_ = false;
+        hold_check_.Start(now, holdCheckConfig(), landing_hover_thrust_.value_or(std::nan("")),
+            state.position()(2));
+        if (hold_check_.phase() == CableHoldCheck::Phase::kFailed) {
+            failLatchPhase(state, "the cable hold check cannot run: " + hold_check_.failure());
+            return latch_failure_hold_.CopyWithNewStamp();
+        }
+        RCLCPP_INFO(
+            node()->get_logger(),
+            "CableLandingManeuverServer: the push is ramped down to hover thrust (%.2f m/s^2 setpoint) after %.2f s; "
+            "cable hold check stage 0 (settle).",
+            acceleration, SecondsSince(hold_check_settling_since_, now)
+        );
     }
 
     return Reference(

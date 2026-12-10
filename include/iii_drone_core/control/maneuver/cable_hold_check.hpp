@@ -234,6 +234,59 @@ namespace maneuver {
             return std::clamp(acceleration, -kMaxAbsAcceleration, kMaxAbsAcceleration);
         }
 
+        /**
+         * @brief Rate-limits the acceleration setpoint the latch phases
+         * command (z up), so that consecutive references stay inside the
+         * mission executor's reference continuity envelope
+         * (ManeuverReferenceSafetyGuard: reference_continuity_acceleration_
+         * tolerance_m_s2, 0.75 by default, plus its jerk bound times the gap).
+         *
+         * Without it the step from the latch push (about +3 m/s^2) to the
+         * hold check's settle stage (about 0) in one reference violated the
+         * envelope: the executor began its bounded reference-loss stop and
+         * every SIM cable landing aborted right after "latch confirmed"
+         * (2026-12-10, integration of the cable latch confirmation).
+         */
+        class AccelerationRamp {
+        public:
+            /** Ramp rate (m/s^3); 0.75 m/s^2 takes about 0.19 s. */
+            static constexpr double kJerkM_s3 = 4.0;
+            /** At most this change between two references, whatever the gap. */
+            static constexpr double kMaxStepM_s2 = 0.4;
+
+            /** Starts at the acceleration last commanded (NaN: no ramp). */
+            void Reset(double from, Clock::time_point at) {
+                value_ = from;
+                at_ = at;
+            }
+
+            /** The next setpoint toward target (NaN target: NaN). */
+            double Step(double target, Clock::time_point now) {
+                if (!std::isfinite(target)) return target;
+                if (!std::isfinite(value_) || !at_) {
+                    value_ = target;
+                    at_ = now;
+                    return value_;
+                }
+                const double dt = std::max(0.0, std::chrono::duration<double>(now - *at_).count());
+                const double limit = std::min(kJerkM_s3 * dt, kMaxStepM_s2);
+                value_ += std::clamp(target - value_, -limit, limit);
+                at_ = now;
+                return value_;
+            }
+
+            /** Whether the setpoint has reached target (within tolerance). */
+            bool Reached(double target, double tolerance = 0.05) const {
+                return std::isfinite(value_) && std::isfinite(target) && std::abs(value_ - target) <= tolerance;
+            }
+
+            double value() const { return value_; }
+
+        private:
+            double value_ = std::nan("");
+            std::optional<Clock::time_point> at_;
+        };
+
     private:
         void advance(Clock::time_point now) {
             ++stage_;

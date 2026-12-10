@@ -186,3 +186,35 @@ TEST(CablePushRiseGuard, IgnoresNonFiniteSamples) {
     EXPECT_FALSE(guard.Update(t0 + 1s, 10.0, NAN));
     EXPECT_FALSE(guard.tripped());
 }
+
+// 2026-12-10 (SIM): contact declared from the conductor estimate 5-13 cm
+// below the conductor; the vehicle reached it rising at about 0.4 m/s and the
+// speed criterion aborted genuine cable landings.
+TEST(CablePushRiseGuard, TheLatchPushAllowsTheRiseToTheConductor) {
+    using Clock = CablePushRiseGuard::Clock;
+    const Clock::time_point start{std::chrono::seconds(10)};
+    CablePushRiseGuard landing(0.15);
+    CablePushRiseGuard plain;
+    bool landing_tripped = false;
+    bool plain_tripped = false;
+    // 0.2 m/s ascent plus the push: 0.10 m in 0.4 s, at up to 0.4 m/s.
+    for (int i = 0; i <= 20; ++i) {
+        const double t = 0.02 * i;
+        const double vz = 0.2 + 0.5 * t;
+        const double z = 3.865 + 0.2 * t + 0.25 * t * t;
+        landing_tripped = landing.Update(start + std::chrono::milliseconds(20 * i), z, vz);
+        plain_tripped = plain_tripped || plain.Update(start + std::chrono::milliseconds(20 * i), z, vz);
+    }
+    EXPECT_FALSE(landing_tripped);
+    EXPECT_TRUE(plain_tripped);
+    // Past the allowance with nothing to stop it, the speed criterion trips.
+    bool tripped = false;
+    for (int i = 1; i <= 40 && !tripped; ++i) {
+        const double dt = 0.02 * i;  // from 0.4 s: 0.12 m risen, at 0.4 m/s, 2 m/s^2
+        tripped = landing.Update(start + std::chrono::milliseconds(400 + 20 * i),
+            3.985 + 0.4 * dt + dt * dt, 0.4 + 2.0 * dt);
+    }
+    EXPECT_TRUE(tripped);
+    EXPECT_GT(landing.trip_rise(), 0.15);
+    EXPECT_LT(landing.trip_rise(), CablePushRiseGuard::kMaxRise);
+}

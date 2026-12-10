@@ -12,6 +12,7 @@
 
 #include <iii_drone_core/control/gripper_evidence.hpp>
 #include <iii_drone_core/control/maneuver/cable_hold_check.hpp>
+#include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
 
 using namespace std::chrono_literals;
 using iii_drone::control::GripperEvidence;
@@ -346,4 +347,73 @@ TEST(CableHoldCheck, ExternalFailEndsIt) {
     check.Fail("latch lost");
     EXPECT_EQ(check.phase(), CableHoldCheck::Phase::kFailed);
     EXPECT_EQ(check.Update(At(0.1), 18.3, 0.0, kHover), CableHoldCheck::Phase::kFailed);
+}
+
+namespace {
+
+using iii_drone::control::Reference;
+using iii_drone::control::maneuver::ManeuverReferenceSafetyConfig;
+using iii_drone::control::maneuver::ManeuverReferenceSafetyDecision;
+using iii_drone::control::maneuver::ManeuverReferenceSafetyGuard;
+
+/** The latch phases' reference: horizontal velocity zero, vertical acceleration a. */
+Reference PushReference(double acceleration) {
+    return Reference(
+        {NAN, NAN, NAN}, NAN, {0.0, 0.0, NAN}, 0.0, {NAN, NAN, acceleration}, NAN);
+}
+
+}  // namespace
+
+// 2026-12-10 (SIM, integration): the step from the latch push (2.94 m/s^2)
+// to the hold check's settle stage in one reference violated the mission
+// executor's reference continuity envelope; the executor began its bounded
+// reference-loss stop and every landing aborted after "latch confirmed".
+TEST(CableHoldCheck, AStepFromThePushViolatesTheContinuityEnvelope) {
+    ManeuverReferenceSafetyGuard guard{ManeuverReferenceSafetyConfig{}};
+    const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+    ASSERT_EQ(guard.observeReference(PushReference(2.94), start).decision, ManeuverReferenceSafetyDecision::ACCEPT);
+    EXPECT_NE(guard.observeReference(PushReference(-0.17), start + 50ms).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+}
+
+TEST(CableHoldCheck, TheRampFromThePushStaysInsideTheContinuityEnvelope) {
+    for (const auto period : {20ms, 50ms, 100ms, 250ms}) {
+        ManeuverReferenceSafetyGuard guard{ManeuverReferenceSafetyConfig{}};
+        const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+        CableHoldCheck::AccelerationRamp ramp;
+        ASSERT_EQ(guard.observeReference(PushReference(2.94), start).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        ramp.Reset(2.94, At(0.0));
+        // Settle at hover (about -0.17 from PX4's drifted estimate), then the
+        // four stages down to 0.8 x hover thrust (about -2.1 m/s^2).
+        const std::vector<double> targets = {-0.17, -0.66, -1.15, -1.64, -2.13};
+        auto received = start;
+        double t = 0.0;
+        for (const double target : targets) {
+            for (int tick = 0; tick < 40; ++tick) {
+                t += std::chrono::duration<double>(period).count();
+                received += period;
+                const double setpoint = ramp.Step(target, At(t));
+                const auto evaluation = guard.observeReference(PushReference(setpoint), received);
+                ASSERT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::ACCEPT)
+                    << "period " << period.count() << " ms, setpoint " << setpoint << ": " << evaluation.reason;
+            }
+            EXPECT_TRUE(ramp.Reached(target));
+        }
+    }
+}
+
+TEST(CableHoldCheck, TheRampReachesHoverQuicklyAndPassesNanThrough) {
+    CableHoldCheck::AccelerationRamp ramp;
+    ramp.Reset(2.94, At(0.0));
+    double t = 0.0;
+    while (!ramp.Reached(-0.17) && t < 5.0) {
+        t += 0.02;
+        ramp.Step(-0.17, At(t));
+    }
+    EXPECT_LT(t, 1.0);
+    EXPECT_TRUE(std::isnan(ramp.Step(std::nan(""), At(t + 0.02))));
+    // Without a previous setpoint the ramp starts at the target.
+    CableHoldCheck::AccelerationRamp fresh;
+    EXPECT_DOUBLE_EQ(fresh.Step(-0.5, At(0.0)), -0.5);
 }
