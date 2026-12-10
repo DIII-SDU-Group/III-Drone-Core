@@ -41,6 +41,8 @@
 
   <!-- flight_recorder (Supervision's per-flight bag) -->
   <depend>rosbag2_transport</depend>
+  <depend>rosbag2_cpp</depend>
+  <depend>ament_index_cpp</depend>
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>iwr6843aop_pub</exec_depend>
