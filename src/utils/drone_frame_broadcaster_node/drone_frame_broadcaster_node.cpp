@@ -92,7 +92,16 @@ void DroneFrameBroadcasterNode::odometryCallback(const std::shared_ptr<px4_msgs:
     );
 
     // PX4 timestamps are boot-relative; TF needs ROS time so buffers reset correctly on sim/PX4 restarts.
-    t.header.stamp = this->get_clock()->now();
+    const rclcpp::Time now = this->get_clock()->now();
+    if (now.nanoseconds() == 0) {
+        // Under use_sim_time the clock reads 0 until the first /clock message.
+        // A transform stamped 0 is older than every one a running listener
+        // holds: each rejects it with TF_OLD_DATA (W7 2026-12-10: 47 and 175
+        // such warnings in the mission executor at a start). PX4 odometry can
+        // arrive first; the next sample after /clock is published.
+        return;
+    }
+    t.header.stamp = now;
 
     // Send the transformation
     tf_broadcaster_->sendTransform(t);
