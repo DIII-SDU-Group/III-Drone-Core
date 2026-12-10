@@ -127,7 +127,7 @@ def harness():
     env = dict(os.environ, SIMULATION="false", PYTHONUNBUFFERED="1")
     env["PYTHONPATH"] = os.pathsep.join([str(CORE), env.get("PYTHONPATH", "")])
     args = [sys.executable, str(executable), "--ros-args",
-            "-p", f"/payload/charger_gripper/charger_gripper_serial_port:={link}",
+            "-p", f"/payload/charger_gripper/serial_port:={link}",
             "-p", "/payload/charger_gripper/status_timer_period_ms:=10",
             "-p", f"bench_interlock:={INTERLOCK}"]
     process = subprocess.Popen(args, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT)
