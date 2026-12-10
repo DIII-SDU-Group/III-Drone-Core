@@ -62,6 +62,35 @@ double getDouble(const Configuration::SharedPtr & configuration, const std::stri
     return fallback;
 }
 
+// One planning call reads the clearance and the grid resolution once: the
+// point and segment checks run hundreds of thousands of times per A* search,
+// and a configuration lookup in each made one search take seconds (W7
+// 2026-12-10: 10.4 s). Per thread, so concurrent planners do not share it.
+struct PlanningParameters {
+    double clearance_m;
+    double resolution_m;
+};
+thread_local const PlanningParameters * t_planning_parameters = nullptr;
+
+class PlanningParameterScope {
+public:
+    explicit PlanningParameterScope(const PlanningParameters & parameters)
+    : previous_(t_planning_parameters) {
+        t_planning_parameters = &parameters;
+    }
+    ~PlanningParameterScope() { t_planning_parameters = previous_; }
+    PlanningParameterScope(const PlanningParameterScope &) = delete;
+    PlanningParameterScope & operator=(const PlanningParameterScope &) = delete;
+
+private:
+    const PlanningParameters * previous_;
+};
+
+double gridResolution(const Configuration::SharedPtr & configuration) {
+    if (t_planning_parameters) return t_planning_parameters->resolution_m;
+    return getDouble(configuration, "/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5);
+}
+
 int getInt(const Configuration::SharedPtr & configuration, const std::string & name, int fallback) {
     if (!configuration) {
         return fallback;
@@ -209,7 +238,10 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         );
     }
 
-    const double resolution = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5);
+    const double resolution = gridResolution(configuration_);
+    // One search plans with one clearance and grid; the next search reads them again.
+    const PlanningParameters planning_parameters{clearance(), resolution};
+    const PlanningParameterScope planning_scope(planning_parameters);
     const double margin = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_margin_m", 3.0);
     const int max_expansions = getInt(configuration_, "/control/trajectory_generator/cable_aware_max_astar_expansions", 50000);
 
@@ -323,8 +355,41 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         return result;
     }();
 
+    // Each cell is a neighbour of up to 26 others: check its point once.
+    // A segment between two checked cells needs only its interior samples.
+    std::unordered_map<GridIndex, bool, GridIndexHash> cell_safe;
+    auto cellIsSafe = [&](const GridIndex & index, const point_t & point) {
+        const auto found = cell_safe.find(index);
+        if (found != cell_safe.end()) {
+            return found->second;
+        }
+        const bool safe = pointIsSafeForPlanning(
+            point, powerline, start, goal, start_requires_terminal_exception, goal_requires_terminal_exception);
+        cell_safe.emplace(index, safe);
+        return safe;
+    };
+    auto segmentInteriorIsSafe = [&](const point_t & a, const point_t & b) {
+        const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
+        for (int i = 1; i < samples; ++i) {
+            if (!pointIsSafeForPlanning(
+                    a + (static_cast<double>(i) / samples) * (b - a),
+                    powerline, start, goal, start_requires_terminal_exception, goal_requires_terminal_exception)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // A* reaches the goal only through its grid cell. When that cell's point
+    // lies inside the clearance although the goal does not (a goal within
+    // half a cell of the clearance), the search can only exhaust its grid:
+    // W7 2026-12-10, the deploy workflow's over-the-top staging goal 2.0 m
+    // above the top conductor snapped 0.12 m lower, and every search took
+    // 10-11 s before the deterministic detour. Go to the detour at once.
+    const bool goal_cell_reachable = cellIsSafe(goal_index, toPoint(goal_index));
+
     int expansions = 0;
-    while (!open_set.empty() && expansions < max_expansions) {
+    while (goal_cell_reachable && !open_set.empty() && expansions < max_expansions) {
         const GridIndex current = open_set.top().index;
         open_set.pop();
 
@@ -370,6 +435,9 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         }
 
         const point_t current_point = toPoint(current);
+        if (!cellIsSafe(current, current_point)) {
+            continue;
+        }
         for (const auto & delta : neighbors) {
             const GridIndex next{current.x + delta.x, current.y + delta.y, current.z + delta.z};
             if (!inBounds(next) || closed.contains(next)) {
@@ -377,23 +445,8 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
             }
 
             const point_t next_point = toPoint(next);
-            if (!pointIsSafeForPlanning(
-                    next_point,
-                    powerline,
-                    start,
-                    goal,
-                    start_requires_terminal_exception,
-                    goal_requires_terminal_exception
-                )
-                || !segmentIsSafeForPlanning(
-                    current_point,
-                    next_point,
-                    powerline,
-                    start,
-                    goal,
-                    start_requires_terminal_exception,
-                    goal_requires_terminal_exception
-                )) {
+            // The samples of segmentIsSafeForPlanning, both ends cached.
+            if (!cellIsSafe(next, next_point) || !segmentInteriorIsSafe(current_point, next_point)) {
                 continue;
             }
 
@@ -474,14 +527,24 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         for (const bool use_top_detour : {false, true}) {
             std::optional<std::vector<point_t>> detour = deterministicDetour(side_sign, use_top_detour);
             if (detour.has_value()) {
-                RCLCPP_WARN(
-                    node_->get_logger(),
-                    "CableAwareTrajectoryPlanner::planAStarPath(): A* failed after %d expansions; using validated deterministic %s-side %sdetour with %zu waypoint(s).",
-                    expansions,
-                    side_sign < 0.0 ? "negative" : "positive",
-                    use_top_detour ? "top " : "",
-                    detour->size()
-                );
+                if (!goal_cell_reachable) {
+                    RCLCPP_INFO(
+                        node_->get_logger(),
+                        "CableAwareTrajectoryPlanner::planAStarPath(): the goal lies within half a grid cell of the cable clearance (its cell is inside it); using validated deterministic %s-side %sdetour with %zu waypoint(s).",
+                        side_sign < 0.0 ? "negative" : "positive",
+                        use_top_detour ? "top " : "",
+                        detour->size()
+                    );
+                } else {
+                    RCLCPP_WARN(
+                        node_->get_logger(),
+                        "CableAwareTrajectoryPlanner::planAStarPath(): A* failed after %d expansions; using validated deterministic %s-side %sdetour with %zu waypoint(s).",
+                        expansions,
+                        side_sign < 0.0 ? "negative" : "positive",
+                        use_top_detour ? "top " : "",
+                        detour->size()
+                    );
+                }
                 return detour.value();
             }
         }
@@ -786,7 +849,7 @@ std::string CableAwareTrajectoryPlanner::describeFirstUnsafeReference(
     bool goal_requires_terminal_exception
 ) const {
     const double clearance_m = clearance();
-    const double resolution = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5);
+    const double resolution = gridResolution(configuration_);
     const auto describe = [&](std::size_t index, const point_t & point) -> std::string {
         for (const auto & line : powerline.single_line_adapters()) {
             const double distance = distanceToCable(point, powerline, line);
@@ -835,7 +898,7 @@ bool CableAwareTrajectoryPlanner::segmentIsSafe(
     const point_t & b,
     const PowerlineAdapter & powerline
 ) const {
-    const double resolution = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5);
+    const double resolution = gridResolution(configuration_);
     const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
     for (int i = 0; i <= samples; ++i) {
         const double alpha = static_cast<double>(i) / samples;
@@ -855,7 +918,7 @@ bool CableAwareTrajectoryPlanner::segmentIsSafeForPlanning(
     bool start_requires_terminal_exception,
     bool goal_requires_terminal_exception
 ) const {
-    const double resolution = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5);
+    const double resolution = gridResolution(configuration_);
     const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
     for (int i = 0; i <= samples; ++i) {
         const double alpha = static_cast<double>(i) / samples;
@@ -917,7 +980,7 @@ bool CableAwareTrajectoryPlanner::pointIsAllowedByTerminalException(
     const PowerlineAdapter & powerline,
     const SingleLineAdapter & line
 ) const {
-    const double resolution = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5);
+    const double resolution = gridResolution(configuration_);
     const double clearance_m = clearance();
     const double terminal_distance_to_line = distanceToCable(terminal, powerline, line);
     if (terminal_distance_to_line >= clearance_m + resolution) {
@@ -958,6 +1021,7 @@ vector_t CableAwareTrajectoryPlanner::cableDirection(
 }
 
 double CableAwareTrajectoryPlanner::clearance() const {
+    if (t_planning_parameters) return t_planning_parameters->clearance_m;
     return getDouble(configuration_, "/control/trajectory_generator/cable_aware_clearance_m", 1.0);
 }
 
