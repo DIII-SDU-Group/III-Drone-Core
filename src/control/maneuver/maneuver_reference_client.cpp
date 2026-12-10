@@ -30,6 +30,15 @@ bool finiteReference(const Reference & reference) {
         std::isfinite(reference.yaw_acceleration());
 }
 
+// A finite command at rest: what a completed certified stop holds.
+bool finiteRestReference(const Reference & reference) {
+    return finiteReference(reference) &&
+        reference.velocity().norm() <= 1.0e-5 &&
+        reference.acceleration().norm() <= 1.0e-5 &&
+        std::abs(reference.yaw_rate()) <= 1.0e-5 &&
+        std::abs(reference.yaw_acceleration()) <= 1.0e-5;
+}
+
 const char * streamDecisionName(ManeuverReferenceStreamDecision decision) {
     switch (decision) {
     case ManeuverReferenceStreamDecision::Prepared: return "prepared";
@@ -534,7 +543,10 @@ ManeuverReferenceClient::consumeReferenceCandidate(
                 iii_drone_interfaces::msg::ManeuverReferenceStream::STATE_TERMINAL_DEGRADED ||
              *applied_terminal_stream_state_ ==
                 iii_drone_interfaces::msg::ManeuverReferenceStream::STATE_TERMINAL_UNRECOVERABLE);
-        consumption.object_unrecoverable = latest_stream_message_ &&
+        consumption.terminal_stop_complete = applied_terminal_message &&
+            *applied_terminal_stream_state_ ==
+                iii_drone_interfaces::msg::ManeuverReferenceStream::STATE_TERMINAL_DEGRADED;
+        consumption.object_unrecoverable =latest_stream_message_ &&
             latest_stream_message_->stream_id == reference_stream_guard_.streamId() &&
             latest_stream_message_->request_identity == active_request_identity_ &&
             latest_stream_message_->sequence == reference_stream_guard_.lastAppliedSequence() &&
@@ -748,6 +760,10 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
     const ManeuverReferenceSafetyEvaluation & evaluation
 ) {
     const ControlledCancellationConfig stop_config = referenceLossStopConfig();
+    // WAIT_FOR_MANEUVER_STOP (an owned or object stop) is only entered after
+    // the action's node reported its terminal or halted it.
+    const bool owner_already_ended =
+        reference_mode_.Load() == reference_mode_t::WAIT_FOR_MANEUVER_STOP;
     Reference initial;
     // A rejected reference is specifically evidence that the producer and the
     // vehicle may no longer agree.  Anchor the bounded stop in the measured
@@ -820,6 +836,18 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
         candidate_request_identity_,
         reference_stream_guard_.lastAppliedSequence(),
     };
+    if (owner_already_ended) {
+        // Same as an action ending during its recovery: there is no maneuver
+        // to rebase, and rebasing the ended action could only fail into the
+        // emergency path. The settled stop ends in a hover.
+        fault_owner_ended_ = true;
+        RCLCPP_INFO(  // log: edge fault_owner_ended_
+            logger_,
+            "ManeuverReferenceClient: the action of the faulted stream %s had already ended (its stop was pending); "
+            "the settled stop ends in a hover.",
+            fault_stream_identity_->stream_id.c_str()
+        );
+    }
 
     RCLCPP_ERROR(
         logger_,
@@ -997,6 +1025,12 @@ bool ManeuverReferenceClient::advanceReferenceRecovery(
             identity.stream_id.c_str(), identity.request_identity.c_str()
         );
         fault_owner_ended_ = false;
+        {
+            // An object stop that the fault interrupted has nothing left to
+            // stop; a stale one would swallow the next stop request.
+            std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
+            object_stop_.reset();
+        }
         SetReferenceModeHover(true);
         reference_mode = "hover_after_reference_loss";
         return true;
@@ -2453,6 +2487,50 @@ void ManeuverReferenceClient::finishObjectStopLocked(const Reference & rest) {
     }
 }
 
+bool ManeuverReferenceClient::holdCommittedFailureStop(
+    const ReferenceConsumption & consumption,
+    const Reference & reference) {
+    if (!consumption.terminal_stop_complete || !finiteRestReference(reference)) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
+    // The action's own result follows (its server fails on a degraded hold,
+    // or reports TERMINAL_COMMITTED_STOP_COMPLETE for a cancel); its node then
+    // stops it on this held rest. A failure callback here would halt the tree
+    // before its failure branch and exit the mission.
+    terminal_degraded_hold_ = true;
+    if (committed_failure_stop_reported_request_ != active_request_identity_) {
+        committed_failure_stop_reported_request_ = active_request_identity_;
+        RCLCPP_WARN(  // log: edge committed_failure_stop_reported_request_
+            logger_,
+            "ManeuverReferenceClient: Core ended request %s (stream %s) in its committed failure stop; "
+            "holding its applied rest until the action's node stops it.",
+            active_request_identity_.c_str(), active_stream_id_.c_str());
+    }
+    return true;
+}
+
+void ManeuverReferenceClient::endObjectStopInCommittedFailureStopLocked(const Reference & rest) {
+    // transition_mutex_ is held by the caller.
+    RCLCPP_WARN(
+        logger_,
+        "Owned object stop ended in Core's committed failure stop; holding its applied rest "
+        "(request=%s stream=%s)",
+        object_stop_->identity.request_identity.c_str(),
+        object_stop_->identity.stream_id.c_str());
+    committed_failure_stop_reported_request_ = object_stop_->identity.request_identity;
+    {
+        std::lock_guard<std::mutex> lock(reference_mutex_);
+        reference_ = rest;
+    }
+    object_stop_.reset();
+    object_stop_failure_hold_ = false;
+    // The ordinary stop of an ended action on a degraded terminal: hover at
+    // the held rest, never at the measured state (Core still owns it).
+    terminal_degraded_hold_ = true;
+    StopManeuver();
+}
+
 void ManeuverReferenceClient::StopManeuver() {
 
     std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
@@ -2853,6 +2931,11 @@ Reference ManeuverReferenceClient::GetReference(
                 break;
             }
 
+            if (consumption.terminal_degraded &&
+                holdCommittedFailureStop(consumption, reference)) {
+                reference_mode_msg.data = "terminal_degraded_hold";
+                break;
+            }
             if (consumption.terminal_degraded) {
                 terminal_degraded_hold_ = true;
                 on_fail_during_maneuver();
@@ -2912,6 +2995,11 @@ Reference ManeuverReferenceClient::GetReference(
                 object_stop_failure_hold_ = true;
                 on_fail_during_maneuver();
                 reference_mode_msg.data = "object_unrecoverable_hold";
+                break;
+            }
+            if (consumption.terminal_degraded &&
+                holdCommittedFailureStop(consumption, reference)) {
+                reference_mode_msg.data = "terminal_degraded_hold";
                 break;
             }
             if (consumption.terminal_degraded) {
@@ -3098,6 +3186,18 @@ Reference ManeuverReferenceClient::GetReference(
                         } else {
                             stop.failure_reason = "object STOPPED reference was not finite rest";
                         }
+                    }
+                    if (object_stop_ && object_stop_->failure_reason.empty() &&
+                        consumption.terminal_stop_complete && finiteRestReference(reference)) {
+                        // SIM 2026-12-10 (R2): a FlyToObject failed ("object
+                        // tracking exhausted safe correction authority"), its
+                        // node requested the object stop, and Core ended the
+                        // generation in its own committed failure stop. That
+                        // is the stop, finished at a certified rest, not a
+                        // reference failure: hold the rest and leave the
+                        // failure to the tree (no emergency, no Mission Exit).
+                        endObjectStopInCommittedFailureStopLocked(reference);
+                        reference_mode_msg.data = "terminal_degraded_hold";
                     }
                     if (object_stop_ && object_stop_->failure_reason.empty() &&
                         (consumption.began_reference_loss_stop || consumption.terminal_degraded)) {

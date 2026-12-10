@@ -699,6 +699,12 @@ namespace maneuver {
         bool beginObjectStopLocked(const std::string & request_identity);
         bool appliedObjectStopRestLocked(const iii_drone::control::Reference & reference) const;
         void finishObjectStopLocked(const iii_drone::control::Reference & rest);
+        // Core ended the owned object generation in its own committed failure
+        // stop (STATE_TERMINAL_DEGRADED at a finite rest): the object stop is
+        // over, the applied rest is held like any degraded terminal.
+        void endObjectStopInCommittedFailureStopLocked(const iii_drone::control::Reference & rest);
+        // The request whose committed failure stop was last reported (edge log).
+        std::string committed_failure_stop_reported_request_;
 
         struct ReferenceLossStopStart {
             iii_drone::control::Reference reference;
@@ -710,10 +716,21 @@ namespace maneuver {
             bool accepted = false;
             bool began_reference_loss_stop = false;
             bool terminal_degraded = false;
+            // The applied terminal is STATE_TERMINAL_DEGRADED: Core finished
+            // the committed stop of a failed or cancelled terminal and holds
+            // its quiescent rest (never STATE_TERMINAL_UNRECOVERABLE).
+            bool terminal_stop_complete = false;
             bool object_unrecoverable = false;
             std::optional<ReferenceStreamIdentity> applied_ack_identity;
             std::optional<ReferenceStreamIdentity> pause_identity;
         };
+        // A degraded terminal at a finite rest is the maneuver's own failure
+        // (every server fails its action on it) after Core's committed stop:
+        // hold the applied rest, no maneuver failure. False otherwise (an
+        // unrecoverable terminal stays a reference failure).
+        bool holdCommittedFailureStop(
+            const ReferenceConsumption & consumption,
+            const iii_drone::control::Reference & reference);
 
         struct PendingManeuverGoalHandoff {
             std::string request_identity;
@@ -735,7 +752,8 @@ namespace maneuver {
         // rebases it.  Never reconstruct this identity from later samples.
         std::optional<ReferenceStreamIdentity> fault_stream_identity_;
         // The action whose stream faulted ended (its node reported the
-        // terminal) while the bounded recovery ran: nothing is left to rebase,
+        // terminal) while the bounded recovery ran, or had already ended when
+        // the fault began (its stop was pending): nothing is left to rebase,
         // the settled stop ends in a hover and frees the stream.
         std::atomic<bool> fault_owner_ended_{false};
         void noteFaultOwnerEndedLocked(const std::string & request_identity);
