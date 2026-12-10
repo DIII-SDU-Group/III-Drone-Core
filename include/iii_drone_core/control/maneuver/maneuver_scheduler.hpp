@@ -632,6 +632,8 @@ namespace maneuver {
         // completion immediately after eligibility is read deterministically.
         std::function<void()> terminal_hold_transfer_after_validity_hook_;
         std::string terminal_quiesce_request_identity_;
+        /** The stream whose lost terminal-hold acknowledgement was already reported. */
+        std::string terminal_ack_loss_reported_stream_id_;
         std::chrono::steady_clock::time_point terminal_quiesce_started_;
         // Seed binding of the last terminal successor (reference_stream_mutex_).
         std::optional<detail::SeededSuccessorExecution> seeded_successor_execution_;
@@ -666,6 +668,25 @@ namespace maneuver {
         bool retireCompletedTerminalHoldAfterNativeHold();
         /** Mission Exit: retire the retained owner of a released consumer scope. */
         bool retireReleasedConsumerOwner();
+        /**
+         * Retire the retained owner of one consumer scope (reference_stream_mutex_
+         * held); label names the cause in the log ("Mission Exit", "Fresh start").
+         */
+        bool retireConsumerOwnerInScopeLocked(
+            const std::shared_ptr<HoverManeuverServer> & hover,
+            const ManeuverRequestScope & scope,
+            const char * label);
+        /**
+         * A pending request of another consumer than the one that applies the
+         * retained terminal hold never continues that hold: the hold's consumer
+         * no longer flies (only one PX4 mode is active), so nothing acknowledges
+         * the hold and a successor hand-off from it can only fail. Retires the
+         * hold and its callback so the request starts fresh from the measured
+         * state. A consumer that claimed (or was offered) the hold continues it,
+         * and a hold still acknowledged within the stream deadline is left to
+         * the ordinary hand-off.
+         */
+        bool retireForeignConsumerTerminalHold(const std::string & successor_request_identity);
         /** Clears an exact retained owner binding and its stream (reference_stream_mutex_ held). */
         void clearRetainedOwnerLocked(
             const char * provider_label, uint64_t execution_id,

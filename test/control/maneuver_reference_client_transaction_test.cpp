@@ -9946,3 +9946,107 @@ TEST(MissionReactivation, FreshStartFailsClosedWhenCoreCannotConfirmTheRelease) 
     EXPECT_LT(fixture.client.reference_.Load().position().norm(), 1.0e-6);
     EXPECT_FALSE(fixture.client.terminal_degraded_hold_);
 }
+
+// ---------------------------------------------------------------------------
+// A fresh run never inherits another consumer's hold (SIM 2026-12-10).
+//
+// A CustomOperation cable-aware move ended in a retained terminal hold; the
+// mission deploy workflow then started Powerline Approach. The executor's
+// first goal (FollowWaypointPath) waited as that hold's quiescent successor,
+// but nothing acknowledged the custom operation's hold any more: "terminal
+// hold lost its applied consumer acknowledgement", the hand-off failed and the
+// mission ended in Hold, with the error repeated every second for ~110 s.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr char kCustomOperationMove[] = "mri1-0000000000000000000000000000000c-0000000000000004";
+constexpr char kCustomOperationNext[] = "mri1-0000000000000000000000000000000c-0000000000000005";
+constexpr char kMissionFirstGoal[] = "mri1-0000000000000000000000000000000e-0000000000000001";
+
+// The completed move's retained hold, streamed by its callback under its request.
+void completedMoveHold(TerminalCompletionFixture & fixture, const std::string & request) {
+    holdWithExecutingSuccessor(fixture, request, request);
+    endCurrentManeuver(fixture, true);
+}
+
+void pendingGoal(TerminalCompletionFixture & fixture, const std::string & request) {
+    iii_drone::control::maneuver::Maneuver pending(
+        iii_drone::control::maneuver::MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH, rclcpp_action::GoalUUID{});
+    pending.request_identity_ = request;
+    fixture.scheduler.current_maneuver_ = pending;
+}
+
+}  // namespace
+
+TEST(FreshStartAfterAnotherConsumer, AnotherConsumersHoldIsRetiredBeforeTheFirstGoalStarts) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("foreign_consumer_hold_retired");
+    fixture.observeSourceExternal();
+    completedMoveHold(fixture, kCustomOperationMove);
+    pendingGoal(fixture, kMissionFirstGoal);
+    ASSERT_TRUE(fixture.scheduler.retainedTerminalHold());
+
+    EXPECT_TRUE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
+    EXPECT_FALSE(fixture.scheduler.retainedTerminalHold());
+    EXPECT_FALSE(fixture.scheduler.reference_callback_struct_->snapshot().callback);
+    EXPECT_FALSE(fixture.scheduler.reference_stream_state_.valid);
+    EXPECT_EQ(fixture.query()->reason, "no retained terminal hold");
+    // Nothing left: a repeated call is a no-op.
+    EXPECT_FALSE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
+}
+
+TEST(FreshStartAfterAnotherConsumer, TheSameConsumersSuccessorKeepsItsHold) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("foreign_consumer_same_epoch");
+    fixture.observeSourceExternal();
+    completedMoveHold(fixture, kCustomOperationMove);
+    pendingGoal(fixture, kCustomOperationNext);
+    EXPECT_FALSE(fixture.scheduler.retireForeignConsumerTerminalHold(kCustomOperationNext));
+    EXPECT_TRUE(fixture.scheduler.retainedTerminalHold());
+    EXPECT_TRUE(fixture.scheduler.reference_callback_struct_->snapshot().callback);
+}
+
+TEST(FreshStartAfterAnotherConsumer, AConsumerThatClaimedOrWasOfferedTheHoldContinuesIt) {
+    RclcppContext context;
+    for (const bool claimed : {true, false}) {
+        TerminalCompletionFixture fixture(claimed ? "foreign_consumer_claimed" : "foreign_consumer_offered");
+        fixture.observeSourceExternal();
+        completedMoveHold(fixture, kCustomOperationMove);
+        pendingGoal(fixture, kMissionFirstGoal);
+        auto & stream = fixture.scheduler.reference_stream_state_;
+        (claimed ? stream.claimed_consumer_identity : stream.offer_consumer_identity) =
+            kMissionFirstGoal;
+        EXPECT_FALSE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
+        EXPECT_TRUE(fixture.scheduler.retainedTerminalHold());
+    }
+}
+
+TEST(FreshStartAfterAnotherConsumer, MalformedOrMissingIdentitiesRetireNothing) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("foreign_consumer_malformed");
+    fixture.observeSourceExternal();
+    completedMoveHold(fixture, kCustomOperationMove);
+    pendingGoal(fixture, "");
+    EXPECT_FALSE(fixture.scheduler.retireForeignConsumerTerminalHold(""));
+    EXPECT_FALSE(fixture.scheduler.retireForeignConsumerTerminalHold("not-a-request"));
+    EXPECT_TRUE(fixture.scheduler.retainedTerminalHold());
+}
+
+TEST(FreshStartAfterAnotherConsumer, AHoldItsConsumerStillAppliesIsLeftToTheHandoff) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("foreign_consumer_still_applied");
+    fixture.observeSourceExternal();
+    completedMoveHold(fixture, kCustomOperationMove);
+    pendingGoal(fixture, kMissionFirstGoal);
+    auto & stream = fixture.scheduler.reference_stream_state_;
+    stream.valid = true;
+    stream.ack_seen = true;
+    stream.last_ack = std::chrono::steady_clock::now();
+    EXPECT_FALSE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
+    EXPECT_TRUE(fixture.scheduler.retainedTerminalHold());
+    // Once the acknowledgement is older than the stream deadline nobody applies it.
+    stream.last_ack = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    EXPECT_TRUE(fixture.scheduler.retireForeignConsumerTerminalHold(kMissionFirstGoal));
+    EXPECT_FALSE(fixture.scheduler.retainedTerminalHold());
+}

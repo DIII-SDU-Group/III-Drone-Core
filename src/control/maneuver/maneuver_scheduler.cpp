@@ -13,6 +13,7 @@
 #include <iii_drone_core/adapters/state_adapter.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <cctype>
 
 using namespace iii_drone::control;
@@ -1885,11 +1886,27 @@ void ManeuverScheduler::publishReferenceStream() {
         server_to_pause->PauseReferenceStream();
     }
     if (terminal_ack_failed) {
+        // Fail() is idempotent; the failure is reported once per stream (it
+        // was logged every second for as long as the failed hold stayed).
         terminal_hold->Fail("terminal hold lost its applied consumer acknowledgement");
-        RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-            "Terminal hold reference stream %s failed: %s (phase=%u)",
-            stream_id.c_str(), terminal_hold->failureReason().c_str(),
-            static_cast<unsigned>(terminal_hold->phase()));
+        bool first_report = false;
+        {
+            std::lock_guard<std::mutex> lock(reference_stream_mutex_);
+            first_report = terminal_ack_loss_reported_stream_id_ != stream_id;
+            terminal_ack_loss_reported_stream_id_ = stream_id;
+        }
+        if (first_report) {
+            RCLCPP_ERROR(node_->get_logger(),
+                "Terminal hold reference stream %s failed: %s (phase=%u); a release, a successor "
+                "or PX4-native navigation retires it",
+                stream_id.c_str(), terminal_hold->failureReason().c_str(),
+                static_cast<unsigned>(terminal_hold->phase()));
+            auto event = iii_drone::diagnostics::HilTrace::event("terminal_hold_ack_lost");
+            event.text("stream_id", stream_id);
+            event.text("reason", terminal_hold->failureReason());
+            event.number("phase", static_cast<unsigned>(terminal_hold->phase()));
+            event.commit();
+        }
     }
     if (!prepared && !paused && !committed_waiting_for_applied) {
         try {
@@ -2537,7 +2554,14 @@ bool ManeuverScheduler::retireReleasedConsumerOwner() {
     // navigation evidence is needed: the consumer explicitly released.
     std::lock_guard<std::mutex> lock(reference_stream_mutex_);
     if (!released_consumer_scope_) return false;
-    const ManeuverRequestScope scope = *released_consumer_scope_;
+    return retireConsumerOwnerInScopeLocked(hover, *released_consumer_scope_, "Mission Exit");
+}
+
+bool ManeuverScheduler::retireConsumerOwnerInScopeLocked(
+    const std::shared_ptr<HoverManeuverServer> & hover,
+    const ManeuverRequestScope & scope,
+    const char * label
+) {
     const Maneuver maneuver = current_maneuver_;
     // An executing goal ends through its own server (CONSUMER_RELEASED); its
     // retained successor state, if any, is retired on a later tick.
@@ -2610,8 +2634,8 @@ bool ManeuverScheduler::retireReleasedConsumerOwner() {
         binding.request_identity);
 
     RCLCPP_INFO(node_->get_logger(),
-        "Mission Exit: retired released %s owner (request=%s execution=%lu stream=%s provider=%s)",
-        owner_label, binding.request_identity.c_str(),
+        "%s: retired released %s owner (request=%s execution=%lu stream=%s provider=%s)",
+        label, owner_label, binding.request_identity.c_str(),
         static_cast<unsigned long>(binding.execution_id), stream_id.c_str(),
         binding.reference_provider_name.c_str());
     auto event = iii_drone::diagnostics::HilTrace::event("retained_owner_retired_consumer_release");
@@ -2621,6 +2645,60 @@ bool ManeuverScheduler::retireReleasedConsumerOwner() {
     event.text("provider", binding.reference_provider_name);
     event.text("stream_id", stream_id);
     event.number("execution_id", binding.execution_id);
+    event.commit();
+    return true;
+}
+
+bool ManeuverScheduler::retireForeignConsumerTerminalHold(
+    const std::string & successor_request_identity
+) {
+    const auto hover_entry = registered_maneuvers_.find(MANEUVER_TYPE_HOVER);
+    if (hover_entry == registered_maneuvers_.end()) return false;
+    const auto hover = std::static_pointer_cast<HoverManeuverServer>(hover_entry->second);
+
+    std::lock_guard<std::mutex> lock(reference_stream_mutex_);
+    const auto owner = hover->terminalHoldBinding();
+    if (!owner.hold) return false;
+    const std::string successor_epoch = maneuverRequestIdentityEpoch(successor_request_identity);
+    const std::string owner_epoch = maneuverRequestIdentityEpoch(owner.request_identity);
+    if (successor_epoch.empty() || owner_epoch.empty() || successor_epoch == owner_epoch) {
+        return false;
+    }
+    // A consumer that was offered or claimed the hold (a transfer to a
+    // distinct mode consumer) continues it under its own requests.
+    const auto & stream = reference_stream_state_;
+    if (stream.claim_ack_pending ||
+        maneuverRequestIdentityEpoch(stream.claimed_consumer_identity) == successor_epoch ||
+        maneuverRequestIdentityEpoch(stream.offer_consumer_identity) == successor_epoch) {
+        return false;
+    }
+    // Only a hold nobody applies: while a consumer still acknowledges it
+    // within the stream deadline, the ordinary successor hand-off decides.
+    const auto stream_timeout = std::chrono::milliseconds(configuration_->GetParameter(
+        "/control/maneuver_controller/reference_stream_timeout_ms").as_int());
+    const auto now = std::chrono::steady_clock::now();
+    if (stream.valid && stream.ack_seen && now >= stream.last_ack &&
+        now - stream.last_ack < stream_timeout) {
+        return false;
+    }
+    // Field-like SIM 2026-12-10: a CustomOperation move ended in a terminal
+    // hold, the Powerline Approach mode then started; its first goal waited
+    // as the hold's quiescent successor, nothing acknowledged the custom
+    // operation's hold any more, the hand-off failed and the mission ended.
+    ManeuverRequestScope scope;
+    scope.epoch = owner_epoch;
+    scope.last_counter = std::numeric_limits<std::uint64_t>::max();
+    const std::string owner_request = owner.request_identity;
+    const std::string stream_id = stream.stream_id;
+    if (!retireConsumerOwnerInScopeLocked(hover, scope, "Fresh start")) return false;
+    RCLCPP_INFO(node_->get_logger(),
+        "Terminal hold of request %s retired: request %s of another consumer starts fresh from "
+        "the measured state (the hold's consumer no longer applies it)",
+        owner_request.c_str(), successor_request_identity.c_str());
+    auto event = iii_drone::diagnostics::HilTrace::event("foreign_consumer_terminal_hold_retired");
+    event.text("hold_request_identity", owner_request);
+    event.text("successor_request_identity", successor_request_identity);
+    event.text("stream_id", stream_id);
     event.commit();
     return true;
 }
@@ -3652,6 +3730,9 @@ void ManeuverScheduler::progressScheduler() {
             }
 
             if (!current_maneuver_->started()) {
+
+                // Never a successor of another consumer's hold: retire it first.
+                (void)retireForeignConsumerTerminalHold(current_maneuver_->requestIdentity());
 
                 std::optional<Reference> terminal_seed;
                 std::optional<Reference> object_seed;
