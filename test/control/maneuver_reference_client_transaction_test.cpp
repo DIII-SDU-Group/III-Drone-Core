@@ -10235,3 +10235,204 @@ TEST(ManeuverReferenceClientTransaction, ALiveActionWhoseRecoveryCannotRebaseSti
     EXPECT_EQ(runRecoveryToEnd(fixture), 1);
     EXPECT_FALSE(fixture.client.BoundedRecoveryOwnsStream());
 }
+
+// int-fix3f: a maneuver's own failure ends in the tree's failure branch with a
+// safe hover; only a failure without a certified stop stays the emergency path.
+namespace {
+
+constexpr double kRestX = 0.24;
+
+Stream::SharedPtr terminalStream(
+    rclcpp_lifecycle::LifecycleNode & node,
+    const std::string & stream_id,
+    uint64_t sequence,
+    uint8_t state,
+    const Reference & reference,
+    const std::string & request_identity
+) {
+    auto message = stream(node, stream_id, sequence, reference, request_identity);
+    message->state = state;
+    message->terminal_hold_active = true;
+    return message;
+}
+
+// An applied, marked object generation at rest whose node then requested the
+// object stop (the action ended: MANEUVER_HAS_FAILED).
+void startObjectStop(ClientFixture & fixture, const std::string & stream_id) {
+    ASSERT_TRUE(waitForAckSubscriber(fixture));
+    ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+    ASSERT_TRUE(fixture.client.ConfirmManeuverGoalHandoff(kRequestB));
+    auto active = stream(fixture.node, stream_id, 1, finiteReference(kRestX, 0.0), kRequestB);
+    active->object_tracking_active = true;
+    fixture.client.receiveReferenceStream(active);
+    (void)fixture.client.GetReference(0.02, [] {});
+    ASSERT_TRUE(fixture.client.currentAppliedObjectTrackingStream(kRequestB));
+    ASSERT_TRUE(fixture.client.CancelManeuverGoalHandoff(kRequestB));
+    ASSERT_TRUE(fixture.client.object_stop_);
+    ASSERT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::WAIT_FOR_MANEUVER_STOP);
+}
+
+// A running, ordinary generation at rest (MANEUVER).
+void startRestingManeuver(ClientFixture & fixture, const std::string & stream_id) {
+    ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestA));
+    ASSERT_TRUE(fixture.client.ConfirmManeuverGoalHandoff(kRequestA));
+    fixture.client.receiveReferenceStream(
+        stream(fixture.node, stream_id, 100, finiteReference(kRestX, 0.0), kRequestA));
+    (void)fixture.client.GetReference(0.02, [] {});
+    ASSERT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::MANEUVER);
+    ASSERT_EQ(fixture.client.last_applied_sequence_, 100U);
+}
+
+}  // namespace
+
+// SIM 2026-12-10 (R2): fly_back_down_under_cable (FlyToObject) failed with
+// "object tracking exhausted safe correction authority". Its node requested
+// the object stop; Core ended the generation in its committed failure stop
+// (STATE_TERMINAL_DEGRADED at rest). The client reported "Owned object stop
+// failed: object stop stream entered an explicit reference failure", which
+// entered the emergency hover and Mission Exit. The stop now ends in that
+// held rest, without a maneuver failure, and the tree's next request is taken.
+TEST(ManeuverReferenceClientTransaction, AFailedObjectApproachEndsItsObjectStopInCoresFailureHold) {
+    RclcppContext context;
+    ClientFixture fixture("object_stop_committed_failure_stop");
+    startObjectStop(fixture, "fly_to_object:r2");
+    fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_object:r2", 2,
+        Stream::STATE_TERMINAL_DEGRADED, finiteReference(kRestX, 0.0), kRequestB));
+
+    int failures = 0;
+    const Reference held = fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    EXPECT_EQ(failures, 0) << "no emergency: the action's failure belongs to the tree";
+    EXPECT_NEAR(held.position()(0), kRestX, 1.0e-5);
+    EXPECT_FALSE(fixture.client.object_stop_);
+    EXPECT_FALSE(fixture.client.object_stop_failure_hold_);
+    EXPECT_TRUE(fixture.client.terminal_degraded_hold_);
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+
+    // The rest stays held (Core still owns it), never the measured x = 0.
+    fixture.client.SetReferenceModeHover(true);
+    const Reference later = fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    EXPECT_EQ(failures, 0);
+    EXPECT_NEAR(later.position()(0), kRestX, 1.0e-5);
+    EXPECT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestC));
+}
+
+// Without a certified stop (unrecoverable) the object stop still fails.
+TEST(ManeuverReferenceClientTransaction, AnUnrecoverableTerminalStillFailsTheObjectStop) {
+    RclcppContext context;
+    ClientFixture fixture("object_stop_unrecoverable_terminal");
+    startObjectStop(fixture, "fly_to_object:unrecoverable");
+    fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_object:unrecoverable", 2,
+        Stream::STATE_TERMINAL_UNRECOVERABLE, finiteReference(kRestX, 0.0), kRequestB));
+    int failures = 0;
+    (void)fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    EXPECT_EQ(failures, 1);
+    EXPECT_TRUE(fixture.client.object_stop_failure_hold_);
+}
+
+// Every maneuver server fails its action on a degraded terminal hold
+// (FlyToPosition, FollowWaypointPath, CableAware, CableTakeoff, Hover,
+// HoverByObject, FlyToObject). Seen first by the client, the degraded rest is
+// held until the action's node stops it; the node's stop keeps that rest.
+TEST(ManeuverReferenceClientTransaction, ADegradedTerminalDuringAManeuverHoldsItsRestUntilTheNodeStopsIt) {
+    RclcppContext context;
+    ClientFixture fixture("maneuver_committed_failure_stop");
+    startRestingManeuver(fixture, "fly_to_position:degraded");
+    fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_position:degraded", 101,
+        Stream::STATE_TERMINAL_DEGRADED, finiteReference(kRestX, 0.0), kRequestA));
+
+    int failures = 0;
+    for (int tick = 0; tick < 3; ++tick) {
+        const Reference held = fixture.client.GetReference(0.02, [&failures] { ++failures; });
+        EXPECT_NEAR(held.position()(0), kRestX, 1.0e-5);
+    }
+    EXPECT_EQ(failures, 0);
+    EXPECT_TRUE(fixture.client.terminal_degraded_hold_);
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::MANEUVER);
+
+    // The action's failure result reaches its node, which stops it.
+    EXPECT_TRUE(fixture.client.CancelManeuverGoalHandoff(kRequestA));
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+    const Reference stopped = fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    EXPECT_EQ(failures, 0);
+    EXPECT_NEAR(stopped.position()(0), kRestX, 1.0e-5);
+}
+
+// The same degraded rest while a successor waits to start (the predecessor's
+// hold degraded during the handoff; Core then fails the successor's start).
+TEST(ManeuverReferenceClientTransaction, ADegradedPredecessorTerminalDuringAStartHoldsItsRest) {
+    RclcppContext context;
+    ClientFixture fixture("start_committed_failure_stop");
+    startRestingManeuver(fixture, "fly_to_position:handoff");
+    ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+    ASSERT_TRUE(fixture.client.ConfirmManeuverGoalHandoff(kRequestB));
+    ASSERT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::WAIT_FOR_MANEUVER_START);
+    ASSERT_EQ(fixture.client.active_request_identity_, kRequestA);
+    fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_position:handoff", 101,
+        Stream::STATE_TERMINAL_DEGRADED, finiteReference(kRestX, 0.0), kRequestA));
+    int failures = 0;
+    const Reference held = fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    EXPECT_EQ(failures, 0);
+    EXPECT_NEAR(held.position()(0), kRestX, 1.0e-5);
+    EXPECT_TRUE(fixture.client.terminal_degraded_hold_);
+}
+
+// Unrecoverable (no committed stop), or a degraded command that is not at
+// rest, still fails the maneuver into the emergency hold.
+TEST(ManeuverReferenceClientTransaction, AnUnrecoverableOrMovingTerminalDuringAManeuverStillFails) {
+    RclcppContext context;
+    {
+        ClientFixture fixture("maneuver_unrecoverable_terminal");
+        startRestingManeuver(fixture, "fly_to_position:unrecoverable");
+        fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_position:unrecoverable", 101,
+            Stream::STATE_TERMINAL_UNRECOVERABLE, finiteReference(kRestX, 0.0), kRequestA));
+        int failures = 0;
+        (void)fixture.client.GetReference(0.02, [&failures] { ++failures; });
+        EXPECT_EQ(failures, 1);
+    }
+    {
+        ClientFixture fixture("maneuver_moving_degraded_terminal");
+        startRestingManeuver(fixture, "fly_to_position:moving");
+        fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_position:moving", 101,
+            Stream::STATE_TERMINAL_DEGRADED, finiteReference(kRestX, 0.2), kRequestA));
+        int failures = 0;
+        (void)fixture.client.GetReference(0.02, [&failures] { ++failures; });
+        EXPECT_EQ(failures, 1);
+    }
+}
+
+// A reference fault that begins while an ended action's stop is pending: no
+// maneuver is left to rebase, so the settled bounded stop ends in a hover
+// without a maneuver failure (the rebase of the ended action could only fail
+// into the emergency path).
+TEST(ManeuverReferenceClientTransaction, AReferenceFaultDuringAPendingStopEndsInAHover) {
+    RclcppContext context;
+    ClientFixture fixture("pending_stop_reference_fault");
+    startPredecessor(fixture);  // running A, its node's delayed stop pending
+    fixture.client.receiveReferenceStream(
+        stream(fixture.node, "hover:g1", 101, finiteReference(10.0, 0.0), kRequestA));
+    (void)fixture.client.GetReference(0.02, [] {});
+    ASSERT_TRUE(fixture.client.BoundedRecoveryOwnsStream());
+    EXPECT_TRUE(fixture.client.fault_owner_ended_.load());
+    EXPECT_EQ(runRecoveryToEnd(fixture), 0);
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+    EXPECT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+}
+
+// The same for an object stop; the interrupted object stop is dropped so it
+// cannot swallow the next stop request.
+TEST(ManeuverReferenceClientTransaction, AReferenceFaultDuringAnObjectStopEndsInAHover) {
+    RclcppContext context;
+    ClientFixture fixture("object_stop_reference_fault");
+    startObjectStop(fixture, "fly_to_object:fault");
+    fixture.client.receiveReferenceStream(
+        stream(fixture.node, "fly_to_object:fault", 2, finiteReference(10.0, 0.0), kRequestB));
+    int failures = 0;
+    (void)fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    ASSERT_TRUE(fixture.client.BoundedRecoveryOwnsStream());
+    EXPECT_TRUE(fixture.client.fault_owner_ended_.load());
+    failures += runRecoveryToEnd(fixture);
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+    EXPECT_FALSE(fixture.client.object_stop_);
+    EXPECT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestC));
+}
