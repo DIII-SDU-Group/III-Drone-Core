@@ -610,6 +610,9 @@ namespace maneuver {
             std::chrono::steady_clock::time_point last_ack;
         };
         ReferenceStreamState reference_stream_state_;
+        // The reference stream whose terminal hold failure was logged (once
+        // per stream: the failed hold is sampled every cycle until replaced).
+        std::string terminal_failure_logged_stream_;
         struct RetainedNativeHoldEpoch {
             std::string request_identity;
             uint64_t execution_id = 0;

@@ -1887,10 +1887,13 @@ void ManeuverScheduler::publishReferenceStream() {
     }
     if (terminal_ack_failed) {
         terminal_hold->Fail("terminal hold lost its applied consumer acknowledgement");
-        RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-            "Terminal hold reference stream %s failed: %s (phase=%u)",
-            stream_id.c_str(), terminal_hold->failureReason().c_str(),
-            static_cast<unsigned>(terminal_hold->phase()));
+        if (terminal_failure_logged_stream_ != stream_id) {
+            terminal_failure_logged_stream_ = stream_id;
+            RCLCPP_ERROR(node_->get_logger(),  // log: edge terminal_failure_logged_stream_
+                "Terminal hold reference stream %s failed: %s (phase=%u)",
+                stream_id.c_str(), terminal_hold->failureReason().c_str(),
+                static_cast<unsigned>(terminal_hold->phase()));
+        }
     }
     if (!prepared && !paused && !committed_waiting_for_applied) {
         try {
