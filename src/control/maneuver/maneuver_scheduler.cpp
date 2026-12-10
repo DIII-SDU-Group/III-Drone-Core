@@ -175,6 +175,7 @@ void ManeuverScheduler::Start() {
     maneuver_queue_ = std::make_unique<ManeuverQueue>(configuration_->GetParameter("/control/maneuver_controller/maneuver_queue_size").as_int());
     
     current_maneuver_ = Maneuver();
+    noteCurrentManeuverChange("scheduler start");
 
     maneuver_publish_timer_ = node_->create_wall_timer(
         std::chrono::milliseconds(configuration_->GetParameter("/control/maneuver_controller/maneuver_publish_period_ms").as_int()),
@@ -472,8 +473,19 @@ void ManeuverScheduler::RegisterManeuverServer(
             std::shared_lock<std::shared_mutex> lck(maneuver_mutex_);
 
             Maneuver mn = maneuver_queue_->Find(maneuver.uuid());
+            const Maneuver current = current_maneuver_.Load();
 
-            return mn == maneuver || maneuver == *current_maneuver_;
+            if (mn == maneuver || maneuver == current) return true;
+            // A pending goal's server aborts it now: say why it is gone.
+            RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                "ManeuverScheduler: maneuver %d (request %s) is neither queued nor current: "
+                "current maneuver %d (request %s, started=%d, terminated=%d, success=%d), "
+                "%d queued; last change of the current maneuver: %s",
+                maneuver.maneuver_type(), maneuver.requestIdentity().c_str(),
+                current.maneuver_type(), current.requestIdentity().c_str(),
+                current.started(), current.terminated(), current.success(),
+                maneuver_queue_->size(), current_maneuver_last_change_.Load().c_str());
+            return false;
         },
         [this](Maneuver maneuver) -> bool {
             std::shared_lock<std::shared_mutex> lck(maneuver_mutex_);
@@ -814,12 +826,14 @@ bool ManeuverScheduler::UpdateManeuver(Maneuver maneuver) {
             maneuver.Terminate(false);
 
             current_maneuver_ = maneuver;
+            noteCurrentManeuverChange("server update after the register/update timeout (terminated)");
 
             return false;
 
         }
 
         current_maneuver_ = maneuver;
+        noteCurrentManeuverChange("server update");
 
         return true;
 
@@ -901,6 +915,7 @@ bool ManeuverScheduler::CancelManeuver(Maneuver maneuver) {
     Maneuver canceled = current;
     canceled.Terminate(false);
     current_maneuver_.Store(canceled);
+    noteCurrentManeuverChange("server cancel");
     return true;
 }
 
@@ -1022,6 +1037,7 @@ void ManeuverScheduler::onManeuverCompleted(Maneuver maneuver) {
     Maneuver completed = current;
     completed.Terminate(maneuver.success());
     current_maneuver_.Store(completed);
+    noteCurrentManeuverChange("server completion");
 
 }
 
@@ -3564,6 +3580,8 @@ void ManeuverScheduler::progressScheduler() {
         previous_maneuver.Terminate(false);
 
         cancelAllPendingManeuvers();
+        noteCurrentManeuverChange("maneuver " + std::to_string(previous_maneuver.maneuver_type()) +
+            " (request " + previous_maneuver.requestIdentity() + ") ended: " + reason);
 
         reference_callback_token_.DenyAll();
 
@@ -3683,6 +3701,7 @@ void ManeuverScheduler::progressScheduler() {
 
                     // Progress to the next maneuver
                     current_maneuver_ = maneuver;
+                    noteCurrentManeuverChange("popped from the queue after a success");
 
                 } else {
 
@@ -3694,6 +3713,7 @@ void ManeuverScheduler::progressScheduler() {
                     on_no_maneuver(current_maneuver_);
 
                     current_maneuver_ = Maneuver();
+                    noteCurrentManeuverChange("queue empty after a success");
 
                 }
 
@@ -4047,6 +4067,7 @@ void ManeuverScheduler::progressScheduler() {
 
                 // Start the maneuver execution:
                 current_maneuver_->Start();
+                noteCurrentManeuverChange("scheduler start of execution");
 
                 // Get the action name:
                 waiting_for_maneuver_to_start_action_name = registered_maneuver->second->action_name();
@@ -4094,6 +4115,7 @@ void ManeuverScheduler::progressScheduler() {
             );
 
             current_maneuver_ = Maneuver();
+            noteCurrentManeuverChange("reset: not executing or pending");
 
         }
 
@@ -4131,10 +4153,23 @@ ManeuverScheduler::fetchNextReferenceAndPublish(
 
 }
 
+void ManeuverScheduler::noteCurrentManeuverChange(const std::string & why) {
+
+    const Maneuver current = current_maneuver_.Load();
+    char stamp[32];
+    std::snprintf(stamp, sizeof(stamp), "%.3f", rclcpp::Clock().now().seconds());
+    current_maneuver_last_change_.Store(
+        why + " at " + stamp + " (now maneuver " +
+        std::to_string(current.maneuver_type()) + ", request " +
+        current.requestIdentity() + ")");
+
+}
+
 void ManeuverScheduler::cancelAllPendingManeuvers() {
 
     maneuver_queue_->Clear();
 
     current_maneuver_ = Maneuver();
+    noteCurrentManeuverChange("cancel all pending maneuvers");
 
 }

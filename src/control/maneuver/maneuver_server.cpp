@@ -1282,8 +1282,9 @@ void ManeuverServer::asyncExecute(
         } else {
             RCLCPP_WARN(
                 node_->get_logger(), 
-                "ManeuverServer::asyncExecute(): %s: Maneuver failed",
-                action_name_.c_str()
+                "ManeuverServer::asyncExecute(): %s: Maneuver failed (%s)",
+                action_name_.c_str(),
+                terminal_reason.c_str()
             );
         }
         maneuver_result_type = MANEUVER_RESULT_TYPE_ABORT;

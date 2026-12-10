@@ -508,6 +508,17 @@ namespace maneuver {
         iii_drone::utils::Atomic<iii_drone::control::maneuver::Maneuver> current_maneuver_;
 
         /**
+         * @brief The last change of the current maneuver (what, when, to what),
+         * reported when a pending goal finds itself neither queued nor current.
+         */
+        iii_drone::utils::Atomic<std::string> current_maneuver_last_change_;
+
+        /**
+         * @brief Records a change of the current maneuver.
+         */
+        void noteCurrentManeuverChange(const std::string & why);
+
+        /**
          * @brief Maneuver mutex.
          */
         mutable std::shared_mutex maneuver_mutex_;
