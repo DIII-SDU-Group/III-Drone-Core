@@ -285,6 +285,15 @@ namespace maneuver {
         const CombinedDroneAwarenessHandler::SharedPtr & awareness_handler() const;
 
         /**
+         * @brief The awareness handler's vehicle_now() (simulation time under
+         * use_sim_time, else steady): the clock of every vehicle and gripper
+         * timeout of a maneuver.
+         */
+        std::chrono::steady_clock::time_point vehicle_now() const {
+            return awareness_handler_ ? awareness_handler_->vehicle_now() : std::chrono::steady_clock::now();
+        }
+
+        /**
          * @brief The currently executing maneuver, accessible to derived classes through the protected method.
          */
         const iii_drone::utils::Atomic<iii_drone::control::maneuver::Maneuver> & current_maneuver() const;

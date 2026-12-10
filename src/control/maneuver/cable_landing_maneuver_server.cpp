@@ -477,7 +477,7 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
 
     {
         std::lock_guard<std::mutex> lock(latch_deadline_mutex_);
-        latch_deadline_.Start(std::chrono::steady_clock::now());
+        latch_deadline_.Start(vehicle_now());
         latch_deadline_failure_logged_ = false;
     }
 
@@ -1112,7 +1112,7 @@ bool CableLandingManeuverServer::hasSucceeded(Maneuver &) {
 
         // Only a confirmed latch whose conductor was seen carrying the
         // aircraft (CableHoldCheck), with the latch still confirmed now.
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = vehicle_now();
         std::lock_guard<std::mutex> lock(latch_phase_mutex_);
         if (latch_phase_ == LatchPhase::kPassed && cda_handler->gripper_latched(now)) {
             if (!latch_phase_success_logged_) {
@@ -1176,7 +1176,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     // climbing into the conductor, also while the geometric on-cable test
     // below passes.
     {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = vehicle_now();
         // From contact the latch push bounds the landing itself.
         bool latched = cda_handler->gripper_latched(now);
         {
@@ -1212,7 +1212,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     // The gripper was disarmed (commanded OPEN) during the landing: a fresh
     // commanded state says so. A stale one is no evidence; the deadline
     // above still bounds the landing.
-    if (cda_handler->gripper_evidence().CommandedNotClose(std::chrono::steady_clock::now()) &&
+    if (cda_handler->gripper_evidence().CommandedNotClose(vehicle_now()) &&
         !cda_handler->gripper_latched()) {
         RCLCPP_ERROR(
             node()->get_logger(),

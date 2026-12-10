@@ -431,24 +431,28 @@ namespace control {
          * CLOSED frame, an OPEN frame or a missing or older status is never
          * latched.
          */
-        bool gripper_latched(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+        bool gripper_latched() const { return gripper_latched(vehicle_now()); }
+        bool gripper_latched(std::chrono::steady_clock::time_point now) const;
 
         /**
          * @brief A board gripper status frame was received at most
          * GripperEvidence::kStatusMaxAge ago.
          */
-        bool gripper_status_fresh(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+        bool gripper_status_fresh() const { return gripper_status_fresh(vehicle_now()); }
+        bool gripper_status_fresh(std::chrono::steady_clock::time_point now) const;
 
         /**
          * @brief A fresh board frame reports the gripper OPEN (not latched).
          */
-        bool gripper_fresh_open(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+        bool gripper_fresh_open() const { return gripper_fresh_open(vehicle_now()); }
+        bool gripper_fresh_open(std::chrono::steady_clock::time_point now) const;
 
         /**
          * @brief The board's OPEN is confirmed (GripperEvidence::ReleaseConfirmed:
          * two consecutive fresh OPEN frames over a board period).
          */
-        bool gripper_release_confirmed(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+        bool gripper_release_confirmed() const { return gripper_release_confirmed(vehicle_now()); }
+        bool gripper_release_confirmed(std::chrono::steady_clock::time_point now) const;
 
         /**
          * @brief The cable landing reports that it pushes against the
@@ -460,19 +464,28 @@ namespace control {
          * @brief The charger/gripper node commands CLOSE (the gripper is
          * armed), per a fresh gripper_commanded sample.
          */
-        bool gripper_commanded_close(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+        bool gripper_commanded_close() const { return gripper_commanded_close(vehicle_now()); }
+        bool gripper_commanded_close(std::chrono::steady_clock::time_point now) const;
 
         /**
          * @brief Why a cable landing may not start now; empty when the gripper
          * is commanded CLOSE and the board status is fresh.
          */
+        std::string gripper_cable_landing_refusal() const { return gripper_cable_landing_refusal(vehicle_now()); }
         std::string gripper_cable_landing_refusal(
-            std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+            std::chrono::steady_clock::time_point now) const;
 
         /**
          * @brief A copy of the gripper evidence.
          */
         GripperEvidence gripper_evidence() const;
+
+        /**
+         * @brief The time the gripper, PX4 and cable checks measure on
+         * (utils::VehicleNow: steady on the aircraft, simulation time under
+         * use_sim_time). Every stamp these checks compare is taken from it.
+         */
+        std::chrono::steady_clock::time_point vehicle_now() const;
 
         /**
          * @brief PX4's land detector stages, as last received.
@@ -499,7 +512,8 @@ namespace control {
          * its takeoff state machine still holds thrust at zero; see
          * px4_thrust_up() for the thrust PX4 applies.
          */
-        bool px4_airborne(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+        bool px4_airborne() const { return px4_airborne(vehicle_now()); }
+        bool px4_airborne(std::chrono::steady_clock::time_point now) const;
 
         static constexpr std::chrono::milliseconds kPx4LandStateMaxAge{2500};
 
@@ -519,8 +533,9 @@ namespace control {
          * no older than kPx4ThrustSetpointMaxAge (PX4 publishes it every
          * control cycle) is available. It stays zero until PX4 has taken off.
          */
+        std::optional<Px4ThrustSetpoint> px4_thrust_setpoint() const { return px4_thrust_setpoint(vehicle_now()); }
         std::optional<Px4ThrustSetpoint> px4_thrust_setpoint(
-            std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+            std::chrono::steady_clock::time_point now) const;
 
         static constexpr std::chrono::milliseconds kPx4ThrustSetpointMaxAge{1000};
 

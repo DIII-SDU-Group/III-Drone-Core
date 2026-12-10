@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/combined_drone_awareness_handler.hpp>
+#include <iii_drone_core/utils/vehicle_clock.hpp>
 
 #include <cstdio>
 #include <algorithm>
@@ -234,7 +235,7 @@ void CombinedDroneAwarenessHandler::Start() {
 
             // A gripper status frame goes stale without a new message: the
             // board is silent. Recompute the location when latched changes.
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = vehicle_now();
             if ((*combined_drone_awareness_adapter_)->gripper_latched() != gripper_latched(now)) {
                 updateCombinedDroneAwarenessFromGripperStatus();
             }
@@ -270,7 +271,7 @@ void CombinedDroneAwarenessHandler::Start() {
                 external_modes.end();
             vehicle_navigation_evidence_.Store(AdvanceVehicleNavigation(
                 vehicle_navigation_evidence_.Load(), *msg,
-                std::chrono::steady_clock::now(), external_mode));
+                vehicle_now(), external_mode));
             iii_drone::adapters::px4::VehicleStatusAdapter adapter(*msg);
             vehicle_status_adapter_history_->Store(adapter);
             updateCombinedDroneAwarenessFromVehicleStatus();
@@ -285,7 +286,7 @@ void CombinedDroneAwarenessHandler::Start() {
             if (!alive.owns_lock()) return;
             px4_land_state_.Store(Px4LandState{
                 msg->landed, msg->maybe_landed, msg->ground_contact,
-                std::chrono::steady_clock::now()});
+                vehicle_now()});
         }
     );
 
@@ -295,7 +296,7 @@ void CombinedDroneAwarenessHandler::Start() {
         [this, lifetime = callback_lifetime_.token()](const px4_msgs::msg::VehicleLocalPositionSetpoint::SharedPtr msg) {
             const auto alive = lifetime.Enter();
             if (!alive.owns_lock()) return;
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = vehicle_now();
             const double thrust_up = -static_cast<double>(msg->thrust[2]);
             px4_thrust_setpoint_.Store(Px4ThrustSetpoint{
                 thrust_up, -static_cast<double>(msg->acceleration[2]), now});
@@ -379,7 +380,7 @@ void CombinedDroneAwarenessHandler::Start() {
         [this](const magnetic_charger_gripper_interfaces::msg::GripperStatus::SharedPtr msg) {
             if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::gripper_status_sub_: Gripper status received");
             iii_drone::adapters::GripperStatusAdapter adapter(*msg);
-            const auto received_at = std::chrono::steady_clock::now();
+            const auto received_at = vehicle_now();
             {
                 std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
                 gripper_evidence_.OnStatus(
@@ -402,7 +403,7 @@ void CombinedDroneAwarenessHandler::Start() {
         gripper_sub_qos,
         [this](const magnetic_charger_gripper_interfaces::msg::ChargerStatus::SharedPtr msg) {
             std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
-            gripper_evidence_.OnChargerStatus(msg->charger_status, std::chrono::steady_clock::now());
+            gripper_evidence_.OnChargerStatus(msg->charger_status, vehicle_now());
         }
     );
     charging_power_sub_ = node_->create_subscription<std_msgs::msg::Float32>(
@@ -410,7 +411,7 @@ void CombinedDroneAwarenessHandler::Start() {
         gripper_sub_qos,
         [this](const std_msgs::msg::Float32::SharedPtr msg) {
             std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
-            gripper_evidence_.OnChargingPower(msg->data, std::chrono::steady_clock::now());
+            gripper_evidence_.OnChargingPower(msg->data, vehicle_now());
         }
     );
 
@@ -421,7 +422,7 @@ void CombinedDroneAwarenessHandler::Start() {
         rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
         [this](const magnetic_charger_gripper_interfaces::msg::GripperCommandState::SharedPtr msg) {
             std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
-            gripper_evidence_.OnCommanded(msg->command, std::chrono::steady_clock::now());
+            gripper_evidence_.OnCommanded(msg->command, vehicle_now());
         }
     );
 
@@ -652,9 +653,13 @@ double iii_drone::control::GroundAltitudeEstimateAmsl(
     return ground_altitude_estimate + diff;
 }
 
+std::chrono::steady_clock::time_point CombinedDroneAwarenessHandler::vehicle_now() const {
+    return iii_drone::utils::VehicleNow(node_->get_clock());
+}
+
 bool CombinedDroneAwarenessHandler::OperatorNativeControl() const {
     return IsOperatorNativeControl(
-        vehicle_navigation_evidence_.Load(), std::chrono::steady_clock::now());
+        vehicle_navigation_evidence_.Load(), vehicle_now());
 }
 
 VehicleNavigationEvidence CombinedDroneAwarenessHandler::AdvanceVehicleNavigation(
