@@ -10162,3 +10162,76 @@ TEST(CableLandingLatchFailure, AFailedHoldCheckHoldsPositionAtOnce) {
     const auto reference = landing.latchPhaseReference(state, iii_drone::control::Reference(), std::chrono::steady_clock::now());
     EXPECT_NEAR(reference.position()(2), 3.0, 1e-6);
 }
+
+namespace {
+
+// Drives the bounded recovery until it releases the stream (or 5 s pass).
+int runRecoveryToEnd(ClientFixture & fixture) {
+    int failures = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fixture.client.BoundedRecoveryOwnsStream() && std::chrono::steady_clock::now() < deadline) {
+        fixture.client.GetReference(0.02, [&failures] { ++failures; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return failures;
+}
+
+void faultTheRunningPredecessor(ClientFixture & fixture) {
+    startRunningPredecessor(fixture);
+    // A reference that jumps 10 m: the continuity envelope starts the
+    // bounded reference-loss stop.
+    fixture.client.receiveReferenceStream(
+        stream(fixture.node, "hover:g1", 101, finiteReference(10.0, 0.0), kRequestA)
+    );
+    fixture.client.GetReference(0.02, [] {});
+    ASSERT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::REFERENCE_LOSS_STOP);
+    ASSERT_TRUE(fixture.client.fault_stream_identity_);
+    ASSERT_EQ(fixture.client.fault_stream_identity_->request_identity, kRequestA);
+    ASSERT_TRUE(fixture.client.BoundedRecoveryOwnsStream());
+}
+
+}  // namespace
+
+// SIM 2026-12-10 (int2): a bounded recovery began during a cable landing; the
+// landing's action ended (the tree saw it aborted) while the recovery ran.
+// The tree's takeoff retry was refused, the recovery then asked the producer
+// to rebase the ended landing ("stream is not the active paused generation")
+// and failed the maneuver into an emergency hover and Mission Exit. An action
+// that ends during its recovery now ends that recovery in a hover once the
+// bounded stop has settled, without a maneuver failure, and frees the stream.
+TEST(ManeuverReferenceClientTransaction, AnActionEndingDuringItsBoundedRecoveryEndsItInAHoverAndFreesTheStream) {
+    RclcppContext context;
+    ClientFixture fixture("reference_transaction_recovery_owner_ended");
+    faultTheRunningPredecessor(fixture);
+
+    // The recovery owns the stream: a successor is not authorized yet (its
+    // action node waits for the recovery, ManeuverActionNode::tick).
+    EXPECT_FALSE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+    // The faulted action's node reports its terminal (onFailure).
+    EXPECT_FALSE(fixture.client.StopManeuverGoalHandoffAfterTimeout(kRequestA, 500));
+    EXPECT_TRUE(fixture.client.fault_owner_ended_.load());
+
+    EXPECT_EQ(runRecoveryToEnd(fixture), 0) << "no maneuver failure: the action had already ended";
+    EXPECT_FALSE(fixture.client.BoundedRecoveryOwnsStream());
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+    EXPECT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+}
+
+// Another request's terminal does not end the recovery of a live action.
+TEST(ManeuverReferenceClientTransaction, AnotherRequestsTerminalDoesNotEndTheRecovery) {
+    RclcppContext context;
+    ClientFixture fixture("reference_transaction_recovery_foreign_terminal");
+    faultTheRunningPredecessor(fixture);
+    EXPECT_FALSE(fixture.client.CancelManeuverGoalHandoff(kRequestB));
+    EXPECT_FALSE(fixture.client.fault_owner_ended_.load());
+}
+
+// A live action whose recovery cannot rebase still fails as before (the
+// producer is unavailable here): one maneuver failure, then a hover.
+TEST(ManeuverReferenceClientTransaction, ALiveActionWhoseRecoveryCannotRebaseStillFails) {
+    RclcppContext context;
+    ClientFixture fixture("reference_transaction_recovery_live_owner");
+    faultTheRunningPredecessor(fixture);
+    EXPECT_EQ(runRecoveryToEnd(fixture), 1);
+    EXPECT_FALSE(fixture.client.BoundedRecoveryOwnsStream());
+}
