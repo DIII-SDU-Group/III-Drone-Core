@@ -5,6 +5,7 @@
 #include <iii_drone_core/control/maneuver/hover_by_object_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/hover_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/cable_axis_yaw.hpp>
+#include <iii_drone_core/control/object_target_frame.hpp>
 
 #include <cmath>
 #include <stdexcept>
@@ -69,6 +70,23 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Target type is not CABLE"
         );
         iii_drone::control::maneuver::NoteGoalRejectionReason("target type is not CABLE");
+        return false;
+    }
+
+    // Only a drone-fixed frame (user decision 2026-12-11).
+    if (const auto refusal = awareness_handler()->ObjectTargetFrameRefusal(params.target_adapter)) {
+        RCLCPP_DEBUG(node()->get_logger(), "%s: %s", "HoverByObjectManeuverServer", refusal->c_str());
+        iii_drone::control::maneuver::NoteGoalRejectionReason("%s", refusal->c_str());
+        return false;
+    }
+
+    // Read at use: runtime-editable. A refusal, not the hover fallback: the
+    // target itself is unsafe.
+    if (const auto refusal = iii_drone::control::ObjectStandoffRefusal(
+            params.target_adapter.target_transform(),
+            configuration_->GetParameter("/control/maneuver_controller/object_min_standoff_m").as_double())) {
+        RCLCPP_DEBUG(node()->get_logger(), "HoverByObjectManeuverServer: %s", refusal->c_str());
+        iii_drone::control::maneuver::NoteGoalRejectionReason("%s", refusal->c_str());
         return false;
     }
 

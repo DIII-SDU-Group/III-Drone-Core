@@ -124,6 +124,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_loss_grace_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/object_min_standoff_m", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_clearance_m", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t);
@@ -172,6 +173,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.CreateConfiguration("hover_by_object_maneuver_server", {
         ConfigurationEntry("/control/maneuver_controller/hover_by_object_max_euc_dist", double_t),
         ConfigurationEntry("/control/maneuver_controller/minimum_target_altitude", double_t),
+        ConfigurationEntry("/control/maneuver_controller/object_min_standoff_m", double_t),
     });
     configurator.CreateConfiguration("hover_on_cable_maneuver_server", {
         ConfigurationEntry("/tf/cable_gripper_frame_id", string_t),

@@ -17,6 +17,10 @@
 #include <iii_drone_core/control/maneuver/follow_waypoint_path_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/hover_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/hover_by_object_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/fly_to_object_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
+#include <iii_drone_interfaces/action/fly_to_object.hpp>
+#include <iii_drone_interfaces/action/hover_by_object.hpp>
 #include <iii_drone_core/control/maneuver/hover_on_cable_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/terminal_tracking_hold.hpp>
 #undef protected
@@ -51,6 +55,7 @@ constexpr char kMaxDown[] = "/control/trajectory_interpolator/interpolation_max_
 constexpr char kMaxYawRate[] = "/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s";
 constexpr char kMaxEucDist[] = "/control/maneuver_controller/hover_by_object_max_euc_dist";
 constexpr char kMinimumAltitude[] = "/control/maneuver_controller/minimum_target_altitude";
+constexpr char kMinStandoff[] = "/control/maneuver_controller/object_min_standoff_m";
 constexpr char kOnCableZVelocity[] = "/control/maneuver_controller/hover_on_cable_default_z_velocity";
 constexpr char kOnCableYawRate[] = "/control/maneuver_controller/hover_on_cable_default_yaw_rate";
 constexpr char kRequest[] = "mri1-00000000000000010000000000000001-0000000000000001";
@@ -60,6 +65,8 @@ constexpr char kSuccessor[] = "mri1-00000000000000020000000000000002-00000000000
 struct Parameters {
     std::mutex mutex;
     std::map<std::string, double> values;
+    // Frame ids (the object target frame check reads /tf/drone_frame_id).
+    std::map<std::string, std::string> strings{{"/tf/drone_frame_id", "drone"}};
 
     void set(const std::string & name, double value) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -74,11 +81,19 @@ struct Parameters {
                 (void)value;
                 entries.push_back({name, rclcpp::ParameterType::PARAMETER_DOUBLE});
             }
+            for (const auto & [name, value] : strings) {
+                (void)value;
+                entries.push_back({name, rclcpp::ParameterType::PARAMETER_STRING});
+            }
         }
         return std::make_shared<Configuration>(
             "parameter-freshness-test", entries,
             [this](const std::string & name) {
                 std::lock_guard<std::mutex> lock(mutex);
+                const auto text = strings.find(name);
+                if (text != strings.end()) {
+                    return rclcpp::Parameter(name, text->second);
+                }
                 return rclcpp::Parameter(name, values.at(name));
             });
     }
@@ -107,6 +122,7 @@ struct Fixture {
         parameters->set(kMaxYawRate, 0.5);
         parameters->set(kMaxEucDist, 0.25);
         parameters->set(kMinimumAltitude, 0.0);
+        parameters->set(kMinStandoff, 0.5);
         parameters->set(kOnCableZVelocity, 0.1);
         parameters->set(kOnCableYawRate, 0.0);
         for (const char * name : {
@@ -283,6 +299,64 @@ TEST(ParameterFreshness, HoverByObjectReadsItsMaximumObjectDistanceAtUse) {
     EXPECT_FALSE(server->validateTargetTransform(target, state));
     fixture.parameters->set(kMaxEucDist, 1.0);
     EXPECT_TRUE(server->validateTargetTransform(target, state));
+}
+
+// The minimum stand-off of an object target: a goal closer to the object is
+// refused with the reason, wherever it comes from (trees, GUI, MCP), and the
+// minimum is read at use. The trees stand off 1.5 m.
+template <typename ActionT, typename ServerT>
+std::string StandoffRejection(
+    ServerT & server, iii_drone::control::maneuver::maneuver_type_t type, double standoff_m,
+    const std::string & frame = "drone"
+) {
+    auto goal = std::make_shared<typename ActionT::Goal>();
+    goal->target.target_type = iii_drone_interfaces::msg::Target::TARGET_TYPE_CABLE;
+    goal->target.target_id = 3;
+    goal->target.reference_frame_id = frame;
+    goal->target.target_transform.translation.z = standoff_m;
+    goal->target.target_transform.rotation.w = 1.0;
+    iii_drone::control::maneuver::Maneuver maneuver(type, rclcpp_action::GoalUUID{});
+    maneuver.template SetFromGoal<ActionT>(goal);
+    (void)iii_drone::control::maneuver::TakeGoalRejectionReason();
+    // The default awareness is not offboard: a goal that passes the stand-off
+    // check is refused for that instead.
+    EXPECT_FALSE(server.CanExecuteManeuver(maneuver, iii_drone::adapters::CombinedDroneAwarenessAdapter()));
+    return iii_drone::control::maneuver::TakeGoalRejectionReason();
+}
+
+TEST(ParameterFreshness, ObjectManeuversRefuseNonDroneFramesAndReadTheirMinimumStandoffAtUse) {
+    Fixture fixture("freshness_object_standoff");
+    auto hover = std::make_shared<iii_drone::control::maneuver::HoverByObjectManeuverServer>(
+        fixture.node.get(), fixture.awareness, "hover_by_object_standoff", 1, 1, false, fixture.config);
+    auto approach = std::make_shared<iii_drone::control::maneuver::FlyToObjectManeuverServer>(
+        fixture.node.get(), fixture.awareness, "fly_to_object_standoff", 1, 1, fixture.config, nullptr);
+    using iii_drone::control::maneuver::MANEUVER_TYPE_FLY_TO_OBJECT;
+    using iii_drone::control::maneuver::MANEUVER_TYPE_HOVER_BY_OBJECT;
+    using FlyToObject = iii_drone_interfaces::action::FlyToObject;
+    using HoverByObject = iii_drone_interfaces::action::HoverByObject;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto check = [&](double standoff_m, const std::string & frame = "drone") {
+            return pass == 0
+                ? StandoffRejection<HoverByObject>(*hover, MANEUVER_TYPE_HOVER_BY_OBJECT, standoff_m, frame)
+                : StandoffRejection<FlyToObject>(*approach, MANEUVER_TYPE_FLY_TO_OBJECT, standoff_m, frame);
+        };
+        // Only drone-fixed frames (user decision 2026-12-11): world is refused.
+        const std::string world = check(1.5, "world");
+        EXPECT_NE(world.find("'world' is not fixed to the drone"), std::string::npos) << world;
+        EXPECT_EQ(check(1.5, "").find("not fixed to the drone"), std::string::npos);  // empty: the drone frame
+        fixture.parameters->set(kMinStandoff, 0.5);
+        // A zero transform (the former Custom Operation default): refused.
+        const std::string zero = check(0.0);
+        EXPECT_NE(zero.find("0.00 m from the object"), std::string::npos) << zero;
+        EXPECT_NE(zero.find("at least 0.50 m"), std::string::npos) << zero;
+        // The trees' 1.5 m passes the stand-off check.
+        EXPECT_EQ(check(1.5).find("stand-off"), std::string::npos);
+        EXPECT_EQ(check(0.5).find("stand-off"), std::string::npos);
+        // A raised minimum applies at once.
+        fixture.parameters->set(kMinStandoff, 2.0);
+        EXPECT_NE(check(1.5).find("at least 2.00 m"), std::string::npos);
+    }
 }
 
 TEST(ParameterFreshness, HoverOnCableAfterLandingReadsItsDefaultRatesAtEveryReference) {
