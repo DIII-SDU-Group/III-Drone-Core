@@ -115,6 +115,7 @@ Configuration::SharedPtr makeConfiguration(
         {"/tf/drone_frame_id", rclcpp::ParameterType::PARAMETER_STRING},
         {"/tf/cable_gripper_frame_id", rclcpp::ParameterType::PARAMETER_STRING},
         {"/control/maneuver_controller/fly_to_object_target_loss_grace_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/object_min_standoff_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_max_initial_distance_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -265,6 +266,9 @@ Configuration::SharedPtr makeConfiguration(
             if (name == "/control/maneuver_controller/fly_to_object_target_loss_grace_s") {
                 return rclcpp::Parameter(name, 1.0);
             }
+            if (name == "/control/maneuver_controller/object_min_standoff_m") {
+                return rclcpp::Parameter(name, 0.5);
+            }
             if (name == "/mission/wait_for_maneuver_start_timeout_ms") {
                 return rclcpp::Parameter(name, wait_for_maneuver_start_timeout_ms);
             }
@@ -311,8 +315,12 @@ Configuration::SharedPtr hoverByObjectConfiguration(
         std::vector<configuration_entry_t>{
             {"/control/maneuver_controller/hover_by_object_max_euc_dist", rclcpp::ParameterType::PARAMETER_DOUBLE},
             {"/control/maneuver_controller/minimum_target_altitude", rclcpp::ParameterType::PARAMETER_DOUBLE},
+            {"/control/maneuver_controller/object_min_standoff_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
         },
         [max_euc_dist, minimum_target_altitude](const std::string & name) {
+            if (name == "/control/maneuver_controller/object_min_standoff_m") {
+                return rclcpp::Parameter(name, 0.5);
+            }
             return name == "/control/maneuver_controller/hover_by_object_max_euc_dist"
                 ? rclcpp::Parameter(name, max_euc_dist)
                 : rclcpp::Parameter(name, minimum_target_altitude);
@@ -3536,7 +3544,7 @@ TEST(ManeuverReferenceClientTransaction, NearTargetObjectCannotFinishBeforeItsGe
     awareness.drone_location() = iii_drone::adapters::DRONE_LOCATION_IN_FLIGHT;
     *fixture.awareness->combined_drone_awareness_adapter_ = awareness;
     const auto target = iii_drone::adapters::TargetAdapter(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world",
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone",
         iii_drone::types::transform_matrix_t::Identity());
     fixture.awareness->target_adapter_->Store(target);
     fixture.finishWithoutSchedulerTick(
@@ -3745,7 +3753,7 @@ TEST(ManeuverReferenceClientTransaction, FilteredObjectTargetCannotCompleteBefor
         iii_drone::types::transform_matrix_t::Identity();
     target_transform(2, 3) = 1.5F;
     const iii_drone::adapters::TargetAdapter target(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", target_transform);
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", target_transform);
     iii_drone::adapters::CombinedDroneAwarenessAdapter awareness;
     awareness.armed() = true;
     awareness.offboard() = true;
@@ -4034,7 +4042,7 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectSuccessKeepsFallbackForExp
         iii_drone::types::transform_matrix_t::Identity();
     target_transform(2, 3) = 1.5F;
     const iii_drone::adapters::TargetAdapter target(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", target_transform);
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", target_transform);
     iii_drone::adapters::CombinedDroneAwarenessAdapter awareness;
     awareness.armed() = true;
     awareness.offboard() = true;
@@ -4529,7 +4537,7 @@ TEST(ManeuverReferenceClientTransaction, ReleasedFtoManagedCallbackCannotPoisonT
         iii_drone::types::transform_matrix_t::Identity();
     target_transform(2, 3) = 1.5F;
     const iii_drone::adapters::TargetAdapter target(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", target_transform);
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", target_transform);
     iii_drone::adapters::CombinedDroneAwarenessAdapter awareness;
     awareness.armed() = true;
     awareness.offboard() = true;
@@ -4693,7 +4701,7 @@ void verifyFtoTimingFaultLogsCapturedAndIngressIdentityOnce(bool interval_fault)
         iii_drone::types::transform_matrix_t::Identity();
     target_transform(2, 3) = 1.5F;
     const iii_drone::adapters::TargetAdapter target(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", target_transform);
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", target_transform);
 
     fixture.scheduler.Start();
     fixture.scheduler.maneuver_execution_timer_->cancel();
@@ -4955,7 +4963,7 @@ TEST(ManeuverReferenceClientTransaction, FailedFallbackDuringDrainKeepsOldStopAn
         iii_drone::types::transform_matrix_t::Identity();
     target_transform(2, 3) = 1.5F;
     const iii_drone::adapters::TargetAdapter target(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", target_transform);
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", target_transform);
     iii_drone::adapters::CombinedDroneAwarenessAdapter awareness;
     awareness.armed() = true;
     awareness.offboard() = true;
@@ -5138,7 +5146,7 @@ TEST(ManeuverReferenceClientTransaction, ExpiredEnteredObjectFallbackRejectsPend
             iii_drone::types::transform_matrix_t::Identity();
         target_transform(2, 3) = 1.5F;
         const iii_drone::adapters::TargetAdapter target(
-            iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", target_transform);
+            iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", target_transform);
         iii_drone::adapters::CombinedDroneAwarenessAdapter awareness;
         awareness.armed() = true;
         awareness.offboard() = true;
@@ -6206,7 +6214,7 @@ TEST(ManeuverReferenceClientTransaction, UnsafeObjectStartupAbortsExactAcceptedG
     iii_drone::types::transform_matrix_t transform =
         iii_drone::types::transform_matrix_t::Identity();
     const iii_drone::adapters::TargetAdapter target(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", transform);
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", transform);
     AcceptedObjectGoal goal("object_unsafe_startup_goal");
     const auto handle = goal.accept(kRequestB, target);
     ASSERT_TRUE(handle);
@@ -6296,7 +6304,7 @@ TEST(ManeuverReferenceClientTransaction, UnsafeObjectStartupWithoutAppliedComman
     iii_drone::types::transform_matrix_t transform =
         iii_drone::types::transform_matrix_t::Identity();
     const iii_drone::adapters::TargetAdapter target(
-        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "world", transform);
+        iii_drone::adapters::TARGET_TYPE_CABLE, 1, "drone", transform);
     AcceptedObjectGoal goal("object_unsafe_unapplied_goal");
     const auto handle = goal.accept(kRequestB, target);
     ASSERT_TRUE(handle);

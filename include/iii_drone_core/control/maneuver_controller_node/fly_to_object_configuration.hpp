@@ -20,6 +20,7 @@ inline void ConfigureFlyToObjectManeuverServer(
         configuration_entry_t("/control/maneuver_controller/minimum_target_altitude", double_t),
         configuration_entry_t("/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", double_t),
         configuration_entry_t("/control/maneuver_controller/fly_to_object_target_loss_grace_s", double_t),
+        configuration_entry_t("/control/maneuver_controller/object_min_standoff_m", double_t),
         configuration_entry_t("/control/maneuver_controller/reference_stream_timeout_ms", int_t),
         configuration_entry_t("/control/maneuver_controller/controlled_cancel_max_deceleration_m_s2", double_t),
         configuration_entry_t("/control/maneuver_controller/controlled_cancel_max_jerk_m_s3", double_t),

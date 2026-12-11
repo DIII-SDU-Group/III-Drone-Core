@@ -292,14 +292,21 @@ namespace control {
 
         /**
          * @brief The drone's target pose in the world for an object pose in
-         * the world and the target's reference frame and transform
-         * (ObjectTargetDroneTransform). The reference frame must be the world
-         * frame or attached to the drone (its TF parent chain reaches the
-         * drone frame); any other frame throws std::runtime_error with the
-         * reason, so a target that would move with the drone is refused.
+         * the world and the target's (drone-fixed) reference frame and
+         * transform (ObjectTargetDroneTransform). A frame not fixed to the
+         * drone throws std::runtime_error with the reason.
          */
         iii_drone::types::transform_matrix_t ComposeObjectTargetTransform(
             const iii_drone::types::transform_matrix_t & w_T_c,
+            const iii_drone::adapters::TargetAdapter & target_adapter) const;
+
+        /**
+         * @brief Why an object target's reference frame is refused: it must
+         * be the drone frame or fixed to it (its TF parent chain reaches the
+         * drone frame). No value when accepted; an empty frame is the drone
+         * frame.
+         */
+        std::optional<std::string> ObjectTargetFrameRefusal(
             const iii_drone::adapters::TargetAdapter & target_adapter) const;
 
         /**
