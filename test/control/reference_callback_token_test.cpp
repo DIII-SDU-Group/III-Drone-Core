@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <future>
@@ -792,4 +793,89 @@ TEST(ManeuverSchedulerReferenceStream, SameProviderSuccessorRetiresPausedPredece
     if (!context_was_initialized) {
         rclcpp::shutdown();
     }
+}
+
+/*****************************************************************************/
+// Withdrawable token requests (SIM 2026-12-11, ftp-blend-loop-test: a queued
+// FlyToPosition cleared by a consumer release kept waiting for the token with
+// its server's lock, and the next run's first FlyToPosition aborted with
+// "Could not acquire lock").
+/*****************************************************************************/
+
+namespace {
+
+using Token = iii_drone::utils::Token<int>;
+
+struct TokenPair {
+    TokenPair()
+    : master(std::make_shared<int>(0), [] {}, rclcpp::get_logger("token_test")),
+      slave(std::make_shared<Token>(master.CreateSlaveHandle("fly_to_position"))) {}
+    ~TokenPair() { slave.reset(); }
+
+    Token master;
+    std::shared_ptr<Token> slave;
+};
+
+}  // namespace
+
+// A request nobody will answer is withdrawn once it is no longer wanted: the
+// slave returns, the master sees no request (a later TryGive keeps the token).
+TEST(TokenWithdrawableRequest, AnUnansweredRequestIsWithdrawnWhenNoLongerWanted)
+{
+    TokenPair tokens;
+    std::atomic<bool> wanted{true};
+    auto acquired = std::async(std::launch::async, [&] {
+        return tokens.slave->Acquire([&] { return wanted.load(); }, std::chrono::milliseconds(5));
+    });
+    for (int i = 0; i < 1000 && !tokens.master.has_requested_token("fly_to_position"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(tokens.master.has_requested_token("fly_to_position"));
+    EXPECT_EQ(acquired.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout)
+        << "still wanted: keeps waiting";
+    wanted = false;
+    ASSERT_EQ(acquired.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_FALSE(acquired.get());
+    EXPECT_FALSE(tokens.master.has_requested_token("fly_to_position"));
+    EXPECT_FALSE(tokens.master.TryGive("fly_to_position")) << "nothing to answer: no throw";
+    EXPECT_TRUE(tokens.master.has_token());
+}
+
+// The master gives the token at the very moment the slave stops wanting it:
+// the answer is honoured, the token is never lost.
+TEST(TokenWithdrawableRequest, AnAnswerRacingTheWithdrawalIsHonoured)
+{
+    TokenPair tokens;
+    bool given = false;
+    // The keep_waiting check runs on the slave's thread between two polls:
+    // answer the request there, then say it is no longer wanted.
+    const bool acquired = tokens.slave->Acquire(
+        [&] {
+            if (!given) given = tokens.master.TryGive("fly_to_position");
+            return false;
+        },
+        std::chrono::milliseconds(1));
+    EXPECT_TRUE(given);
+    EXPECT_TRUE(acquired);
+    EXPECT_TRUE(tokens.slave->has_token());
+    tokens.slave->Release();
+    EXPECT_TRUE(tokens.master.has_token());
+}
+
+// A request the master answers while it is wanted is the ordinary path.
+TEST(TokenWithdrawableRequest, AGivenTokenIsAcquired)
+{
+    TokenPair tokens;
+    auto acquired = std::async(std::launch::async, [&] {
+        // Acquired and released on the same thread, as a server's worker does.
+        const bool got = tokens.slave->Acquire([] { return true; }, std::chrono::milliseconds(5));
+        if (got) tokens.slave->Release();
+        return got;
+    });
+    for (int i = 0; i < 1000 && !tokens.master.has_requested_token("fly_to_position"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(tokens.master.TryGive("fly_to_position"));
+    ASSERT_EQ(acquired.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_TRUE(acquired.get());
 }

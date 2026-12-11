@@ -4090,10 +4090,10 @@ void ManeuverScheduler::progressScheduler() {
 
             if (waiting_for_maneuver_to_start) {
 
-                if (reference_callback_token_.has_requested_token(waiting_for_maneuver_to_start_action_name)) {
-
-                    // Give the token:
-                    reference_callback_token_.Give(waiting_for_maneuver_to_start_action_name);
+                // The worker may withdraw its request between the check and
+                // the answer (its goal ended): then the token stays here.
+                if (reference_callback_token_.has_requested_token(waiting_for_maneuver_to_start_action_name) &&
+                    reference_callback_token_.TryGive(waiting_for_maneuver_to_start_action_name)) {
 
                     // Reset the flag:
                     waiting_for_maneuver_to_start = false;
