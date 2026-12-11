@@ -424,3 +424,14 @@ TEST(FlyToObjectAfterAFailedCableLanding, NotFromAnotherCableWithoutOwnThrust) {
     EXPECT_FALSE(detail::FlyToObjectStartLocationAllowed(false, false, -1, 3, true, true)) << "on the ground";
     EXPECT_FALSE(detail::FlyToObjectStartLocationAllowed(false, true, 3, 3, false, true)) << "not a cable target";
 }
+
+// HoverByObject, which continues FlyToObject's arrival, takes the vehicle
+// beside a cable on its own thrust as in flight; perched (no own thrust) or
+// on the ground it does not.
+TEST(FlyToObjectAfterAFailedCableLanding, TheObjectHoverContinuationAgrees) {
+    using Handler = iii_drone::control::CombinedDroneAwarenessHandler;
+    EXPECT_TRUE(Handler::InFlightOrBesideACableOnOwnThrust(true, false, false));
+    EXPECT_TRUE(Handler::InFlightOrBesideACableOnOwnThrust(false, true, true));
+    EXPECT_FALSE(Handler::InFlightOrBesideACableOnOwnThrust(false, true, false));
+    EXPECT_FALSE(Handler::InFlightOrBesideACableOnOwnThrust(false, false, true));
+}

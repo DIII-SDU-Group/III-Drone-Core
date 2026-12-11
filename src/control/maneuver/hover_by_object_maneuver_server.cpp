@@ -87,7 +87,8 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
         return false;
     }
 
-    if (!drone_awareness.in_flight()) {
+    if (!CombinedDroneAwarenessHandler::InFlightOrBesideACableOnOwnThrust(
+            drone_awareness.in_flight(), drone_awareness.on_cable(), awareness_handler()->flying_on_own_thrust())) {
         RCLCPP_WARN(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Drone is not in flight"
@@ -809,9 +810,15 @@ bool HoverByObjectManeuverServer::validateAwareness(
         return false;
     }
 
-    if (!drone_awareness.in_flight()) {
+    // As FlyToObject, whose arrival this hover continues: in flight, or
+    // placed on a cable by Core (the board's CLOSED, the gripper at a
+    // conductor) while PX4 reports the vehicle flying on its own thrust
+    // (after a failed cable landing, cable landing rework 2026-12-11).
+    if (!CombinedDroneAwarenessHandler::InFlightOrBesideACableOnOwnThrust(
+            drone_awareness.in_flight(), drone_awareness.on_cable(), awareness_handler()->flying_on_own_thrust())) {
         RCLCPP_WARN_THROTTLE(node()->get_logger(), *node()->get_clock(), 1000,
-            "HoverByObjectManeuverServer::validateAwareness(): target_id=%d in_flight=false",
+            "HoverByObjectManeuverServer::validateAwareness(): target_id=%d in_flight=false (not flying on its own "
+            "thrust next to a cable)",
             target_adapter.target_id());
         return false;
     }
