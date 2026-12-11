@@ -203,6 +203,31 @@ TEST(CorridorAxisTest, PrefersThePylonSpanOverTheOverviewPlane)
   EXPECT_FALSE(iii_drone::perception::CorridorAxisWorldYaw(nullptr, nullptr).has_value());
 }
 
+// W7 2026-12-11: one detection in the window, along the axis, was reported
+// as "only 1 of 1 ... agree with the corridor axis ... (low light?)". Too few
+// detections are named as such; disagreement keeps its own reason.
+TEST(CameraDirectionEvidenceTest, TooFewDetectionsAreNotReportedAsDisagreement)
+{
+  using Clock = iii_drone::perception::CameraDirectionEvidence::Clock;
+  iii_drone::perception::CameraDirectionEvidence evidence;
+  const auto t0 = Clock::now();
+  evidence.Add(true, t0);
+  const auto sparse = evidence.Assess(t0 + std::chrono::milliseconds(100));
+  EXPECT_FALSE(sparse.available);
+  EXPECT_NE(sparse.reason.find("only 1 camera line detection(s)"), std::string::npos) << sparse.reason;
+  EXPECT_NE(sparse.reason.find("3 needed"), std::string::npos) << sparse.reason;
+  EXPECT_EQ(sparse.reason.find("agree with the corridor axis"), std::string::npos) << sparse.reason;
+
+  // 29 of 69 agree (the cross-arm case): disagreement.
+  evidence.Reset();
+  for (int i = 0; i < 69; ++i) {
+    evidence.Add(i < 29, t0 + std::chrono::milliseconds(40 * i));
+  }
+  const auto crossed = evidence.Assess(t0 + std::chrono::milliseconds(2800));
+  EXPECT_FALSE(crossed.available);
+  EXPECT_NE(crossed.reason.find("only 29 of 69 camera line directions"), std::string::npos) << crossed.reason;
+}
+
 TEST(CameraDirectionEvidenceTest, LowAcceptanceMakesTheDirectionUnavailable)
 {
   using Clock = iii_drone::perception::CameraDirectionEvidence::Clock;

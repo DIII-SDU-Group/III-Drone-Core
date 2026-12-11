@@ -67,10 +67,20 @@ public:
         if (assessment.total == 0) {
             assessment.reason = "no camera line detected in the last " + seconds() +
                 " s (low light, or no cable in view)";
+        } else if (fraction >= min_accepted_fraction_) {
+            // Enough of them agree, there are just too few (W7 2026-12-11:
+            // "only 1 of 1 ... agree" blamed the agreement and the light).
+            assessment.reason = "only " + std::to_string(assessment.total) +
+                " camera line detection(s) in the last " + seconds() + " s (" +
+                std::to_string(assessment.accepted) + " along the corridor axis, " +
+                std::to_string(min_accepted_) + " needed): the cable is barely in view";
         } else {
+            // SIM 2026-12-11: at the sensing position a pylon cross-arm (90 deg
+            // off the axis) outnumbered the conductors.
             assessment.reason = "only " + std::to_string(assessment.accepted) + " of " +
                 std::to_string(assessment.total) + " camera line directions in the last " + seconds() +
-                " s agree with the corridor axis: the camera does not see the cable reliably (low light?)";
+                " s agree with the corridor axis: the camera does not see the cable reliably "
+                "(low light, or another structure such as a pylon cross-arm in view)";
         }
         return assessment;
     }
