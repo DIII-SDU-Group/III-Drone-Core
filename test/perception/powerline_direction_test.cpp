@@ -75,8 +75,9 @@ double AxisAngleBetween(
   const iii_drone::types::quaternion_t & a, const iii_drone::types::quaternion_t & b)
 {
   const iii_drone::types::vector_t unit_x(1, 0, 0);
-  const auto va = iii_drone::math::quatToMat(a) * unit_x;
-  const auto vb = iii_drone::math::quatToMat(b) * unit_x;
+  // Concrete vectors, not Eigen expressions over temporaries.
+  const iii_drone::types::vector_t va = iii_drone::math::quatToMat(a) * unit_x;
+  const iii_drone::types::vector_t vb = iii_drone::math::quatToMat(b) * unit_x;
   const double cosine = std::abs(static_cast<double>(va.normalized().dot(vb.normalized())));
   return std::acos(std::min(1.0, cosine));
 }
