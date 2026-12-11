@@ -4023,10 +4023,13 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectSuccessKeepsFallbackForExp
     world_to_drone.transform.rotation.w = 1.0;
     ASSERT_TRUE(fixture.awareness->tf_buffer()->setTransform(
         world_to_drone, "object_handoff_test", true));
-    auto world_to_gripper = world_to_drone;
-    world_to_gripper.child_frame_id = "gripper";
+    // The gripper is attached to the drone, as in the real TF tree (an object
+    // target in a frame not attached to the drone is refused).
+    auto drone_to_gripper = world_to_drone;
+    drone_to_gripper.header.frame_id = "drone";
+    drone_to_gripper.child_frame_id = "gripper";
     ASSERT_TRUE(fixture.awareness->tf_buffer()->setTransform(
-        world_to_gripper, "object_handoff_test", true));
+        drone_to_gripper, "object_handoff_test", true));
     iii_drone::types::transform_matrix_t target_transform =
         iii_drone::types::transform_matrix_t::Identity();
     target_transform(2, 3) = 1.5F;
@@ -5453,10 +5456,11 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectStopSeedsLandingAfterAppli
     fixture.awareness->powerline_adapter_history_->Store(
         iii_drone::adapters::PowerlineAdapter(line_stamp, {line},
             iii_drone::types::createPlane(line_position, vector_t::UnitX())));
+    // The gripper is attached to the drone, as in the real TF tree.
     for (const auto & child : {"drone", "gripper"}) {
         geometry_msgs::msg::TransformStamped transform;
         transform.header.stamp = line_stamp;
-        transform.header.frame_id = "world";
+        transform.header.frame_id = std::string(child) == "drone" ? "world" : "drone";
         transform.child_frame_id = child;
         transform.transform.rotation.w = 1.0;
         ASSERT_TRUE(fixture.awareness->tf_buffer()->setTransform(
