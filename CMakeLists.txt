@@ -583,6 +583,10 @@ if (BUILD_TESTING)
     test/control/cable_landing_heading_lock_test.cpp
   )
 
+  iii_drone_core_add_isolated_gtest(iii_drone_core_cable_landing_latch_sequence_test
+    test/control/cable_landing_latch_sequence_test.cpp
+  )
+
   iii_drone_core_add_isolated_gtest(iii_drone_core_basic_adapters_test
     test/adapters/basic_adapters_test.cpp
   )
@@ -800,6 +804,12 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_cable_landing_heading_lock_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_cable_landing_heading_lock_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_cable_landing_heading_lock_test ${dependencies})
+  endif()
+
+  if(TARGET iii_drone_core_cable_landing_latch_sequence_test)
+    target_include_directories(iii_drone_core_cable_landing_latch_sequence_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_cable_landing_latch_sequence_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_cable_landing_latch_sequence_test ${dependencies})
   endif()
 
   if(TARGET iii_drone_core_basic_adapters_test)

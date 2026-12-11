@@ -64,8 +64,41 @@ namespace iii_drone {
 namespace control {
 namespace maneuver {
 
+    namespace detail {
+
+        /**
+         * @brief Whether FlyToObject may start (and keep flying) from where
+         * the vehicle is: in flight; on the target cable; or on any cable
+         * while PX4 reports the vehicle flying on its own thrust
+         * (flying_on_own_thrust: airborne, not landed, maybe landed or in
+         * ground contact, and commanding thrust).
+         *
+         * The last case is the vehicle right after a failed cable landing,
+         * held by Core's failure hold next to the conductor: Core places it
+         * on the cable while the board reports CLOSED (a false CLOSED, or a
+         * latch the hold check found does not carry it) or while the gripper
+         * is geometrically at a conductor, whose id may differ from the
+         * mission's target id after a re-acquisition. The cable landing
+         * rework (2026-12-11) flies it back to the staging position under the
+         * target cable with FlyToObject after every failed attempt.
+         */
+        inline bool FlyToObjectStartLocationAllowed(
+            bool in_flight,
+            bool on_cable,
+            int on_cable_id,
+            int target_id,
+            bool target_is_cable,
+            bool flying_on_own_thrust
+        ) {
+            if (in_flight) return true;
+            if (!on_cable || !target_is_cable) return false;
+            return on_cable_id == target_id || flying_on_own_thrust;
+        }
+
+    }  // namespace detail
+
     /**
-     * @brief Class for serving flying to an object.     
+     * @brief Class for serving flying to an object.
      */
     class FlyToObjectManeuverServer : public ManeuverServer {
         using FlyToObject = iii_drone_interfaces::action::FlyToObject;

@@ -2,7 +2,10 @@
 // 2026-12-08, S1): the board reported CLOSED for one frame (15:23) and three
 // frames (15:27) while the gripper touched the conductor without retaining
 // it, and the stack commanded PX4 Land "on the cable". The frame sequences
-// below are the recorded /payload/charger_gripper topics.
+// below are the recorded /payload/charger_gripper topics. Since the cable
+// landing rework (2026-12-11) the latch is the board's CLOSED flag only: the
+// first fresh CLOSED frame, or with cable_latch_use_closed_window a window;
+// the landing keeps pushing and verifies the hold instead.
 
 #include <gtest/gtest.h>
 
@@ -28,27 +31,26 @@ Clock::time_point At(double seconds) {
     return t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
 }
 
-LatchCriteria Criteria(int frames, double span_s, bool require_charging = false) {
+/** The CLOSED window (cable_latch_use_closed_window true). */
+LatchCriteria Criteria(int frames, double span_s) {
     LatchCriteria criteria;
+    criteria.use_window = true;
     criteria.min_frames = frames;
     criteria.min_span_s = span_s;
-    criteria.require_charging = require_charging;
-    criteria.min_charging_power_w = 5.0;
-    criteria.charging_plateau_tolerance = 0.2;
     return criteria;
+}
+
+/** The default rule: the first fresh CLOSED frame is a latch. */
+LatchCriteria FirstClosed() {
+    return LatchCriteria{};
 }
 
 struct Frame {
     double t;
     bool closed;
-    std::uint8_t charger = GripperEvidence::kChargerDisabled;
-    double power = 0.0;
 };
 
-/** Feeds frames as the node publishes them (power, charger status, then gripper status). */
 void Feed(GripperEvidence & evidence, const Frame & frame) {
-    evidence.OnChargingPower(frame.power, At(frame.t) - 2ms);
-    evidence.OnChargerStatus(frame.charger, At(frame.t) - 1ms);
     evidence.OnStatus(frame.closed, At(frame.t));
 }
 
@@ -60,18 +62,6 @@ const std::vector<Frame> kRun1 = {
 const std::vector<Frame> kRun2 = {
     {0.0, false}, {1.0, true}, {2.0, true}, {3.0, true}, {4.0, false}, {5.1, false}, {6.1, false},
 };
-// 13:18:48.53 ... (record 13-13-04Z): a genuine latch; the charger starts one
-// frame after the first CLOSED (published power is a 3-frame average).
-const std::vector<Frame> kGenuine = {
-    {0.0, false},
-    {1.0, true},
-    {1.84, true, GripperEvidence::kChargerCharging, 15.57},
-    {2.84, true, GripperEvidence::kChargerCharging, 31.47},
-    {3.84, true, GripperEvidence::kChargerCharging, 47.03},
-    {4.84, true, GripperEvidence::kChargerCharging, 47.20},
-    {5.84, true, GripperEvidence::kChargerCharging, 47.17},
-};
-
 }  // namespace
 
 TEST(CableLatchConfirmation, CriteriaHaveFloors) {
@@ -176,50 +166,70 @@ TEST(CableLatchConfirmation, AnOpenFrameAfterConfirmationIsALoss) {
     EXPECT_FALSE(evidence.Latched(At(8.0)));
 }
 
-// With require_charging the 13:18 latch is confirmed once the charger's power
-// has reached its plateau, and not while it rises; both false latches never.
-TEST(CableLatchConfirmation, ChargingPlateauConfirmsAGenuineLatch) {
+// The default rule (cable_latch_use_closed_window false): the first fresh
+// CLOSED frame confirms the latch; it lasts while the frames stay CLOSED and
+// fresh.
+TEST(CableLatchConfirmation, WithoutTheWindowTheFirstClosedFrameIsALatch) {
     GripperEvidence evidence;
-    evidence.SetLatchCriteria(Criteria(4, 2.5, true));
-    std::vector<bool> latched;
-    for (const auto & frame : kGenuine) {
-        Feed(evidence, frame);
-        latched.push_back(evidence.Latched(At(frame.t)));
-    }
-    // Frames 1.0 .. 3.84 are 4 CLOSED frames over 2.84 s, but the power
-    // still rises (31.5 -> 47.0 W): not yet.
-    EXPECT_FALSE(latched[4]);
-    EXPECT_TRUE(latched[5]);   // 47.03 -> 47.20 W: plateau
-    EXPECT_TRUE(latched[6]);
+    EXPECT_FALSE(evidence.latch_criteria().use_window) << "the default";
+    Feed(evidence, {0.0, false});
+    EXPECT_FALSE(evidence.Latched(At(0.0)));
+    Feed(evidence, {1.0, true});
+    EXPECT_TRUE(evidence.Latched(At(1.0)));
+    EXPECT_FALSE(evidence.LatchPending(At(1.0)));
+    EXPECT_TRUE(evidence.Latched(At(3.5)));
+    EXPECT_FALSE(evidence.Latched(At(3.6))) << "stale: a loss";
+    Feed(evidence, {4.0, true});
+    EXPECT_TRUE(evidence.Latched(At(4.0))) << "a new run, again its first frame";
+}
 
-    for (const auto & run : {kRun1, kRun2}) {
-        GripperEvidence false_latch;
-        false_latch.SetLatchCriteria(Criteria(2, 1.5, true));
-        for (const auto & frame : run) {
-            Feed(false_latch, frame);
-            EXPECT_FALSE(false_latch.Latched(At(frame.t))) << frame.t;
+// The W9 SIM faults (fault_false_latch flicker:1010 and flicker:1110):
+// without the window every CLOSED frame is a latch and every OPEN after it a
+// loss; the landing's minimum push and hold check judge it. With the window
+// neither pattern is ever a latch.
+TEST(CableLatchConfirmation, TheFlickersWithAndWithoutTheWindow) {
+    const std::vector<std::vector<bool>> patterns = {
+        {true, false, true, false, true, false},
+        {true, true, true, false, true, true, true, false},
+    };
+    for (const auto & pattern : patterns) {
+        GripperEvidence first_closed;
+        first_closed.SetLatchCriteria(FirstClosed());
+        GripperEvidence window;
+        window.SetLatchCriteria(Criteria(4, 2.5));
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            const Frame frame{static_cast<double>(i), pattern[i]};
+            Feed(first_closed, frame);
+            Feed(window, frame);
+            EXPECT_EQ(first_closed.Latched(At(frame.t)), pattern[i]) << i;
+            EXPECT_FALSE(window.Latched(At(frame.t))) << i;
+            EXPECT_EQ(window.LatchPending(At(frame.t)), pattern[i]) << i;
         }
     }
 }
 
-// CLOSED with the charger CHARGING but no power, or a power from before the
-// CLOSED run, is not a latch; FULLY_CHARGED is accepted without power.
-TEST(CableLatchConfirmation, ChargingEvidenceBelongsToTheRun) {
+// The criteria are read from their source when a CLOSED run begins: a run
+// keeps the rule it started with, the next run takes the current one
+// (runtime-editable parameters, read at the start of each run).
+TEST(CableLatchConfirmation, TheRuleIsReadWhenACLOSEDRunBegins) {
     GripperEvidence evidence;
-    evidence.SetLatchCriteria(Criteria(2, 1.5, true));
-    Feed(evidence, {0.0, false, GripperEvidence::kChargerCharging, 40.0});
-    Feed(evidence, {1.0, true, GripperEvidence::kChargerCharging, 40.0});
-    Feed(evidence, {2.0, true, GripperEvidence::kChargerCharging, 2.0});
-    Feed(evidence, {3.0, true, GripperEvidence::kChargerCharging, 2.0});
-    EXPECT_FALSE(evidence.Latched(At(3.0)));
-    EXPECT_NE(evidence.ChargingRefusal(At(3.0)), "");
-
-    GripperEvidence full;
-    full.SetLatchCriteria(Criteria(2, 1.5, true));
-    Feed(full, {0.0, true, GripperEvidence::kChargerFullyCharged, 0.0});
-    Feed(full, {1.0, true, GripperEvidence::kChargerFullyCharged, 0.0});
-    Feed(full, {2.0, true, GripperEvidence::kChargerFullyCharged, 0.0});
-    EXPECT_TRUE(full.Latched(At(2.0)));
+    LatchCriteria current = FirstClosed();
+    int reads = 0;
+    evidence.SetLatchCriteriaSource([&current, &reads]() { ++reads; return current; });
+    Feed(evidence, {0.0, true});
+    EXPECT_EQ(reads, 1);
+    EXPECT_TRUE(evidence.Latched(At(0.0)));
+    current = Criteria(4, 2.5);  // the operator enables the window mid-run
+    Feed(evidence, {1.0, true});
+    EXPECT_EQ(reads, 1) << "read only when a run begins";
+    EXPECT_TRUE(evidence.Latched(At(1.0))) << "the run keeps its rule";
+    Feed(evidence, {2.0, false});
+    Feed(evidence, {3.0, true});
+    EXPECT_EQ(reads, 2);
+    EXPECT_TRUE(evidence.latch_criteria().use_window);
+    EXPECT_FALSE(evidence.Latched(At(3.0))) << "the next run needs the window";
+    for (double t = 4.0; t <= 6.0; t += 1.0) Feed(evidence, {t, true});
+    EXPECT_TRUE(evidence.Latched(At(6.0)));
 }
 
 // A release is two consecutive fresh OPEN frames over a board period.
@@ -254,10 +264,10 @@ CableHoldCheck::Config HoldConfig() {
  * rest (with a compliance of compliance_m per unit of hover weight).
  */
 CableHoldCheck::Phase RunHoldCheck(bool held, double compliance_m = 0.0, bool px4_reduces = true,
-                          double * sink_out = nullptr) {
+                          double * sink_out = nullptr, const CableHoldCheck::Config & config = HoldConfig()) {
     CableHoldCheck check;
     const double z_start = 18.3;
-    check.Start(t0, HoldConfig(), kHover, z_start);
+    check.Start(t0, config, kHover, z_start);
     double z = z_start;
     double vz = 0.0;
     const double dt = 0.02;
@@ -293,6 +303,34 @@ TEST(CableHoldCheck, FailsWithinCentimetresWhenNothingCarriesTheAircraft) {
     double sink = 0.0;
     EXPECT_EQ(RunHoldCheck(false, 0.0, true, &sink), CableHoldCheck::Phase::kFailed);
     EXPECT_LE(sink, 0.05);
+}
+
+// The reworked limits (2026-12-11): cable_hold_check_max_sink_m 0.15 m and
+// cable_hold_check_max_sink_velocity_m_s 0.3 m/s, unfiltered. A compliant
+// conductor that gives 10 cm at 20 % of the weight now passes (it failed at
+// 5 cm); an aircraft nothing carries still fails, within the new 15 cm.
+TEST(CableHoldCheck, TheReworkedLimits) {
+    CableHoldCheck::Config reworked = HoldConfig();
+    reworked.max_sink_m = 0.15;
+    reworked.max_sink_velocity_m_s = 0.3;
+    double sink = 0.0;
+    EXPECT_EQ(RunHoldCheck(true, 0.5, true, &sink, HoldConfig()), CableHoldCheck::Phase::kFailed);
+    EXPECT_EQ(RunHoldCheck(true, 0.5, true, &sink, reworked), CableHoldCheck::Phase::kPassed);
+    EXPECT_NEAR(sink, 0.10, 0.005);
+    EXPECT_EQ(RunHoldCheck(false, 0.0, true, &sink, reworked), CableHoldCheck::Phase::kFailed);
+    EXPECT_LE(sink, 0.15);
+
+    // A sink at 0.25 m/s passes the velocity limit; 0.35 m/s fails it after 0.1 s.
+    CableHoldCheck check;
+    check.Start(t0, reworked, kHover, 18.3);
+    for (double t = 0.0; t <= 0.52; t += 0.02) check.Update(At(t), 18.3, 0.0, kHover);
+    ASSERT_EQ(check.stage(), 1);
+    for (double t = 0.54; t <= 0.80; t += 0.02) {
+        EXPECT_EQ(check.Update(At(t), 18.3, -0.25, 0.41), CableHoldCheck::Phase::kRunning) << t;
+    }
+    EXPECT_EQ(check.Update(At(0.82), 18.3, -0.35, 0.41), CableHoldCheck::Phase::kRunning);
+    EXPECT_EQ(check.Update(At(0.88), 18.3, -0.35, 0.41), CableHoldCheck::Phase::kRunning);
+    EXPECT_EQ(check.Update(At(0.94), 18.3, -0.35, 0.41), CableHoldCheck::Phase::kFailed);
 }
 
 TEST(CableHoldCheck, FailsWhenPx4DoesNotReduceThrust) {

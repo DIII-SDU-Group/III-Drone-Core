@@ -688,14 +688,17 @@ bool FlyToObjectManeuverServer::hasFailed(Maneuver & maneuver) {
         return true;
     }
 
-    bool is_in_flight_or_on_current_cable = cda_handler->in_flight() || (
-        cda_handler->on_cable() && 
-        cda_handler->on_cable_id() == target_adapter_->target_id() &&
-        target_adapter_->target_type() == TARGET_TYPE_CABLE
+    const bool location_allowed = detail::FlyToObjectStartLocationAllowed(
+        cda_handler->in_flight(),
+        cda_handler->on_cable(),
+        cda_handler->on_cable_id(),
+        target_adapter_->target_id(),
+        target_adapter_->target_type() == TARGET_TYPE_CABLE,
+        cda_handler->flying_on_own_thrust()
     );
 
-    if (!is_in_flight_or_on_current_cable) {
-        RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::hasFailed(): Drone is not in flight, and not on the target cable, returning true.");
+    if (!location_allowed) {
+        RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::hasFailed(): Drone is not in flight, not on the target cable and not flying on its own thrust, returning true.");
         return true;
     }
 
@@ -1204,15 +1207,24 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
         return false;
     }
 
-    bool is_in_flight_or_on_current_cable = drone_awareness.in_flight() || (
-        drone_awareness.on_cable() && 
-        drone_awareness.on_cable_id() == params.target_adapter.target_id() &&
-        params.target_adapter.target_type() == TARGET_TYPE_CABLE
+    // After a failed cable landing the vehicle hovers next to the conductor
+    // on its own thrust while Core may place it on a cable (the board's
+    // CLOSED, or the gripper at a conductor): FlyToObject flies it back to
+    // the staging position (cable landing rework 2026-12-11).
+    const bool start_location_allowed = detail::FlyToObjectStartLocationAllowed(
+        drone_awareness.in_flight(),
+        drone_awareness.on_cable(),
+        drone_awareness.on_cable_id(),
+        params.target_adapter.target_id(),
+        params.target_adapter.target_type() == TARGET_TYPE_CABLE,
+        cda_handler->flying_on_own_thrust()
     );
 
-    if (!is_in_flight_or_on_current_cable) {
+    if (!start_location_allowed) {
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: not in flight and not on the target cable");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the drone is neither in flight nor on the target cable %d", params.target_adapter.target_id());
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the drone is neither in flight nor on the target cable %d, nor flying on its own thrust next to cable %d",
+            params.target_adapter.target_id(), drone_awareness.on_cable() ? drone_awareness.on_cable_id() : -1);
         return false;
     }
 
