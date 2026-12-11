@@ -157,3 +157,7 @@ colcon test-result --verbose
 - keep frame and transform conversions centralized in `utils` and adapter helpers
 - add tests when changing math or serialization behavior, because downstream packages rely on these semantics heavily
 - document new control/perception models in this README when they become part of the shared package surface
+
+## License
+
+MIT, see [LICENSE](LICENSE).

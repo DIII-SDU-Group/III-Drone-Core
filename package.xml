@@ -7,7 +7,7 @@
     The III-Drone core system. This package contains the main nodes for the III-Drone system. Includes namespaces perception, control, payload, and utilities.
   </description>
   <maintainer email="ffn@sdu.dk">ffn</maintainer>
-  <license>Proprietary</license>
+  <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>
