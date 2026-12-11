@@ -40,8 +40,6 @@
 // III-Drone-Interfaces:
 
 #include <iii_drone_interfaces/msg/powerline.hpp>
-#include <iii_drone_interfaces/msg/powerline_overview_status.hpp>
-#include <iii_drone_interfaces/msg/pylon_overview_status.hpp>
 #include <iii_drone_interfaces/msg/string_stamped.hpp>
 
 #include <iii_drone_interfaces/srv/system_command.hpp>
@@ -59,7 +57,6 @@
 #include <iii_drone_core/utils/atomic.hpp>
 
 #include <iii_drone_core/perception/powerline_direction.hpp>
-#include <iii_drone_core/perception/corridor_axis.hpp>
 #include <iii_drone_core/perception/camera_direction_evidence.hpp>
 
 #include <optional>
@@ -210,32 +207,10 @@ namespace pl_dir_computer_node {
         rclcpp::Subscription<iii_drone_interfaces::msg::Powerline>::SharedPtr pl_sub_;
 
         /**
-         * @brief The stored overviews, the source of the corridor axis the
-         * camera and fused directions are validated against.
-         */
-        rclcpp::Subscription<iii_drone_interfaces::msg::PowerlineOverviewStatus>::SharedPtr powerline_overview_sub_;
-        rclcpp::Subscription<iii_drone_interfaces::msg::PylonOverviewStatus>::SharedPtr pylon_overview_sub_;
-        std::mutex overview_mutex_;
-        std::optional<iii_drone_interfaces::msg::PowerlineOverviewStatus> powerline_overview_;
-        std::optional<iii_drone_interfaces::msg::PylonOverviewStatus> pylon_overview_;
-
-        /**
-         * @brief Recomputes the corridor axis from the latest overviews and
-         * hands it to the direction estimate.
-         */
-        void updateCorridorAxis();
-
-        /**
-         * @brief Handles one camera line angle: validates and fuses it.
+         * @brief Handles one camera line angle: fuses it. The stored
+         * overview plays no part (user decision 2026-12-11).
          */
         void onCameraLineAngle(float pl_yaw);
-
-        /**
-         * @brief Camera measurements rejected off the corridor since the last
-         * report.
-         */
-        unsigned int rejected_since_report_ = 0;
-        unsigned int accepted_since_report_ = 0;
 
         /**
          * @brief Whether the camera gives a usable direction now, published

@@ -607,14 +607,9 @@ if (BUILD_TESTING)
     test/perception/body_exclusion_filter_test.cpp
   )
 
-  iii_drone_core_add_isolated_gtest(iii_drone_core_object_yaw_guard_test
-    test/control/object_yaw_guard_test.cpp
-  )
-
-  # The 2026-12-08 15-30-16Z yaw runaway, replayed from its recorded
-  # perception inputs.
-  iii_drone_core_add_isolated_gtest(iii_drone_core_yaw_runaway_replay_test
-    test/control/yaw_runaway_replay_test.cpp
+  # The object maneuvers' yaw: the perceived cable axis, every update.
+  iii_drone_core_add_isolated_gtest(iii_drone_core_cable_axis_yaw_test
+    test/control/cable_axis_yaw_test.cpp
   )
 
   if(TARGET iii_drone_core_callback_lifetime_test)
@@ -820,15 +815,9 @@ if (BUILD_TESTING)
     ament_target_dependencies(iii_drone_core_hough_transformer_test ${dependencies})
   endif()
 
-  foreach(yaw_test iii_drone_core_object_yaw_guard_test iii_drone_core_yaw_runaway_replay_test)
-    if(TARGET ${yaw_test})
-      target_include_directories(${yaw_test} PRIVATE ${III_DRONE_INCLUDE_DIRS})
-      target_link_libraries(${yaw_test} iii_drone_lib)
-      ament_target_dependencies(${yaw_test} ${dependencies})
-      target_compile_definitions(${yaw_test} PRIVATE
-        III_DRONE_CORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
-    endif()
-  endforeach()
+  if(TARGET iii_drone_core_cable_axis_yaw_test)
+    target_include_directories(iii_drone_core_cable_axis_yaw_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+  endif()
 
   if(TARGET iii_drone_core_powerline_direction_test)
     target_include_directories(iii_drone_core_powerline_direction_test PRIVATE ${III_DRONE_INCLUDE_DIRS})

@@ -10,12 +10,6 @@ using namespace iii_drone::perception;
 
 namespace {
 
-constexpr char kCorridorToleranceParameter[] = "/perception/pl_dir_computer/corridor_axis_tolerance_rad";
-
-// Conservative fallback when the configuration view does not carry the
-// tolerance (unit tests with a partial configuration).
-constexpr double kDefaultCorridorToleranceRad = 0.35;
-
 double wrapPi(double angle) {
     return std::atan2(std::sin(angle), std::cos(angle));
 }
@@ -127,22 +121,6 @@ PowerlineDirection::UpdateResult PowerlineDirection::Update(float pl_yaw) {
 
     }
 
-    // Validate against the corridor axis before anything is retained: a
-    // measurement off the corridor neither initializes nor moves the
-    // estimate, nor the continuity reference (12-08 15-30-16Z: image-vertical
-    // detections 90 degrees off the cable were fused and the direction
-    // wandered by about 90 degrees).
-    const std::optional<double> corridor_yaw = corridor_axis_world_yaw();
-    if (corridor_yaw) {
-        const std::optional<double> measured_world_yaw = lineWorldYaw(pl_yaw, drone_quat);
-        if (!measured_world_yaw) {
-            return UpdateResult::rejected_non_finite;
-        }
-        if (AxisDeviationRad(*measured_world_yaw, *corridor_yaw) > corridorAxisToleranceRad()) {
-            return UpdateResult::rejected_outside_corridor;
-        }
-    }
-
     if (pl_quat_history_.empty()) {
 
         euler_angles_t pl_eul = computePowerlineEulerAngles(pl_yaw, drone_quat);
@@ -201,144 +179,13 @@ PowerlineDirection::UpdateResult PowerlineDirection::Update(float pl_yaw) {
 
 }
 
-void PowerlineDirection::SetCorridorAxis(std::optional<double> corridor_axis_world_yaw) {
-
-    if (corridor_axis_world_yaw && !std::isfinite(*corridor_axis_world_yaw)) {
-        corridor_axis_world_yaw.reset();
-    }
-
-    std::lock_guard<std::mutex> lock(corridor_mutex_);
-    corridor_axis_world_yaw_ = corridor_axis_world_yaw;
-
-}
-
-std::optional<double> PowerlineDirection::corridor_axis_world_yaw() const {
-
-    std::lock_guard<std::mutex> lock(corridor_mutex_);
-    return corridor_axis_world_yaw_;
-
-}
-
-double PowerlineDirection::corridorAxisToleranceRad() const {
-
-    try {
-        if (configuration_ && configuration_->HasParameter(kCorridorToleranceParameter)) {
-            const double tolerance = configuration_->GetParameter(kCorridorToleranceParameter).as_double();
-            if (std::isfinite(tolerance) && tolerance > 0.0) {
-                return tolerance;
-            }
-        }
-    } catch (const std::exception &) {
-        // Not readable: the conservative default applies.
-    }
-
-    return kDefaultCorridorToleranceRad;
-
-}
-
-double PowerlineDirection::AxisDeviationRad(double yaw_a, double yaw_b) {
-
-    double difference = wrapPi(yaw_a - yaw_b);
-    if (difference > M_PI_2) {
-        difference -= M_PI;
-    } else if (difference < -M_PI_2) {
-        difference += M_PI;
-    }
-    return std::fabs(difference);
-
-}
-
-std::optional<double> PowerlineDirection::lineWorldYaw(
-    float pl_yaw,
-    const iii_drone::types::quaternion_t & drone_quat
-) {
-
-    using namespace iii_drone::types;
-    using namespace iii_drone::math;
-
-    if (!std::isfinite(pl_yaw) || !quaternionFinite(drone_quat)) {
-        return std::nullopt;
-    }
-
-    // drone_quat rotates world vectors into the drone frame (the
-    // drone <- world transform); its transpose takes the line direction
-    // from the drone frame to the world frame.
-    const rotation_matrix_t D_R_W = quatToMat(drone_quat);
-    const vector_t D_v = eulToMat(euler_angles_t(0, 0, pl_yaw)) * vector_t(1, 0, 0);
-    const vector_t W_v = D_R_W.transpose() * D_v;
-
-    if (!W_v.allFinite() || std::hypot(W_v(0), W_v(1)) < 1e-3) {
-        return std::nullopt;
-    }
-
-    return std::atan2(W_v(1), W_v(0));
-
-}
-
-std::optional<double> PowerlineDirection::MeasurementWorldYaw(float pl_yaw) const {
-
-    if (drone_quat_history_.empty()) {
-        return std::nullopt;
-    }
-
-    return lineWorldYaw(pl_yaw, drone_quat_history_[0]);
-
-}
-
-std::optional<double> PowerlineDirection::FusedWorldYaw() const {
-
-    using namespace iii_drone::types;
-    using namespace iii_drone::math;
-
-    if (pl_quat_history_.empty() || drone_quat_history_.empty()) {
-        return std::nullopt;
-    }
-
-    const quaternion_t drone_quat = drone_quat_history_[0];
-    const quaternion_t pl_quat = pl_quat_history_[0];
-    if (!quaternionFinite(drone_quat) || !quaternionFinite(pl_quat)) {
-        return std::nullopt;
-    }
-
-    const rotation_matrix_t D_R_W = quatToMat(drone_quat);
-    const vector_t D_v = quatToMat(pl_quat) * vector_t(1, 0, 0);
-    const vector_t W_v = D_R_W.transpose() * D_v;
-
-    if (!W_v.allFinite() || std::hypot(W_v(0), W_v(1)) < 1e-3) {
-        return std::nullopt;
-    }
-
-    return std::atan2(W_v(1), W_v(0));
-
-}
-
-bool PowerlineDirection::FusedDirectionConsistent(double * deviation_rad) const {
+bool PowerlineDirection::FusedDirectionFinite() const {
 
     if (pl_quat_history_.empty()) {
         return true;
     }
 
-    if (!quaternionFinite(pl_quat_history_[0])) {
-        return false;
-    }
-
-    const std::optional<double> corridor_yaw = corridor_axis_world_yaw();
-    if (!corridor_yaw) {
-        return true;
-    }
-
-    const std::optional<double> fused_yaw = FusedWorldYaw();
-    if (!fused_yaw) {
-        // No attitude yet: nothing to compare.
-        return drone_quat_history_.empty();
-    }
-
-    const double deviation = AxisDeviationRad(*fused_yaw, *corridor_yaw);
-    if (deviation_rad) {
-        *deviation_rad = deviation;
-    }
-
-    return deviation <= corridorAxisToleranceRad();
+    return quaternionFinite(pl_quat_history_[0]);
 
 }
 
