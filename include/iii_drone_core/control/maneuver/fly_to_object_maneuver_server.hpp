@@ -92,7 +92,9 @@ namespace maneuver {
         ) {
             if (in_flight) return true;
             if (!on_cable || !target_is_cable) return false;
-            return on_cable_id == target_id || flying_on_own_thrust;
+            return on_cable_id == target_id ||
+                CombinedDroneAwarenessHandler::InFlightOrBesideACableOnOwnThrust(
+                    in_flight, on_cable, flying_on_own_thrust);
         }
 
     }  // namespace detail

@@ -540,6 +540,17 @@ namespace control {
         /** Normalized thrust above which PX4 applies thrust (any flight is near hover thrust). */
         static constexpr double kMinOwnThrust = 0.1;
 
+        /**
+         * @brief In flight, or placed on a cable (the board's CLOSED, or the
+         * gripper at a conductor) while the vehicle flies on its own thrust:
+         * next to the conductor after a failed cable landing (cable landing
+         * rework 2026-12-11). A vehicle perched on the cable (PX4 landed) is
+         * neither.
+         */
+        static bool InFlightOrBesideACableOnOwnThrust(bool in_flight, bool on_cable, bool flying_on_own_thrust) {
+            return in_flight || (on_cable && flying_on_own_thrust);
+        }
+
         static constexpr std::chrono::milliseconds kPx4LandStateMaxAge{2500};
 
         /**
