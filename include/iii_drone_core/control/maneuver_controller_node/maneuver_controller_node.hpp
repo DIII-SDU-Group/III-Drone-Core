@@ -1,7 +1,5 @@
 #pragma once
 
-#include <iii_drone_interfaces/msg/string_stamped.hpp>
-
 /*****************************************************************************/
 // Includes
 /*****************************************************************************/
@@ -166,12 +164,6 @@ namespace maneuver_controller_node {
         );
 
     private:
-        /**
-         * @brief The camera's cable-direction availability: object maneuvers
-         * hold the heading while it is unavailable.
-         */
-        rclcpp::Subscription<iii_drone_interfaces::msg::StringStamped>::SharedPtr camera_direction_status_sub_;
-
         /**
          * @brief Configurator for handling configuration parameters of the node.
          * Exposes parameters for the maneuver scheduler and the maneuver servers.

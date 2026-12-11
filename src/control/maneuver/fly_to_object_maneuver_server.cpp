@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/maneuver/fly_to_object_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/cable_axis_yaw.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -17,24 +18,14 @@ using namespace iii_drone::adapters;
 
 namespace {
 
-double shortestYawError(double current_yaw, double target_yaw) {
-    return std::atan2(std::sin(target_yaw - current_yaw), std::cos(target_yaw - current_yaw));
-}
-
 double shortestCableAxisYawError(double current_yaw, double target_yaw) {
-    double error = shortestYawError(current_yaw, target_yaw);
-    if (error > M_PI_2) {
-        error -= M_PI;
-    } else if (error < -M_PI_2) {
-        error += M_PI;
-    }
-    return error;
+    return ShortestCableAxisYawError(current_yaw, target_yaw);
 }
 
 Reference referenceWithCableAxisYawClosestTo(const Reference & reference, double current_yaw) {
     return Reference(
         reference.position(),
-        current_yaw + shortestCableAxisYawError(current_yaw, reference.yaw()),
+        CableAxisYawClosestTo(current_yaw, reference.yaw()),
         reference.velocity(),
         reference.yaw_rate(),
         reference.acceleration(),
@@ -177,17 +168,6 @@ void FlyToObjectManeuverServer::startExecution(Maneuver & maneuver) {
     success_timing_logged_ = false;
 
     cda_handler->SetTarget(target_adapter_);
-
-    // The mission aligned the aircraft with the cable axis just before:
-    // freeze that heading (the commanded one when this follows a maneuver
-    // that ended on a reference).
-    {
-        double frozen_yaw = cda_handler->GetState().yaw();
-        if (terminal_start_reference_ && std::isfinite(terminal_start_reference_->yaw())) {
-            frozen_yaw = terminal_start_reference_->yaw();
-        }
-        engageYawGuard(frozen_yaw);
-    }
 
     {
         const auto binding = currentReferenceBinding();
@@ -363,14 +343,6 @@ bool FlyToObjectManeuverServer::rebaseExecution(
     last_target_position_filter_update_time_ = node()->now();
     last_target_observation_ns_.store(0);
     maneuver_start_time_ = node()->now();
-    {
-        // A replan keeps the heading frozen at the start; it never re-freezes
-        // to a heading the aircraft may have drifted to.
-        std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
-        if (!yaw_guard_.engaged()) {
-            yaw_guard_.Engage(stopped_state.yaw(), ObjectYawGuard::LimitsFrom(configuration_));
-        }
-    }
     reason = "replanned fly-to-object from stopped state";
     return true;
 }
@@ -640,8 +612,6 @@ bool FlyToObjectManeuverServer::hasSucceeded(Maneuver & maneuver) {
             object_tracking_session_->Fail(
                 "object hover continuation could not validate current target");
             succeeded = false;
-        } else {
-            seedHoverYaw(std::static_pointer_cast<HoverByObjectManeuverServer>(hover_entry->second));
         }
     }
 
@@ -882,10 +852,6 @@ void FlyToObjectManeuverServer::registerReferenceCallbackOnSuccess(const Maneuve
         : hover_by_object_maneuver_server->Update(target_adapter_.Load());
     if (hover_ready) {
 
-        if (!object_tracking_session_) {
-            seedHoverYaw(hover_by_object_maneuver_server);
-        }
-
         registerCallback(
             std::bind(
                 &HoverByObjectManeuverServer::GetReference,
@@ -965,17 +931,12 @@ Reference FlyToObjectManeuverServer::getUpdatedTargetReference(const iii_drone::
 
     auto cda_handler = awareness_handler();
 
-    const Reference perceived(cda_handler->ComputeTargetState(target_adapter_));
-    const Reference cable_axis_reference = referenceWithCableAxisYawClosestTo(
-        perceived, state.yaw());
-    Reference reference = enforceMinimumTargetAltitude(Reference(
-        cable_axis_reference.position(),
-        boundedYaw(state, perceived.yaw()),
-        cable_axis_reference.velocity(),
-        cable_axis_reference.yaw_rate(),
-        cable_axis_reference.acceleration(),
-        cable_axis_reference.yaw_acceleration(),
-        cable_axis_reference.stamp()
+    // The perceived cable axis, every update: the approach follows it as it
+    // changes closer to the line (no frozen heading, user decision
+    // 2026-12-11).
+    Reference reference = enforceMinimumTargetAltitude(referenceWithCableAxisYawClosestTo(
+        Reference(cda_handler->ComputeTargetState(target_adapter_)),
+        state.yaw()
     ));
     markTargetObserved();
 
@@ -992,73 +953,6 @@ Reference FlyToObjectManeuverServer::getUpdatedTargetReference(const iii_drone::
     );
 
     return reference;
-
-}
-
-void FlyToObjectManeuverServer::seedHoverYaw(
-    const std::shared_ptr<HoverByObjectManeuverServer> & hover_by_object_maneuver_server) {
-
-    std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
-    if (hover_by_object_maneuver_server && yaw_guard_.engaged()) {
-        // The object hover continues this heading and its correction: the
-        // bound holds across the hand-off instead of restarting.
-        hover_by_object_maneuver_server->SeedObjectYaw(
-            yaw_guard_.frozen_yaw(), yaw_guard_.correction_rad());
-    }
-
-}
-
-void FlyToObjectManeuverServer::engageYawGuard(double frozen_yaw) {
-
-    std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
-    const ObjectYawGuard::Limits limits = ObjectYawGuard::LimitsFrom(configuration_);
-    if (!yaw_guard_.Engage(frozen_yaw, limits)) {
-        RCLCPP_WARN(node()->get_logger(),
-            "FlyToObjectManeuverServer: heading is not finite at start; the yaw is frozen at the first finite heading");
-        return;
-    }
-    RCLCPP_INFO(node()->get_logger(),
-        "FlyToObjectManeuverServer: heading frozen at %.1f deg; the perceived cable axis may correct it by at most %.1f deg at %.1f deg/s, and is not followed when more than %.1f deg off",
-        yaw_guard_.frozen_yaw() * 180.0 / M_PI,
-        yaw_guard_.limits().max_correction_rad * 180.0 / M_PI,
-        yaw_guard_.limits().max_correction_rate_rad_s * 180.0 / M_PI,
-        yaw_guard_.limits().consistency_tolerance_rad * 180.0 / M_PI);
-
-}
-
-double FlyToObjectManeuverServer::boundedYaw(const State & state, double perceived_yaw) {
-
-    std::lock_guard<std::mutex> lock(yaw_guard_mutex_);
-    if (!yaw_guard_.engaged()) {
-        yaw_guard_.Engage(state.yaw(), ObjectYawGuard::LimitsFrom(configuration_));
-    }
-    if (!yaw_guard_.engaged()) {
-        // No finite heading at all: hold whatever the state reports.
-        return state.yaw();
-    }
-
-    // The limits are runtime-editable: read at every update.
-    yaw_guard_.SetLimits(ObjectYawGuard::LimitsFrom(configuration_));
-
-    const std::optional<std::string> camera_unavailable =
-        CameraDirectionAvailability::Process().Unavailable();
-    const ObjectYawGuard::Result result = yaw_guard_.Update(
-        perceived_yaw, node()->now().seconds(), camera_unavailable.has_value());
-    if (camera_unavailable) {
-        RCLCPP_WARN_THROTTLE(node()->get_logger(), *node()->get_clock(), 2000,
-            "%s: camera direction unavailable (%s); holding the heading at %.1f deg, no cable yaw is taken",
-            "FlyToObjectManeuverServer", camera_unavailable->c_str(), result.yaw * 180.0 / M_PI);
-    } else if (result.persistent_inconsistency) {
-        RCLCPP_WARN_THROTTLE(node()->get_logger(), *node()->get_clock(), 2000,
-            "FlyToObjectManeuverServer: the perceived cable axis has been %.1f deg off the frozen heading %.1f deg for %.1f s (tolerance %.1f deg); holding the heading at %.1f deg instead of turning",
-            result.deviation_rad * 180.0 / M_PI,
-            yaw_guard_.frozen_yaw() * 180.0 / M_PI,
-            result.inconsistent_for_s,
-            yaw_guard_.limits().consistency_tolerance_rad * 180.0 / M_PI,
-            result.yaw * 180.0 / M_PI);
-    }
-    // Expressed next to the current heading, as the unbounded command was.
-    return state.yaw() + shortestYawError(state.yaw(), result.yaw);
 
 }
 

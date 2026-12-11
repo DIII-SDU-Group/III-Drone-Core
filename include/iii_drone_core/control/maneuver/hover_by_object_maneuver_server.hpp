@@ -3,8 +3,6 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
-#include <optional>
-#include <utility>
 #include <string>
 
 /*****************************************************************************/
@@ -25,7 +23,6 @@
 #include <iii_drone_core/control/maneuver/maneuver.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_types.hpp>
 #include <iii_drone_core/control/maneuver/object_tracking_session.hpp>
-#include <iii_drone_core/control/maneuver/object_yaw_guard.hpp>
 #include <iii_drone_core/control/maneuver/terminal_tracking_hold.hpp>
 
 #include <iii_drone_core/adapters/target_adapter.hpp>
@@ -159,18 +156,6 @@ namespace maneuver {
             std::function<bool(const std::string &)> callback);
         void RegisterAppliedRestReferenceCallback(
             std::function<bool(const std::string &, const Reference &)> callback);
-
-        /**
-         * @brief The configuration view with the object yaw limits
-         * (ObjectYawGuard::LimitsFrom), read at each engagement.
-         */
-        void SetYawGuardConfiguration(iii_drone::configuration::Configuration::SharedPtr configuration);
-
-        /**
-         * @brief Continue the heading an object approach froze, and its
-         * correction, instead of freezing a new one.
-         */
-        void SeedObjectYaw(double frozen_yaw, double correction_rad);
 
         /**
          * @brief Gets the hover reference. The current state is not used.
@@ -337,25 +322,6 @@ namespace maneuver {
         iii_drone::utils::Atomic<rclcpp::Time> hover_start_time_;
 
         mutable std::mutex object_tracking_mutex_;
-
-        /**
-         * @brief Freezes the heading when the hover starts and bounds the
-         * corrections the perceived cable axis may make.
-         */
-        ObjectYawGuard yaw_guard_;
-        std::optional<std::pair<double, double>> yaw_seed_;
-        iii_drone::configuration::Configuration::SharedPtr yaw_guard_configuration_;
-        mutable std::mutex yaw_guard_mutex_;
-
-        /**
-         * @brief Forgets the frozen heading and any seed.
-         */
-        void resetYawGuard();
-
-        /**
-         * @brief The bounded yaw command for a perceived cable-axis yaw.
-         */
-        double boundedYaw(const iii_drone::control::State & state, double perceived_yaw);
         std::shared_ptr<ObjectTrackingSession> object_tracking_session_;
         std::shared_ptr<TerminalTrackingHold> object_failure_hold_;
         std::string object_owner_request_identity_;
