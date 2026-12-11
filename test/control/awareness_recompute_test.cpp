@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -14,6 +15,7 @@
 #include <tf2_ros/buffer.h>
 
 #include <magnetic_charger_gripper_interfaces/msg/gripper_status.hpp>
+#include <iii_drone_interfaces/msg/powerline.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -82,8 +84,10 @@ public:
             "/fmu/out/vehicle_local_position", px4_qos);
         gripper_ = publisher_node_->create_publisher<magnetic_charger_gripper_interfaces::msg::GripperStatus>(
             "/payload/charger_gripper/gripper_status", 10);
+        powerline_ = publisher_node_->create_publisher<iii_drone_interfaces::msg::Powerline>(
+            "/perception/pl_mapper/powerline", 10);
         for (const auto & publisher : std::vector<rclcpp::PublisherBase *>{
-                status_.get(), odometry_.get(), local_position_.get(), gripper_.get()}) {
+                status_.get(), odometry_.get(), local_position_.get(), gripper_.get(), powerline_.get()}) {
             while (publisher->get_subscription_count() == 0) std::this_thread::sleep_for(10ms);
         }
     }
@@ -96,11 +100,13 @@ public:
 
     // One PX4 cycle: status, local position (reference altitude
     // reference_altitude_amsl) and odometry at the ground.
-    void publishCycle(double reference_altitude_amsl) {
+    void publishCycle(double reference_altitude_amsl, bool armed = false) {
         sample_us_ += 10000;
         px4_msgs::msg::VehicleStatus status;
         status.timestamp = sample_us_;
-        status.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+        status.arming_state = armed
+            ? px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED
+            : px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
         status.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
         status_->publish(status);
 
@@ -132,6 +138,21 @@ public:
         gripper_->publish(status);
     }
 
+    // One line at the gripper (all frames are "frame" here: the gripper is at
+    // the drone), with the mapper's estimate.
+    void publishLineAtTheGripper(uint8_t estimate) {
+        iii_drone_interfaces::msg::Powerline powerline;
+        powerline.estimate = estimate;
+        iii_drone_interfaces::msg::SingleLine line;
+        line.header.frame_id = "frame";
+        line.id = 3;
+        line.in_field_of_view = true;
+        line.pose.orientation.w = 1.0;
+        powerline.lines.push_back(line);
+        powerline.projection_plane.normal.x = 1.0;
+        powerline_->publish(powerline);
+    }
+
     CombinedDroneAwarenessHandler & awareness() { return *awareness_; }
     rclcpp::Node & publisher_node() { return *publisher_node_; }
 
@@ -145,6 +166,7 @@ private:
     rclcpp::Publisher<px4_msgs::msg::VehicleOdometry>::SharedPtr odometry_;
     rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr local_position_;
     rclcpp::Publisher<magnetic_charger_gripper_interfaces::msg::GripperStatus>::SharedPtr gripper_;
+    rclcpp::Publisher<iii_drone_interfaces::msg::Powerline>::SharedPtr powerline_;
     uint64_t sample_us_ = 1000000;
 };
 
@@ -225,4 +247,37 @@ TEST(AwarenessRecompute, GripperChangesReachTheAwareness) {
     EXPECT_TRUE(expect_gripper(false));
     EXPECT_TRUE(expect_gripper(true));
     EXPECT_TRUE(expect_gripper(false));
+}
+
+// 2026-12-11 (N65): a frozen PL mapper left behind by a finished mission keeps
+// its lines fixed next to the gripper wherever the drone goes. Armed on the
+// ground, Core counted that as "on cable" and refused the takeoff. Frozen lines
+// put the vehicle on the cable only with a confirmed latch; measured lines by
+// their distance, as before.
+TEST(AwarenessRecompute, FrozenLinesAloneDoNotPutTheVehicleOnTheCable) {
+    using Msg = iii_drone_interfaces::msg::Powerline;
+    using iii_drone::adapters::DRONE_LOCATION_IN_FLIGHT;
+    using iii_drone::adapters::DRONE_LOCATION_ON_CABLE;
+    RclcppScope rclcpp_scope;
+    GroundedAwareness armed("awareness_frozen_lines_test");
+    auto location_for = [&](uint8_t estimate, std::optional<bool> gripper_open, std::chrono::milliseconds duration) {
+        const auto end = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < end) {
+            armed.publishCycle(488.25, true);
+            armed.publishLineAtTheGripper(estimate);
+            if (gripper_open) armed.publishGripper(*gripper_open);
+            std::this_thread::sleep_for(20ms);
+        }
+        return armed.awareness().adapter().drone_location();
+    };
+    // Frozen, no latch (gripper open): in flight, not on the cable.
+    EXPECT_EQ(location_for(Msg::ESTIMATE_FROZEN, true, 1000ms), DRONE_LOCATION_IN_FLIGHT);
+    // Measured lines at the gripper: on the cable, as before.
+    EXPECT_EQ(location_for(Msg::ESTIMATE_MEASURED, true, 1000ms), DRONE_LOCATION_ON_CABLE);
+    // Frozen again: off the cable.
+    EXPECT_EQ(location_for(Msg::ESTIMATE_FROZEN, true, 1000ms), DRONE_LOCATION_IN_FLIGHT);
+    // Really perched: a confirmed latch (CLOSED for over the confirmation
+    // window) with the frozen line: on the cable (use_gripper_status_condition
+    // is false here, so this is the frozen-line path).
+    EXPECT_EQ(location_for(Msg::ESTIMATE_FROZEN, false, 3500ms), DRONE_LOCATION_ON_CABLE);
 }

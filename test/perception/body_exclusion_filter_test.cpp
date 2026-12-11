@@ -216,3 +216,17 @@ TEST(PowerlineEstimate, AStartFromFrozenDropsTheHeldLines) {
     EXPECT_FALSE(ResetOnCommand(false, S::running, S::running));
     EXPECT_FALSE(ResetOnCommand(false, S::running, S::frozen));
 }
+
+// A frozen line is held relative to the drone: it is next to the gripper
+// wherever the drone goes, so alone it is no perch (N65, 2026-12-11).
+TEST(PowerlineEstimateTest, FrozenLinesCountForOnCableOnlyWithAConfirmedLatch)
+{
+    using iii_drone::perception::LineDistanceCountsForOnCable;
+    using Msg = iii_drone_interfaces::msg::Powerline;
+    EXPECT_FALSE(LineDistanceCountsForOnCable(Msg::ESTIMATE_FROZEN, false));
+    EXPECT_TRUE(LineDistanceCountsForOnCable(Msg::ESTIMATE_FROZEN, true));
+    for (const uint8_t estimate : {Msg::ESTIMATE_MEASURED, Msg::ESTIMATE_PREDICTED, Msg::ESTIMATE_UNSPECIFIED}) {
+        EXPECT_TRUE(LineDistanceCountsForOnCable(estimate, false)) << static_cast<int>(estimate);
+    }
+    EXPECT_FALSE(LineDistanceCountsForOnCable(Msg::ESTIMATE_NONE, true));
+}
