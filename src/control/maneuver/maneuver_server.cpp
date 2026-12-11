@@ -814,7 +814,12 @@ void ManeuverServer::asyncExecute(
 
     rclcpp::Rate rate = rclcpp::Rate(std::chrono::milliseconds(wait_for_execute_poll_ms_));
 
-    auto abort_maneuver = [this, &maneuver, &goal_handle]() {
+    // The server's execution lock. Until this worker holds it another
+    // execution of this server may still own current_maneuver_: a
+    // pre-execution end leaves current_maneuver_ alone then.
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+
+    auto abort_maneuver = [this, &maneuver, &goal_handle, &lock]() {
         finalizeGoalSafely<ActionT>(
             node_,
             action_name(),
@@ -824,10 +829,10 @@ void ManeuverServer::asyncExecute(
         );
         maneuver.Terminate(false);
         cancel_maneuver_(maneuver);
-        current_maneuver_ = Maneuver();
+        if (lock.owns_lock()) current_maneuver_ = Maneuver();
     };
 
-    auto cancel_maneuver = [this, &maneuver, &goal_handle]() {
+    auto cancel_maneuver = [this, &maneuver, &goal_handle, &lock]() {
         finalizeGoalSafely<ActionT>(
             node_,
             action_name(),
@@ -837,7 +842,7 @@ void ManeuverServer::asyncExecute(
         );
         maneuver.Terminate(false);
         cancel_maneuver_(maneuver);
-        current_maneuver_ = Maneuver();
+        if (lock.owns_lock()) current_maneuver_ = Maneuver();
     };
 
     while(!goal_handle->is_executing()) {
@@ -890,16 +895,45 @@ void ManeuverServer::asyncExecute(
     
     );
 
-    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    // Whether this goal is still wanted: the server runs, its consumer was
+    // not released (Mission Exit / new run) and the scheduler still queues it
+    // or runs it.
+    const auto still_wanted = [this, &maneuver]() {
+        return running_.Load() && !consumerReleased(maneuver.requestIdentity()) &&
+            verify_maneuver_in_queue_ && verify_maneuver_in_queue_(maneuver);
+    };
+    const auto end_unwanted = [&]() {
+        if (maneuver.canceling() || goal_handle->is_canceling()) cancel_maneuver(); else abort_maneuver();
+    };
 
-    if (!lock.owns_lock()) {
-        RCLCPP_ERROR(
-            node_->get_logger(), 
-            "ManeuverServer::asyncExecute(): %s: Could not acquire lock, aborting goal",
-            action_name_.c_str()
-        );
-        abort_maneuver();
-        return;
+    // The server executes one goal at a time. A goal accepted while the
+    // outgoing execution of this server still winds down (it has reported its
+    // result but not yet returned, or it waits for a token its maneuver will
+    // never get) waits for it instead of aborting (SIM 2026-12-11,
+    // ftp-blend-loop-test: "Could not acquire lock" right after a new run).
+    lock.try_lock();
+    bool waited_for_lock = false;
+    while (!lock.owns_lock()) {
+        if (!still_wanted()) {
+            RCLCPP_WARN(
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: the goal ended while the server's previous execution was still "
+                "winding down; %s it",
+                action_name_.c_str(), maneuver.canceling() ? "canceling" : "aborting"
+            );
+            end_unwanted();
+            return;
+        }
+        if (!waited_for_lock) {
+            waited_for_lock = true;
+            RCLCPP_INFO(  // log: once-per-goal
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: waiting for the server's previous execution to end",
+                action_name_.c_str()
+            );
+        }
+        rate.sleep();
+        lock.try_lock();
     }
 
     current_maneuver_ = maneuver;
@@ -908,7 +942,22 @@ void ManeuverServer::asyncExecute(
     reference_stream_paused_.Store(false);
     abort_after_reference_loss_.Store(false);
 
-    if (!reference_callback_token_->Acquire()) {
+    // The scheduler gives the token when this maneuver becomes current. A
+    // queued maneuver removed from the queue (a consumer release clearing it)
+    // is never answered: withdraw the request then, so this worker does not
+    // keep the server's lock for good.
+    if (!reference_callback_token_->Acquire(
+            still_wanted, std::chrono::milliseconds(wait_for_execute_poll_ms_))) {
+        if (!still_wanted()) {
+            RCLCPP_WARN(
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: the goal was removed from the scheduler before it started; "
+                "%s it",
+                action_name_.c_str(), maneuver.canceling() ? "canceling" : "aborting"
+            );
+            end_unwanted();
+            return;
+        }
         RCLCPP_ERROR(
             node_->get_logger(), 
             "ManeuverServer::asyncExecute(): %s: Could not acquire reference callback token, aborting goal",

@@ -9200,6 +9200,194 @@ TEST(ManeuverReferenceClientTransaction, MissionExitReleaseEndsExecutingGoalWith
         iii_drone::control::maneuver::MANEUVER_TYPE_FLY_TO_POSITION);
 }
 
+namespace {
+
+// A FlyToPosition server on a started scheduler whose timer is stopped, so
+// the test drives every step of the interleaving itself.
+struct ServerLockRaceFixture {
+    explicit ServerLockRaceFixture(const std::string & name)
+    : fixture(name, 1000, "/control/maneuver_controller") {
+        fixture.hover->Update(Reference(fixture.hold->lastCommand().position(), 0.0));
+        fixture.scheduler.Start();
+        fixture.scheduler.maneuver_execution_timer_->cancel();
+        ftp = std::make_shared<BlendedCompletionLeaseServer>(
+            &fixture.node, fixture.awareness, "fly_to_position", 1, 1, fixture.config, nullptr);
+        fixture.scheduler.RegisterManeuverServer(
+            iii_drone::control::maneuver::MANEUVER_TYPE_FLY_TO_POSITION, ftp);
+    }
+
+    ~ServerLockRaceFixture() {
+        // Never leave a worker blocked on the token (the defect under test).
+        fixture.scheduler.reference_callback_token_.DenyAll();
+        ftp->Stop();
+        fixture.scheduler.registered_maneuvers_.erase(
+            iii_drone::control::maneuver::MANEUVER_TYPE_FLY_TO_POSITION);
+    }
+
+    bool waitForTokenRequest(std::chrono::milliseconds limit) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (fixture.scheduler.reference_callback_token_.has_requested_token(ftp->action_name())) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
+    // Makes the goal the scheduler's current, started maneuver.
+    void makeCurrent(const std::shared_ptr<AcceptedPositionGoal::GoalHandle> & handle, const char * request) {
+        fixture.scheduler.current_maneuver_ =
+            iii_drone::control::maneuver::Maneuver::FromGoalHandle<AcceptedPositionGoal::Action>(handle);
+        fixture.scheduler.current_maneuver_->Start();
+        fixture.scheduler.beginReferenceExecution(
+            ftp->action_name(), request, Reference(point_t(0.4F, 0.0F, 1.0F), 0.0));
+    }
+
+    TerminalCompletionFixture fixture;
+    std::shared_ptr<BlendedCompletionLeaseServer> ftp;
+};
+
+struct Worker {
+    template <typename Server, typename Handle>
+    Worker(Server & server, Handle handle)
+    : done_future(done.get_future()),
+      thread([this, &server, handle] {
+          try {
+              server.template asyncExecute<AcceptedPositionGoal::Action>(handle);
+              done.set_value(true);
+          } catch (...) {
+              done.set_value(false);
+          }
+      }) {}
+    ~Worker() { if (thread.joinable()) thread.join(); }
+    bool finishedWithin(std::chrono::milliseconds limit) {
+        return done_future.wait_for(limit) == std::future_status::ready;
+    }
+
+    std::promise<bool> done;
+    std::future<bool> done_future;
+    std::thread thread;
+};
+
+}  // namespace
+
+// SIM 2026-12-11 (int2, ftp-blend-loop-test, flight 19-22-06Z): a
+// FlyToPosition accepted for immediate execution was queued and its worker
+// waited for the reference callback token holding the server's lock; the
+// Mission Exit cleared it from the queue, nothing answered its request, and
+// the worker kept the lock. The next run's first FlyToPosition then aborted
+// with "Could not acquire lock". Forced here step by step: the cleared goal's
+// worker withdraws its request and ends, and the next run's goal executes.
+TEST(ManeuverServerLockRace, AQueuedGoalClearedWhileWaitingForTheTokenFreesItsServer) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    ServerLockRaceFixture race("queued_goal_cleared_frees_server");
+    AcceptedPositionGoal goal("queued_goal_cleared_goal");
+
+    const auto stale = goal.accept(kRequestA);
+    ASSERT_TRUE(stale);
+    stale->execute();  // ACCEPT_AND_EXECUTE: straight to the lock and the token
+    ASSERT_TRUE(race.fixture.scheduler.maneuver_queue_->Push(
+        iii_drone::control::maneuver::Maneuver::FromGoalHandle<AcceptedPositionGoal::Action>(stale)));
+    Worker stale_worker(*race.ftp, stale);
+    ASSERT_TRUE(race.waitForTokenRequest(std::chrono::seconds(2)));
+
+    // The Mission Exit clears the queued maneuver before the scheduler starts it.
+    const auto release = releaseConsumer(race.fixture.scheduler, scopeOf(kRequestA));
+    ASSERT_TRUE(release->accepted);
+    EXPECT_EQ(release->cleared_queued_count, 1U);
+    const bool stale_finished = stale_worker.finishedWithin(std::chrono::seconds(2));
+    EXPECT_TRUE(stale_finished) << "the cleared goal's worker must not keep the server's lock";
+    if (!stale_finished) race.fixture.scheduler.reference_callback_token_.DenyAll();
+    stale_worker.thread.join();
+    EXPECT_FALSE(stale->is_active());
+    EXPECT_FALSE(race.fixture.scheduler.reference_callback_token_.has_requested_token(race.ftp->action_name()));
+
+    // The next run's first FlyToPosition executes on the same server.
+    const auto next = goal.accept(kRequestB);
+    ASSERT_TRUE(next);
+    race.makeCurrent(next, kRequestB);
+    Worker next_worker(*race.ftp, next);
+    ASSERT_TRUE(race.waitForTokenRequest(std::chrono::seconds(2)))
+        << "the next goal reaches the token: it was not aborted for the lock";
+    race.fixture.scheduler.reference_callback_token_.Give(race.ftp->action_name());
+    EXPECT_FALSE(next_worker.finishedWithin(std::chrono::milliseconds(50)));
+    EXPECT_TRUE(next->is_active());
+
+    const auto end = releaseConsumer(race.fixture.scheduler, scopeOf(kRequestB));
+    EXPECT_TRUE(end->accepted);
+    const bool next_finished = next_worker.finishedWithin(std::chrono::seconds(2));
+    if (!next_finished) race.ftp->running_.Store(false);
+    next_worker.thread.join();
+    EXPECT_TRUE(next_finished);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_ERROR, "Could not acquire lock"), 0U);
+}
+
+// The same server's outgoing execution still holds its lock (it has
+// reported its result but not returned yet) when the next goal of that server
+// is accepted for immediate execution: the goal waits for it, then executes,
+// instead of aborting.
+TEST(ManeuverServerLockRace, ANewGoalWaitsForTheServersOutgoingExecution) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    ServerLockRaceFixture race("new_goal_waits_for_outgoing");
+    AcceptedPositionGoal goal("new_goal_waits_for_outgoing_goal");
+
+    std::unique_lock<std::mutex> outgoing(race.ftp->mutex_);  // the outgoing execution
+    const auto next = goal.accept(kRequestB);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(race.fixture.scheduler.maneuver_queue_->Push(
+        iii_drone::control::maneuver::Maneuver::FromGoalHandle<AcceptedPositionGoal::Action>(next)));
+    race.makeCurrent(next, kRequestB);
+    Worker worker(*race.ftp, next);
+    EXPECT_FALSE(worker.finishedWithin(std::chrono::milliseconds(200))) << "it waits, it does not abort";
+    EXPECT_TRUE(next->is_active());
+    EXPECT_FALSE(race.fixture.scheduler.reference_callback_token_.has_requested_token(race.ftp->action_name()));
+
+    outgoing.unlock();  // the outgoing execution returns
+    ASSERT_TRUE(race.waitForTokenRequest(std::chrono::seconds(2)));
+    race.fixture.scheduler.reference_callback_token_.Give(race.ftp->action_name());
+    EXPECT_FALSE(worker.finishedWithin(std::chrono::milliseconds(50)));
+    EXPECT_TRUE(next->is_active());
+
+    const auto end = releaseConsumer(race.fixture.scheduler, scopeOf(kRequestB));
+    EXPECT_TRUE(end->accepted);
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    if (!finished) race.ftp->running_.Store(false);
+    worker.thread.join();
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_ERROR, "Could not acquire lock"), 0U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO, "waiting for the server's previous execution to end"), 1U);
+}
+
+// While it waits for the outgoing execution, a goal that ends (a consumer
+// release) ends without touching the outgoing execution's maneuver.
+TEST(ManeuverServerLockRace, AGoalThatEndsWhileWaitingLeavesTheOutgoingExecutionAlone) {
+    RclcppContext context;
+    ServerLockRaceFixture race("ending_goal_while_waiting");
+    AcceptedPositionGoal goal("ending_goal_while_waiting_goal");
+
+    std::unique_lock<std::mutex> outgoing(race.ftp->mutex_);
+    const auto outgoing_maneuver = iii_drone::control::maneuver::Maneuver(
+        iii_drone::control::maneuver::MANEUVER_TYPE_FLY_TO_POSITION, rclcpp_action::GoalUUID{{7}});
+    race.ftp->current_maneuver_ = outgoing_maneuver;
+    const auto next = goal.accept(kRequestB);
+    ASSERT_TRUE(next);
+    next->execute();
+    ASSERT_TRUE(race.fixture.scheduler.maneuver_queue_->Push(
+        iii_drone::control::maneuver::Maneuver::FromGoalHandle<AcceptedPositionGoal::Action>(next)));
+    Worker worker(*race.ftp, next);
+    EXPECT_FALSE(worker.finishedWithin(std::chrono::milliseconds(100)));
+    const auto end = releaseConsumer(race.fixture.scheduler, scopeOf(kRequestB));
+    EXPECT_TRUE(end->accepted);
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    outgoing.unlock();
+    worker.thread.join();
+    EXPECT_TRUE(finished);
+    EXPECT_FALSE(next->is_active());
+    EXPECT_TRUE(race.ftp->current_maneuver_.Load() == outgoing_maneuver)
+        << "the outgoing execution's maneuver is not reset by the ended goal";
+}
+
 TEST(ManeuverReferenceClientTransaction, MissionExitNotOffboardIsInfoOnlyUnderOperatorNativeControl) {
     RclcppContext context;
     using Status = px4_msgs::msg::VehicleStatus;

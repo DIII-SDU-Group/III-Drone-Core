@@ -14,6 +14,9 @@
 #include <future>
 #include <chrono>
 #include <iostream>
+#include <algorithm>
+#include <functional>
+#include <map>
 
 /*****************************************************************************/
 // ROS2:
@@ -450,6 +453,120 @@ namespace utils {
         }
 
         /**
+         * @brief Requests the token and waits for the master's answer for as
+         * long as keep_waiting() says the request is still wanted (checked
+         * every poll). Once it no longer is, the request is withdrawn: if the
+         * master has not answered yet it never will (false); if it already
+         * has, that answer is honoured, so a token given while the slave gave
+         * up is never lost.
+         *
+         * A request the master never answers (its maneuver was removed from
+         * the scheduler's queue) would otherwise block the slave forever.
+         */
+        bool Acquire(
+            const std::function<bool()> & keep_waiting,
+            std::chrono::milliseconds poll
+        ) {
+
+            RCLCPP_DEBUG(logger_, "Token::Acquire(): Acquiring token by slave %s (withdrawable)", name_.c_str());
+
+            if (is_master()) {
+
+                throw std::runtime_error("Master cannot request token.");
+
+            }
+
+            if (has_token()) {
+
+                return true;
+
+            }
+
+            std::unique_lock<std::mutex> lock(*slaves_request_queue_mutex_);
+
+            if (std::find_if(
+                    slaves_request_queue_->begin(),
+                    slaves_request_queue_->end(),
+                    [this](const slave_request_t & item) { return item.slave_name == name_; }
+                ) != slaves_request_queue_->end()) {
+
+                throw std::runtime_error("Slave has already requested token.");
+
+            }
+
+            slave_request_t slave_request {
+                name_,
+                std::make_shared<std::promise<bool>>()
+            };
+
+            slaves_request_queue_->push_back(slave_request);
+
+            auto acquired_token_future = slave_request.acquired_token_promise->get_future();
+
+            lock.unlock();
+
+            const auto poll_period = poll.count() > 0 ? poll : std::chrono::milliseconds(1);
+
+            while (acquired_token_future.wait_for(poll_period) != std::future_status::ready) {
+
+                if (keep_waiting && keep_waiting()) {
+                    continue;
+                }
+
+                lock.lock();
+
+                // Only this exact request: the master answers by erasing it
+                // under the same mutex before it sets the promise.
+                auto it = std::find_if(
+                    slaves_request_queue_->begin(),
+                    slaves_request_queue_->end(),
+                    [&slave_request](const slave_request_t & item) {
+                        return item.acquired_token_promise == slave_request.acquired_token_promise;
+                    }
+                );
+
+                if (it != slaves_request_queue_->end()) {
+
+                    slaves_request_queue_->erase(it);
+
+                    RCLCPP_DEBUG(logger_, "Token::Acquire(): Request withdrawn by slave %s.", name_.c_str());
+
+                    return false;
+
+                }
+
+                lock.unlock();
+
+                // The master answered already: the promise is (being) set.
+                acquired_token_future.wait();
+
+                break;
+
+            }
+
+            if (!acquired_token_future.get()) {
+
+                return false;
+
+            }
+
+            if (!has_token()) {
+
+                throw std::runtime_error("Slave acquired token but does not have it.");
+
+            }
+
+            if (!resource_local_lock_.try_lock()) {
+
+                throw std::runtime_error("Slave acquired token but cannot lock resource mutex.");
+
+            }
+
+            return true;
+
+        }
+
+        /**
          * @brief Releases the token, to be called by a slave.
          */
         void Release() {
@@ -489,6 +606,17 @@ namespace utils {
                 slave_name, 
                 true
             );
+
+        }
+
+        /**
+         * @brief Gives the token to a slave if its request is still pending
+         * (a slave may withdraw it, Acquire with keep_waiting); returns
+         * whether it was given. To be called by the master.
+         */
+        bool TryGive(const std::string & slave_name) {
+
+            return answerSlaveAcquisitionRequest(slave_name, true, false);
 
         }
 
@@ -690,9 +818,10 @@ namespace utils {
          * @param slave_name Slave name
          * @param give Whether to give the token to the slave
          */
-        void answerSlaveAcquisitionRequest(
+        bool answerSlaveAcquisitionRequest(
             const std::string & slave_name,
-            bool give
+            bool give,
+            bool request_must_exist = true
         ) {
 
             if (!is_master()) {
@@ -741,6 +870,8 @@ namespace utils {
 
             if (it == slaves_request_queue_->end()) {
 
+                if (!request_must_exist) return false;
+
                 throw std::runtime_error("Slave has not requested token.");
 
             }
@@ -760,6 +891,8 @@ namespace utils {
             }
 
             acquired_token_promise->set_value(give);
+
+            return true;
 
         }
 
