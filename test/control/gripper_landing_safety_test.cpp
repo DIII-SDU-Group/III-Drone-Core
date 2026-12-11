@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 
 #include <iii_drone_core/control/gripper_evidence.hpp>
 #include <iii_drone_core/control/maneuver/cable_landing_latch_deadline.hpp>
@@ -28,10 +29,13 @@ GripperEvidence CommandedClose(GripperEvidence::Clock::time_point at) {
 
 }  // namespace
 
-// One fresh CLOSED frame is not a latch (2026-12-08); a frame older than
-// 2.5 s is unknown and never latched.
-TEST(GripperEvidence, OneClosedFrameIsNotALatch) {
+// With the CLOSED window one fresh CLOSED frame is not a latch (2026-12-08);
+// a frame older than 2.5 s is unknown and never latched.
+TEST(GripperEvidence, WithTheWindowOneClosedFrameIsNotALatch) {
     GripperEvidence evidence;
+    iii_drone::control::LatchCriteria window;
+    window.use_window = true;
+    evidence.SetLatchCriteria(window);
     EXPECT_FALSE(evidence.Latched(t0));
     EXPECT_FALSE(evidence.StatusFresh(t0));
     EXPECT_DOUBLE_EQ(evidence.StatusAgeS(t0), -1.0);
@@ -49,6 +53,18 @@ TEST(GripperEvidence, OneClosedFrameIsNotALatch) {
     EXPECT_FALSE(evidence.Latched(t0 + 3s));
     EXPECT_TRUE(evidence.FreshOpen(t0 + 3s));
     EXPECT_FALSE(evidence.FreshOpen(t0 + 6s));
+}
+
+// Without the window (the default) the first fresh CLOSED frame is a latch;
+// an OPEN frame or a stale status ends it.
+TEST(GripperEvidence, WithoutTheWindowOneClosedFrameIsALatch) {
+    GripperEvidence evidence;
+    evidence.OnStatus(true, t0);
+    EXPECT_TRUE(evidence.Latched(t0));
+    EXPECT_TRUE(evidence.Latched(t0 + 2500ms));
+    EXPECT_FALSE(evidence.Latched(t0 + 2501ms));
+    evidence.OnStatus(false, t0 + 1s);
+    EXPECT_FALSE(evidence.Latched(t0 + 1s));
 }
 
 // A cable landing needs the gripper armed (commanded CLOSE, fresh, not just
@@ -193,7 +209,7 @@ TEST(CablePushRiseGuard, IgnoresNonFiniteSamples) {
 TEST(CablePushRiseGuard, TheLatchPushAllowsTheRiseToTheConductor) {
     using Clock = CablePushRiseGuard::Clock;
     const Clock::time_point start{std::chrono::seconds(10)};
-    CablePushRiseGuard landing(0.15);
+    CablePushRiseGuard landing(CablePushRiseGuard::Limits{0.15});
     CablePushRiseGuard plain;
     bool landing_tripped = false;
     bool plain_tripped = false;
@@ -217,4 +233,34 @@ TEST(CablePushRiseGuard, TheLatchPushAllowsTheRiseToTheConductor) {
     EXPECT_TRUE(tripped);
     EXPECT_GT(landing.trip_rise(), 0.15);
     EXPECT_LT(landing.trip_rise(), CablePushRiseGuard::kMaxRise);
+}
+
+// The cable landing reads the rise guard's limits from
+// cable_push_rise_guard_*: a lower climb rate or rise trips earlier, the
+// allowance never exceeds the rise limit, and invalid values fall back to the
+// defaults.
+TEST(CablePushRiseGuard, TheLandingsLimitsAreParameters) {
+    CablePushRiseGuard::Limits limits;
+    limits.max_rise_velocity_m_s = 0.15;
+    limits.max_rise_m = 0.10;
+    CablePushRiseGuard slow(limits);
+    EXPECT_FALSE(slow.Update(t0, 10.0, 0.0));
+    EXPECT_FALSE(slow.Update(t0 + 20ms, 10.01, 0.2));
+    EXPECT_TRUE(slow.Update(t0 + 120ms, 10.03, 0.2)) << "0.2 m/s over 0.15 m/s for 0.1 s";
+
+    CablePushRiseGuard low(limits);
+    EXPECT_FALSE(low.Update(t0, 10.0, 0.0));
+    EXPECT_TRUE(low.Update(t0 + 1s, 10.11, 0.05)) << "0.11 m above the start, limit 0.10 m";
+
+    CablePushRiseGuard::Limits allowance;
+    allowance.contact_allowance_m = 0.5;
+    allowance.max_rise_m = 0.2;
+    EXPECT_DOUBLE_EQ(CablePushRiseGuard(allowance).limits().contact_allowance_m, 0.2);
+
+    CablePushRiseGuard::Limits invalid;
+    invalid.max_rise_velocity_m_s = std::nan("");
+    invalid.max_rise_m = -1.0;
+    const CablePushRiseGuard fallback(invalid);
+    EXPECT_DOUBLE_EQ(fallback.limits().max_rise_velocity_m_s, CablePushRiseGuard::kMaxRiseVelocity);
+    EXPECT_DOUBLE_EQ(fallback.limits().max_rise_m, CablePushRiseGuard::kMaxRise);
 }

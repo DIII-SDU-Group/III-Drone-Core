@@ -481,12 +481,24 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         latch_deadline_failure_logged_ = false;
     }
 
+    // Every landing, push, rise-guard, stall, latch and hold-check parameter
+    // is read here, at the start of each landing, and kept for it.
+    const LandingParams landing_params = readLandingParams();
+    {
+        std::lock_guard<std::mutex> lock(landing_params_mutex_);
+        // iii-parameter-snapshot: /control/maneuver_controller/cable_* read at the start of each landing and kept for that landing (cable landing rework 2026-12-11)
+        landing_params_ = landing_params;
+    }
+
     {
         std::lock_guard<std::mutex> lock(latch_phase_mutex_);
         latch_phase_ = LatchPhase::kApproach;
         latch_push_.reset();
         latch_push_rise_guard_ = CablePushRiseGuard();
-        stall_since_.reset();
+        latch_push_sequence_ = CableLatchPush();
+        // iii-parameter-snapshot: /control/maneuver_controller/cable_* the re-entry cap of this landing, read at its start
+        hold_check_reentries_.Reset(landing_params.hold_check_max_reentries);
+        latch_stall_.Reset();
         hold_check_ = CableHoldCheck();
         latch_push_acceleration_ = std::nan("");
         hold_check_ramp_ = CableHoldCheck::AccelerationRamp();
@@ -764,17 +776,21 @@ Reference CableLandingManeuverServer::computeLinePidReference(const State & stat
             (gateHeight(target_point_gripper(2)) - gate_apex_z) * gate_half_width_at_reference_z / gate_height
         )
         : 0.0;
-    const double ascent_velocity = std::abs(cross_error) <= ascent_cross_error_threshold
-        ? configured_ascent_velocity
-        : 0.0;
-    if (ascent_velocity == 0.0) {
+    // Off centre the climb slows to the stall floor instead of stopping, so
+    // it always makes progress (and a stall at the conductor can be judged).
+    const bool centred = std::abs(cross_error) <= ascent_cross_error_threshold;
+    const double ascent_floor = landingParams().stall.min_commanded_ascent;
+    const double ascent_velocity = detail::LinePidAscentVelocity(
+        centred, configured_ascent_velocity, ascent_floor);
+    if (!centred) {
         // The designed gate response, not a fault: a persistent hold ends in
         // the V-gate safety failure or the landing timeout, which warn.
         RCLCPP_INFO_THROTTLE(
             node()->get_logger(),
             *node()->get_clock(),
             1000,
-            "CableLandingManeuverServer::computeLinePidReference(): Holding ascent until cross error is centered. cross_error=%.4f threshold=%.4f configured_ascent_velocity=%.4f",
+            "CableLandingManeuverServer::computeLinePidReference(): Climbing at the stall floor %.3f m/s until the cross error is centred. cross_error=%.4f threshold=%.4f configured_ascent_velocity=%.4f",
+            ascent_velocity,
             cross_error,
             ascent_cross_error_threshold,
             configured_ascent_velocity
@@ -1200,9 +1216,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
         iii_drone::types::vector_t conductor_in_gripper;
         const bool at_capture_height =
             getTargetPointInCableGripperFrame(conductor_in_gripper) &&
-            detail::ConductorEstimateShouldFreeze(
-                conductor_in_gripper,
-                configuration_->GetParameter("/control/maneuver_controller/cable_landing_gripper_capture_z").as_double());
+            detail::ConductorEstimateShouldFreeze(conductor_in_gripper, landingParams().capture_z);
         const bool near_conductor = nearLockedConductor();
         std::lock_guard<std::mutex> lock(latch_deadline_mutex_);
         if (const auto failure = latch_deadline_.Update(now, at_capture_height, near_conductor, latched)) {
@@ -1861,7 +1875,7 @@ double CableLandingManeuverServer::gateHeight(double target_z_gripper) const {
         target_z_gripper,
         conductor_estimate_frozen_,
         conductor_freeze_z_gripper_,
-        configuration_->GetParameter("/control/maneuver_controller/cable_landing_gripper_capture_z").as_double()
+        landingParams().capture_z
     );
 
 }
@@ -1882,10 +1896,7 @@ bool CableLandingManeuverServer::conductorEstimateFrozen() {
 
     vector_t target_point_gripper;
     if (!getTargetPointInCableGripperFrame(target_point_gripper)) return false;
-    const double freeze_z = configuration_->GetParameter(
-        "/control/maneuver_controller/cable_landing_gripper_capture_z"
-    ).as_double();
-    if (!detail::ConductorEstimateShouldFreeze(target_point_gripper, freeze_z)) return false;
+    if (!detail::ConductorEstimateShouldFreeze(target_point_gripper, landingParams().capture_z)) return false;
 
     conductor_estimate_frozen_ = true;
     conductor_freeze_z_gripper_ = target_point_gripper(2);

@@ -469,6 +469,7 @@ void HoverOnCableManeuverServer::startExecution(Maneuver &maneuver) {
         limits.start_timeout = std::chrono::duration<double>(configuration_->GetParameter(
             "/control/maneuver_controller/cable_push_start_timeout_s").as_double());
         std::lock_guard<std::mutex> lock(push_mutex_);
+        // iii-parameter-snapshot: /control/maneuver_controller/cable_push_* the limits of this push, read at its start
         push_.emplace(params.push_upwards_acceleration, limits, vehicle_now());
         push_calibrated_ = false;
         push_rise_guard_ = CablePushRiseGuard();

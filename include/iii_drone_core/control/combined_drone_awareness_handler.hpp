@@ -49,8 +49,6 @@
 #include <iii_drone_interfaces/msg/powerline.hpp>
 #include <magnetic_charger_gripper_interfaces/msg/gripper_status.hpp>
 #include <magnetic_charger_gripper_interfaces/msg/gripper_command_state.hpp>
-#include <magnetic_charger_gripper_interfaces/msg/charger_status.hpp>
-#include <std_msgs/msg/float32.hpp>
 #include <iii_drone_interfaces/msg/target.hpp>
 #include <iii_drone_interfaces/msg/combined_drone_awareness.hpp>
 #include <iii_drone_interfaces/msg/state.hpp>
@@ -97,6 +95,22 @@
 namespace iii_drone {
 
 namespace control {
+
+    /**
+     * @brief The cable latch rule from the runtime-editable parameters
+     * (cable_latch_use_closed_window, cable_latch_confirm_min_frames,
+     * cable_latch_confirm_min_duration_s); a fresh read on every call.
+     */
+    inline LatchCriteria LatchCriteriaFrom(const iii_drone::configuration::Configuration & configuration) {
+        LatchCriteria criteria;
+        criteria.use_window = configuration.GetParameter(
+            "/control/maneuver_controller/cable_latch_use_closed_window").as_bool();
+        criteria.min_frames = static_cast<int>(configuration.GetParameter(
+            "/control/maneuver_controller/cable_latch_confirm_min_frames").as_int());
+        criteria.min_span_s = configuration.GetParameter(
+            "/control/maneuver_controller/cable_latch_confirm_min_duration_s").as_double();
+        return criteria;
+    }
 
     struct MeasuredOdometrySnapshot {
         State state;
@@ -425,11 +439,11 @@ namespace control {
 
         /**
          * @brief The board's CLOSED is confirmed as a latch
-         * (GripperEvidence::Latched: a run of consecutive CLOSED frames per
+         * (GripperEvidence::Latched: the first fresh CLOSED frame, or with
+         * cable_latch_use_closed_window a run of consecutive CLOSED frames per
          * cable_latch_confirm_min_frames / _min_duration_s) and its last frame
-         * was received at most GripperEvidence::kStatusMaxAge ago. A single
-         * CLOSED frame, an OPEN frame or a missing or older status is never
-         * latched.
+         * was received at most GripperEvidence::kStatusMaxAge ago. An OPEN
+         * frame or a missing or older status is never latched.
          */
         bool gripper_latched() const { return gripper_latched(vehicle_now()); }
         bool gripper_latched(std::chrono::steady_clock::time_point now) const;
@@ -514,6 +528,17 @@ namespace control {
          */
         bool px4_airborne() const { return px4_airborne(vehicle_now()); }
         bool px4_airborne(std::chrono::steady_clock::time_point now) const;
+
+        /**
+         * @brief Whether the vehicle flies on its own thrust: px4_airborne()
+         * and a fresh PX4 thrust setpoint of at least kMinOwnThrust (PX4
+         * commands zero before its takeoff state machine lets thrust on).
+         */
+        bool flying_on_own_thrust() const { return flying_on_own_thrust(vehicle_now()); }
+        bool flying_on_own_thrust(std::chrono::steady_clock::time_point now) const;
+
+        /** Normalized thrust above which PX4 applies thrust (any flight is near hover thrust). */
+        static constexpr double kMinOwnThrust = 0.1;
 
         static constexpr std::chrono::milliseconds kPx4LandStateMaxAge{2500};
 
@@ -890,10 +915,6 @@ namespace control {
          * (/payload/charger_gripper/gripper_commanded).
          */
         rclcpp::Subscription<magnetic_charger_gripper_interfaces::msg::GripperCommandState>::SharedPtr gripper_commanded_sub_;
-
-        /** The charger's status and power (latch evidence with require_charging). */
-        rclcpp::Subscription<magnetic_charger_gripper_interfaces::msg::ChargerStatus>::SharedPtr charger_status_sub_;
-        rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr charging_power_sub_;
 
         /**
          * @brief Updates the combined drone awareness from the gripper status.

@@ -193,59 +193,66 @@ namespace maneuver {
     };
 
     /**
-     * @brief Bounds the vertical speed of the cable push.
+     * @brief Decides when a cable push must stop pushing.
      *
      * Pressed against the conductor the vehicle does not move, so the
      * acceleration setpoint only sets the push force. Once the gripper has
      * opened, or if the vehicle slips off the conductor, nothing stops it:
      * the push's acceleration above hover would accelerate it upward without
-     * bound until CableTakeoff takes over. The guard trips when the vehicle
-     * rises faster than kMaxRiseVelocity for kRiseVelocityHold (filters
-     * estimator noise) or more than kMaxRise above where the push started;
-     * from then on the push commands a zero vertical velocity instead (a
-     * hover hold) for the rest of this push. With a 1.8 m/s^2 push above
-     * hover the vehicle trips the guard about 0.25 s after it is free, at
-     * about 0.45 m/s and 0.06 m of rise.
+     * bound. The guard trips when the vehicle rises faster than
+     * max_rise_velocity for kRiseVelocityHold (filters estimator noise) or
+     * more than max_rise above where the push started; from then on the push
+     * stops (HoverOnCable holds altitude, the cable landing ramps down to
+     * hover). With a 1.8 m/s^2 push above hover the vehicle trips the guard
+     * about 0.25 s after it is free, at about 0.45 m/s and 0.06 m of rise.
      *
      * The cable landing's latch push starts at a contact declared from the
      * conductor estimate (the gripper at capture height), while the vehicle
-     * still ascends at the line PID's 0.2 m/s; in SIM the gripper was then
-     * 5-13 cm below the conductor and reached it rising at about 0.4 m/s, so
-     * the speed criterion aborted genuine landings (2026-12-10). That push
-     * gives the speed criterion a contact allowance: it applies only once the
+     * still ascends at the line PID's rate; in SIM the gripper was then 5-13
+     * cm below the conductor and reached it rising at about 0.4 m/s, so the
+     * speed criterion aborted genuine landings (2026-12-10). That push gives
+     * the speed criterion a contact allowance: it applies only once the
      * vehicle has risen more than the allowance above where the push started
-     * (kMaxRise still applies throughout).
+     * (max_rise still applies throughout). The cable landing reads its limits
+     * from cable_push_rise_guard_* at the start of each landing; in the
+     * landing the guard only ends the push, it never fails the landing.
      */
     class CablePushRiseGuard {
     public:
         using Clock = std::chrono::steady_clock;
 
-        CablePushRiseGuard() = default;
-        /** The speed criterion applies only above this rise (m). */
-        explicit CablePushRiseGuard(double contact_allowance_m)
-        : contact_allowance_m_(std::isfinite(contact_allowance_m) && contact_allowance_m > 0.0
-            ? std::min(contact_allowance_m, kMaxRise) : 0.0) {}
-
         static constexpr double kMaxRiseVelocity = 0.3;
         static constexpr std::chrono::milliseconds kRiseVelocityHold{100};
         static constexpr double kMaxRise = 0.3;
 
+        struct Limits {
+            /** The speed criterion applies only above this rise (m), at most max_rise_m. */
+            double contact_allowance_m = 0.0;
+            /** Rise speed (m/s, for kRiseVelocityHold) that trips the guard. */
+            double max_rise_velocity_m_s = kMaxRiseVelocity;
+            /** Rise above the push start (m) that trips the guard. */
+            double max_rise_m = kMaxRise;
+        };
+
+        CablePushRiseGuard() = default;
+        explicit CablePushRiseGuard(const Limits & limits) : limits_(Sanitized(limits)) {}
+
         /**
          * @brief Advances the guard with the vehicle's vertical position and
-         * velocity (z up); returns whether the push must hold altitude.
-         * Non-finite samples leave it unchanged.
+         * velocity (z up); returns whether the push must stop. Non-finite
+         * samples leave it unchanged.
          */
         bool Update(Clock::time_point now, double z, double vz) {
             if (tripped_) return true;
             if (!std::isfinite(z) || !std::isfinite(vz)) return false;
             if (!start_z_) start_z_ = z;
-            if (vz > kMaxRiseVelocity && z - *start_z_ > contact_allowance_m_) {
+            if (vz > limits_.max_rise_velocity_m_s && z - *start_z_ > limits_.contact_allowance_m) {
                 if (!rising_since_) rising_since_ = now;
             } else {
                 rising_since_.reset();
             }
             const bool rising = rising_since_ && now - *rising_since_ >= kRiseVelocityHold;
-            if (rising || z - *start_z_ > kMaxRise) {
+            if (rising || z - *start_z_ > limits_.max_rise_m) {
                 tripped_ = true;
                 trip_vz_ = vz;
                 trip_rise_ = z - *start_z_;
@@ -256,9 +263,22 @@ namespace maneuver {
         bool tripped() const { return tripped_; }
         double trip_vz() const { return trip_vz_; }
         double trip_rise() const { return trip_rise_; }
+        const Limits & limits() const { return limits_; }
 
     private:
-        double contact_allowance_m_ = 0.0;
+        static Limits Sanitized(const Limits & limits) {
+            Limits sanitized;
+            sanitized.max_rise_velocity_m_s = std::isfinite(limits.max_rise_velocity_m_s) &&
+                limits.max_rise_velocity_m_s > 0.0 ? limits.max_rise_velocity_m_s : kMaxRiseVelocity;
+            sanitized.max_rise_m = std::isfinite(limits.max_rise_m) && limits.max_rise_m > 0.0
+                ? limits.max_rise_m : kMaxRise;
+            sanitized.contact_allowance_m = std::isfinite(limits.contact_allowance_m) &&
+                limits.contact_allowance_m > 0.0
+                ? std::min(limits.contact_allowance_m, sanitized.max_rise_m) : 0.0;
+            return sanitized;
+        }
+
+        Limits limits_{};
         std::optional<double> start_z_;
         std::optional<Clock::time_point> rising_since_;
         bool tripped_ = false;

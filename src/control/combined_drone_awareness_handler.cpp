@@ -139,21 +139,12 @@ void CombinedDroneAwarenessHandler::Start() {
     gripper_status_adapter_history_ = std::make_shared<GripperStatusAdapterHistory>(1);
     last_gripper_open_.reset();
     {
-        // What counts as a latch is a boot-only safety setting.
-        LatchCriteria criteria;
-        criteria.min_frames = static_cast<int>(configuration_->GetParameter(
-            "/control/maneuver_controller/cable_latch_confirm_min_frames").as_int());
-        criteria.min_span_s = configuration_->GetParameter(
-            "/control/maneuver_controller/cable_latch_confirm_min_duration_s").as_double();
-        criteria.require_charging = configuration_->GetParameter(
-            "/control/maneuver_controller/cable_latch_require_charging").as_bool();
-        criteria.min_charging_power_w = configuration_->GetParameter(
-            "/control/maneuver_controller/cable_latch_min_charging_power_w").as_double();
-        criteria.charging_plateau_tolerance = configuration_->GetParameter(
-            "/control/maneuver_controller/cable_latch_charging_plateau_tolerance").as_double();
+        // What counts as a latch (runtime-editable): read whenever a CLOSED
+        // run begins, as Mission's GripperBoardHistory does.
         std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
         gripper_evidence_ = GripperEvidence();
-        gripper_evidence_.SetLatchCriteria(criteria);
+        gripper_evidence_.SetLatchCriteriaSource(
+            [configuration = configuration_]() { return LatchCriteriaFrom(*configuration); });
     }
     ground_tf_published_altitude_ = std::numeric_limits<double>::quiet_NaN();
     local_reference_altitude_amsl_.store(std::numeric_limits<double>::quiet_NaN());
@@ -396,25 +387,6 @@ void CombinedDroneAwarenessHandler::Start() {
         }
     );
 
-    // The charger's status and power arrive with every board frame, before
-    // its gripper status: a latch with require_charging needs them.
-    charger_status_sub_ = node_->create_subscription<magnetic_charger_gripper_interfaces::msg::ChargerStatus>(
-        "/payload/charger_gripper/charger_status",
-        gripper_sub_qos,
-        [this](const magnetic_charger_gripper_interfaces::msg::ChargerStatus::SharedPtr msg) {
-            std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
-            gripper_evidence_.OnChargerStatus(msg->charger_status, vehicle_now());
-        }
-    );
-    charging_power_sub_ = node_->create_subscription<std_msgs::msg::Float32>(
-        "/payload/charger_gripper/charging_power",
-        gripper_sub_qos,
-        [this](const std_msgs::msg::Float32::SharedPtr msg) {
-            std::lock_guard<std::mutex> lock(gripper_evidence_mutex_);
-            gripper_evidence_.OnChargingPower(msg->data, vehicle_now());
-        }
-    );
-
     // The charger/gripper node's commanded state: CLOSE arms the magnetic
     // gripper. A cable landing needs a fresh commanded CLOSE.
     gripper_commanded_sub_ = node_->create_subscription<magnetic_charger_gripper_interfaces::msg::GripperCommandState>(
@@ -501,8 +473,6 @@ void CombinedDroneAwarenessHandler::Stop() {
     gripper_status_sub_ = nullptr;
 
     gripper_commanded_sub_.reset();
-    charger_status_sub_.reset();
-    charging_power_sub_.reset();
 
     vehicle_land_detected_sub_.reset();
     px4_land_state_.Store(std::nullopt);
@@ -1497,6 +1467,12 @@ bool CombinedDroneAwarenessHandler::px4_airborne(std::chrono::steady_clock::time
     return state &&
         now - state->received_at <= kPx4LandStateMaxAge &&
         !state->landed && !state->maybe_landed && !state->ground_contact;
+}
+
+bool CombinedDroneAwarenessHandler::flying_on_own_thrust(std::chrono::steady_clock::time_point now) const {
+    const auto setpoint = px4_thrust_setpoint(now);
+    return px4_airborne(now) && setpoint && std::isfinite(setpoint->thrust_up) &&
+        setpoint->thrust_up >= kMinOwnThrust;
 }
 
 std::optional<HoverThrustMeter::Estimate> CombinedDroneAwarenessHandler::measured_hover_thrust() const {

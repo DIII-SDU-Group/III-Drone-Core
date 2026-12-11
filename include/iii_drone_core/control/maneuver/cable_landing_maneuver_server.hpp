@@ -47,6 +47,7 @@
 #include <iii_drone_core/control/maneuver/cable_landing_latch_deadline.hpp>
 #include <iii_drone_core/control/maneuver/cable_hold_check.hpp>
 #include <iii_drone_core/control/maneuver/cable_push_profile.hpp>
+#include <iii_drone_core/control/maneuver/cable_landing_latch_sequence.hpp>
 
 #include <iii_drone_core/adapters/state_adapter.hpp>
 #include <iii_drone_core/adapters/reference_trajectory_adapter.hpp>
@@ -468,25 +469,60 @@ namespace maneuver {
         mutable rclcpp::Time gripper_v_gate_violation_started_;
 
         /**
-         * @brief The landing's end (with use_gripper_status_condition),
-         * after the 2026-12-08 false cable landings:
-         * - kApproach: the line PID ascends to the conductor;
-         * - kPush: contact (a CLOSED frame, the gripper at capture height, or
-         *   the ascent stalled near the conductor): a bounded upward push
-         *   (cable_push_thrust_over_hover x the measured hover thrust, capped
-         *   at cable_push_max_thrust) presses the gripper onto the conductor
-         *   until the latch is confirmed (GripperEvidence::Latched), for at
-         *   most cable_landing_latch_push_timeout_s without a CLOSED frame;
-         *   the line PID's velocity setpoint pushed only about 1.1 x hover in
-         *   the field, too little to latch;
-         * - kHoldCheck: CableHoldCheck, a staged thrust reduction below
-         *   hover: the conductor must carry the aircraft;
+         * @brief The landing's end (with use_gripper_status_condition; the
+         * cable landing rework agreed 2026-12-11):
+         * - kApproach: the line PID ascends to the conductor, never slower
+         *   than cable_landing_stall_min_commanded_ascent;
+         * - kPush: contact (any fresh CLOSED frame, the gripper at capture
+         *   height, or the climb stalled near the conductor): a bounded
+         *   upward push (cable_push_thrust_over_hover x the measured hover
+         *   thrust, capped at cable_push_max_thrust). On a latch (the first
+         *   CLOSED, or the CLOSED window when enabled) it keeps pushing for
+         *   cable_latch_min_push_s after the first CLOSED (CableLatchPush);
+         * - kHoldCheck: ramped down to hover, CableHoldCheck: a staged thrust
+         *   reduction below hover, the conductor must carry the aircraft and
+         *   the gripper stay CLOSED;
          * - kPassed: the landing succeeds while the latch stays confirmed;
-         * - kFailed: a latch lost after confirmation, a hold check that
-         *   failed, a push that timed out or rose off the conductor: hold
-         *   position (hover) and fail the landing. Never a Land.
+         * - kFailed: the pre-failure re-check (CableHoldCheckReentries) found
+         *   the gripper not CLOSED, or the re-entries are used up: hold
+         *   position on the vehicle's own thrust (the push ramped down first)
+         *   and fail the landing. Never a Land.
          */
         enum class LatchPhase { kApproach, kPush, kHoldCheck, kPassed, kFailed };
+
+        /**
+         * @brief Every landing, push, rise-guard, stall, latch and hold-check
+         * parameter the landing's end uses, read at the start of each landing
+         * (startExecution) and kept for that landing.
+         */
+        struct LandingParams {
+            double capture_z = 0.03;
+            CableLandingStall::Config stall;
+            double push_thrust_over_hover = 1.3;
+            double push_max_thrust = 0.95;
+            CablePushProfile::Limits push_limits;
+            CablePushRiseGuard::Limits rise_guard;
+            double latch_push_timeout_s = 6.0;
+            double latch_min_push_s = 2.0;
+            CableHoldCheck::Config hold_check;
+            int hold_check_max_reentries = 2;
+            /** The latch rule at the landing's start (the push's confirmation grace). */
+            LatchCriteria latch_criteria;
+        };
+        LandingParams readLandingParams() const;
+        /** The parameters of the current landing (a copy). */
+        LandingParams landingParams() const;
+
+        /** Starts the hold check (the push ramped down from from_acceleration first). */
+        Reference startHoldCheck(const State & state, std::chrono::steady_clock::time_point now,
+            double from_acceleration, const std::string & cause);
+        /**
+         * @brief A failure of the push or the hold check: re-enters the hold
+         * check if the gripper still reports CLOSED (at most
+         * cable_hold_check_max_reentries times), otherwise fails the landing.
+         */
+        Reference recheckOrFail(const State & state, std::chrono::steady_clock::time_point now,
+            double from_acceleration, const std::string & reason);
 
         /** The approach reference (the line PID). */
         Reference computeApproachReference(const State & state);
@@ -501,19 +537,22 @@ namespace maneuver {
 
         void startLatchPush(const State & state, std::chrono::steady_clock::time_point now,
             const char * cause);
+        /** The acceleration the latch phase commanded last (NaN when none). */
+        double latchPhaseAcceleration() const;
         Reference latchPushReference(const State & state, std::chrono::steady_clock::time_point now);
         Reference holdCheckReference(const State & state, std::chrono::steady_clock::time_point now);
         void failLatchPhase(const State & state, const std::string & reason);
         /** The failed latch phase's reference: the push ramped down, then the position hold. */
         Reference failureReference(const State & state, std::chrono::steady_clock::time_point now);
-        CableHoldCheck::Config holdCheckConfig() const;
 
         mutable std::mutex latch_phase_mutex_;
         LatchPhase latch_phase_ = LatchPhase::kApproach;
         std::optional<CablePushProfile> latch_push_;
         CablePushRiseGuard latch_push_rise_guard_;
+        CableLatchPush latch_push_sequence_;
+        CableHoldCheckReentries hold_check_reentries_;
         std::chrono::steady_clock::time_point latch_push_started_at_{};
-        std::optional<std::chrono::steady_clock::time_point> stall_since_;
+        CableLandingStall latch_stall_;
         CableHoldCheck hold_check_;
         // The acceleration the push commanded last, the ramp from it to the
         // hold check's thrust targets, and whether the hold check waits for
@@ -535,6 +574,9 @@ namespace maneuver {
         std::chrono::steady_clock::time_point latch_failure_ramp_started_{};
         // The hover thrust measured in free flight before this landing.
         std::optional<double> landing_hover_thrust_;
+        mutable std::mutex landing_params_mutex_;
+        // Read at the start of each landing (startExecution), kept for it.
+        LandingParams landing_params_;
 
         /**
          * @brief Get updated target reference. 

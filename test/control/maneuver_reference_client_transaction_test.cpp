@@ -158,9 +158,26 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/use_gripper_status_condition", rclcpp::ParameterType::PARAMETER_BOOL},
         {"/control/maneuver_controller/cable_latch_confirm_min_frames", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/control/maneuver_controller/cable_latch_confirm_min_duration_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
-        {"/control/maneuver_controller/cable_latch_require_charging", rclcpp::ParameterType::PARAMETER_BOOL},
-        {"/control/maneuver_controller/cable_latch_min_charging_power_w", rclcpp::ParameterType::PARAMETER_DOUBLE},
-        {"/control/maneuver_controller/cable_latch_charging_plateau_tolerance", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_latch_use_closed_window", rclcpp::ParameterType::PARAMETER_BOOL},
+        {"/control/maneuver_controller/cable_push_thrust_over_hover", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_push_max_thrust", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_push_takeoff_request_acceleration", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_push_jerk", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_latch_push_timeout_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_latch_min_push_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_push_rise_guard_contact_allowance_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_push_rise_guard_max_rise_velocity_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_push_rise_guard_max_rise_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_stall_min_commanded_ascent", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_stall_velocity_fraction", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_stall_hold_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_hold_check_stages", rclcpp::ParameterType::PARAMETER_INTEGER},
+        {"/control/maneuver_controller/cable_hold_check_min_thrust_fraction", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_hold_check_stage_duration_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_hold_check_final_hold_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_hold_check_max_sink_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_hold_check_max_sink_velocity_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_hold_check_max_reentries", rclcpp::ParameterType::PARAMETER_INTEGER},
     };
     return std::make_shared<Configuration>(
         "maneuver-reference-client-transaction-test",
@@ -176,20 +193,33 @@ Configuration::SharedPtr makeConfiguration(
             // The cable landing's gripper end is covered by
             // cable_latch_confirmation_test; these tests drive the line PID.
             if (name == "/control/maneuver_controller/use_gripper_status_condition" ||
-                name == "/control/maneuver_controller/cable_latch_require_charging") {
+                name == "/control/maneuver_controller/cable_latch_use_closed_window") {
                 return rclcpp::Parameter(name, false);
             }
+            if (name == "/control/maneuver_controller/cable_push_thrust_over_hover") return rclcpp::Parameter(name, 1.3);
+            if (name == "/control/maneuver_controller/cable_push_max_thrust") return rclcpp::Parameter(name, 0.95);
+            if (name == "/control/maneuver_controller/cable_push_takeoff_request_acceleration") return rclcpp::Parameter(name, 0.2);
+            if (name == "/control/maneuver_controller/cable_push_jerk") return rclcpp::Parameter(name, 1.0);
+            if (name == "/control/maneuver_controller/cable_landing_latch_push_timeout_s") return rclcpp::Parameter(name, 6.0);
+            if (name == "/control/maneuver_controller/cable_latch_min_push_s") return rclcpp::Parameter(name, 2.0);
+            if (name == "/control/maneuver_controller/cable_push_rise_guard_contact_allowance_m") return rclcpp::Parameter(name, 0.15);
+            if (name == "/control/maneuver_controller/cable_push_rise_guard_max_rise_velocity_m_s") return rclcpp::Parameter(name, 0.3);
+            if (name == "/control/maneuver_controller/cable_push_rise_guard_max_rise_m") return rclcpp::Parameter(name, 0.3);
+            if (name == "/control/maneuver_controller/cable_landing_stall_min_commanded_ascent") return rclcpp::Parameter(name, 0.05);
+            if (name == "/control/maneuver_controller/cable_landing_stall_velocity_fraction") return rclcpp::Parameter(name, 0.5);
+            if (name == "/control/maneuver_controller/cable_landing_stall_hold_s") return rclcpp::Parameter(name, 0.3);
+            if (name == "/control/maneuver_controller/cable_hold_check_stages") return rclcpp::Parameter(name, static_cast<int64_t>(4));
+            if (name == "/control/maneuver_controller/cable_hold_check_min_thrust_fraction") return rclcpp::Parameter(name, 0.8);
+            if (name == "/control/maneuver_controller/cable_hold_check_stage_duration_s") return rclcpp::Parameter(name, 0.5);
+            if (name == "/control/maneuver_controller/cable_hold_check_final_hold_s") return rclcpp::Parameter(name, 1.0);
+            if (name == "/control/maneuver_controller/cable_hold_check_max_sink_m") return rclcpp::Parameter(name, 0.15);
+            if (name == "/control/maneuver_controller/cable_hold_check_max_sink_velocity_m_s") return rclcpp::Parameter(name, 0.3);
+            if (name == "/control/maneuver_controller/cable_hold_check_max_reentries") return rclcpp::Parameter(name, static_cast<int64_t>(2));
             if (name == "/control/maneuver_controller/cable_latch_confirm_min_frames") {
                 return rclcpp::Parameter(name, 4);
             }
             if (name == "/control/maneuver_controller/cable_latch_confirm_min_duration_s") {
                 return rclcpp::Parameter(name, 2.5);
-            }
-            if (name == "/control/maneuver_controller/cable_latch_min_charging_power_w") {
-                return rclcpp::Parameter(name, 5.0);
-            }
-            if (name == "/control/maneuver_controller/cable_latch_charging_plateau_tolerance") {
-                return rclcpp::Parameter(name, 0.2);
             }
             if (name == "/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold") {
                 return rclcpp::Parameter(name, 0.15);
@@ -10195,6 +10225,127 @@ TEST(CableLandingLatchFailure, TheRampDownBoundIsSimulationTime) {
     EXPECT_TRUE(landing.hasFailed(maneuver)) << "2.1 s of simulation ends the ramp-down";
     std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
     EXPECT_FALSE(landing.latch_failure_ramping_);
+}
+
+namespace {
+
+/** The board's latest frame (fresh) and PX4 hovering, as the landing's end reads them. */
+void boardAndPx4(CableLandingLockHarness & harness, bool closed, std::chrono::steady_clock::time_point now) {
+    using Handler = iii_drone::control::CombinedDroneAwarenessHandler;
+    iii_drone::control::GripperEvidence evidence;
+    evidence.OnStatus(closed, now);
+    {
+        std::lock_guard<std::mutex> lock(harness.fixture.awareness->gripper_evidence_mutex_);
+        harness.fixture.awareness->gripper_evidence_ = evidence;
+    }
+    harness.fixture.awareness->px4_thrust_setpoint_.Store(Handler::Px4ThrustSetpoint{0.5, 0.0, now});
+    harness.fixture.awareness->px4_land_state_.Store(Handler::Px4LandState{false, false, false, now});
+}
+
+void enterHoldCheck(iii_drone::control::maneuver::CableLandingManeuverServer & landing,
+                    std::chrono::steady_clock::time_point now) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    landing.landing_params_ = CableLandingManeuverServer::LandingParams{};
+    landing.hold_check_reentries_.Reset(landing.landing_params_.hold_check_max_reentries);
+    landing.landing_hover_thrust_ = 0.5;
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kHoldCheck;
+    landing.hold_check_ramp_.Reset(-1.0, now);
+}
+
+}  // namespace
+
+// E (cable landing rework 2026-12-11): a failure while the gripper still
+// reports CLOSED restarts from the hold check, at most
+// cable_hold_check_max_reentries (2) times; then the landing fails into the
+// position hold.
+TEST(CableLandingLatchFailure, AClosedGripperReentersTheHoldCheckUpToTheCap) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("latch_reentry_cap");
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    const auto now = std::chrono::steady_clock::now();
+    boardAndPx4(harness, true, now);
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    enterHoldCheck(landing, now);
+    for (int i = 1; i <= 2; ++i) {
+        landing.recheckOrFail(state, now, -1.0, "cable hold check failed: sank (test)");
+        EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kHoldCheck) << i;
+        EXPECT_TRUE(landing.hold_check_settling_) << "ramped back to hover first";
+        EXPECT_EQ(landing.hold_check_reentries_.used(), i);
+    }
+    const auto reference = landing.recheckOrFail(state, now, -1.0, "cable hold check failed: sank (test)");
+    EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kFailed);
+    EXPECT_NE(landing.latch_phase_failure_.find("restarted 2 time(s)"), std::string::npos)
+        << landing.latch_phase_failure_;
+    EXPECT_FALSE(landing.latch_failure_ramping_) << "a reduced thrust holds position at once";
+    EXPECT_NEAR(reference.position()(2), 3.0, 1e-6);
+}
+
+// E: not CLOSED (an OPEN frame, a silent board) fails at once, whatever the
+// re-entries left; a rise guard or push timeout without CLOSED ramps the push
+// down first.
+TEST(CableLandingLatchFailure, AGripperNotClosedFailsAtOnce) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("latch_reentry_open");
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    const auto now = std::chrono::steady_clock::now();
+    boardAndPx4(harness, false, now);
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    enterHoldCheck(landing, now);
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kPush;
+    landing.latch_push_acceleration_ = 2.5;
+    landing.recheckOrFail(state, now, 2.5, "the rise guard ended the latch push without a latch (test)");
+    EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kFailed);
+    EXPECT_EQ(landing.hold_check_reentries_.used(), 0);
+    EXPECT_NE(landing.latch_phase_failure_.find("does not report CLOSED"), std::string::npos);
+    EXPECT_TRUE(landing.latch_failure_ramping_) << "the push ramps down to hover before the position hold";
+}
+
+// D: during the hold check an OPEN frame fails it (the re-check then finds
+// the gripper not CLOSED): the landing fails.
+TEST(CableLandingLatchFailure, AnOpenFrameDuringTheHoldCheckFailsTheLanding) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("latch_hold_check_open");
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    const auto now = std::chrono::steady_clock::now();
+    boardAndPx4(harness, true, now);
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    enterHoldCheck(landing, now);
+    landing.startHoldCheck(state, now, 0.0, "test");
+    ASSERT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kHoldCheck);
+    boardAndPx4(harness, false, now + std::chrono::milliseconds(50));
+    landing.latchPhaseReference(state, iii_drone::control::Reference(), now + std::chrono::milliseconds(50));
+    EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kFailed);
+    EXPECT_NE(landing.latch_phase_failure_.find("no longer reports CLOSED"), std::string::npos);
+}
+
+// G: Core's view that the vehicle flies on its own thrust (FlyToObject back
+// to the staging position from next to the conductor): PX4 airborne and
+// commanding thrust, both fresh.
+TEST(CableLandingLatchFailure, FlyingOnOwnThrustNeedsFreshAirborneAndThrust) {
+    using Handler = iii_drone::control::CombinedDroneAwarenessHandler;
+    RclcppContext context;
+    CableLandingLockHarness harness("own_thrust");
+    auto & awareness = *harness.fixture.awareness;
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_FALSE(awareness.flying_on_own_thrust(now)) << "no PX4 samples";
+    awareness.px4_land_state_.Store(Handler::Px4LandState{false, false, false, now});
+    awareness.px4_thrust_setpoint_.Store(Handler::Px4ThrustSetpoint{0.45, 0.0, now});
+    EXPECT_TRUE(awareness.flying_on_own_thrust(now));
+    EXPECT_FALSE(awareness.flying_on_own_thrust(now + std::chrono::milliseconds(1100))) << "stale thrust";
+    awareness.px4_thrust_setpoint_.Store(Handler::Px4ThrustSetpoint{0.0, 0.0, now});
+    EXPECT_FALSE(awareness.flying_on_own_thrust(now)) << "PX4 commands no thrust";
+    awareness.px4_thrust_setpoint_.Store(Handler::Px4ThrustSetpoint{0.45, 0.0, now});
+    awareness.px4_land_state_.Store(Handler::Px4LandState{false, true, false, now});
+    EXPECT_FALSE(awareness.flying_on_own_thrust(now)) << "maybe landed";
 }
 
 namespace {
