@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include <Eigen/Dense>
+
 #include <iii_drone_core/utils/types.hpp>
 
 namespace iii_drone {
