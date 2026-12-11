@@ -25,7 +25,7 @@ pytest.importorskip("magnetic_charger_gripper")
 
 from ament_index_python.packages import get_package_prefix  # noqa: E402
 from lifecycle_msgs.srv import ChangeState, GetState  # noqa: E402
-from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.executors import SingleThreadedExecutor  # noqa: E402
 from rclpy.qos import (  # noqa: E402
     QoSDurabilityPolicy,
     QoSHistoryPolicy,
@@ -82,7 +82,9 @@ def harness():
     link = Path(tmp.name) / "charger-gripper"
     link.symlink_to(board.slave_path)
     node = rclpy.create_node("charger_gripper_bench_interlock_test")
-    executor = MultiThreadedExecutor()
+    # Single-threaded: rclpy's MultiThreadedExecutor (a thread per CPU) held
+    # this process's GIL for seconds, freezing the fake board and fake PX4 (N63).
+    executor = SingleThreadedExecutor()
     executor.add_node(node)
     threading.Thread(target=executor.spin, daemon=True).start()
     state = {"location": ON_GROUND}
