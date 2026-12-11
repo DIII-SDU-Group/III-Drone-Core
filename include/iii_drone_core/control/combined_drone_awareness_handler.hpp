@@ -291,6 +291,18 @@ namespace control {
         iii_drone::types::transform_matrix_t ComputeTargetTransform(const iii_drone::adapters::TargetAdapter & target_adapter) const;
 
         /**
+         * @brief The drone's target pose in the world for an object pose in
+         * the world and the target's reference frame and transform
+         * (ObjectTargetDroneTransform). The reference frame must be the world
+         * frame or attached to the drone (its TF parent chain reaches the
+         * drone frame); any other frame throws std::runtime_error with the
+         * reason, so a target that would move with the drone is refused.
+         */
+        iii_drone::types::transform_matrix_t ComposeObjectTargetTransform(
+            const iii_drone::types::transform_matrix_t & w_T_c,
+            const iii_drone::adapters::TargetAdapter & target_adapter) const;
+
+        /**
          * @brief Gets the pose of the target object in the world frame (not considering the target transform).
          * 
          * @param target_adapter The target adapter.

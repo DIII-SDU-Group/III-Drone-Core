@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/combined_drone_awareness_handler.hpp>
+#include <iii_drone_core/control/object_target_frame.hpp>
 #include <iii_drone_core/utils/vehicle_clock.hpp>
 
 #include <cstdio>
@@ -1273,20 +1274,12 @@ iii_drone::types::transform_matrix_t CombinedDroneAwarenessHandler::ComputeTarge
 
         iii_drone::types::transform_matrix_t ref_T_c = target_adapter.target_transform();
         iii_drone::types::pose_t w_T_c_pose = poseFromPoseMsg(target_object_pose_stamped_world.pose);
-        // RCLCPP_DEBUG()
         iii_drone::types::transform_matrix_t w_T_c = createTransformMatrix(
             w_T_c_pose.position,
             w_T_c_pose.orientation
         );
-        iii_drone::types::transform_matrix_t w_T_ref = w_T_c * ref_T_c.inverse();
-        std::string target_reference_frame_id = target_adapter.reference_frame_id();
-        geometry_msgs::msg::TransformStamped ref_T_drone_msg = tf_buffer_->lookupTransform(
-            target_reference_frame_id,
-            configuration_->GetParameter("/tf/drone_frame_id").as_string(),
-            tf2::TimePointZero
-        );
-        iii_drone::types::transform_matrix_t ref_T_drone = transformMatrixFromTransformMsg(ref_T_drone_msg.transform);
-        iii_drone::types::transform_matrix_t w_T_d = w_T_ref * ref_T_drone;
+        const std::string target_reference_frame_id = target_adapter.reference_frame_id();
+        iii_drone::types::transform_matrix_t w_T_d = ComposeObjectTargetTransform(w_T_c, target_adapter);
 
         if (debug_) {
             RCLCPP_DEBUG_THROTTLE(
@@ -1317,6 +1310,55 @@ iii_drone::types::transform_matrix_t CombinedDroneAwarenessHandler::ComputeTarge
         throw std::runtime_error(msg);
 
     }
+}
+
+iii_drone::types::transform_matrix_t CombinedDroneAwarenessHandler::ComposeObjectTargetTransform(
+    const iii_drone::types::transform_matrix_t & w_T_c,
+    const iii_drone::adapters::TargetAdapter & target_adapter
+) const {
+
+    const std::string drone_frame_id = configuration_->GetParameter("/tf/drone_frame_id").as_string();
+    // No frame given: the drone frame (the default of every target source).
+    const std::string reference_frame_id = target_adapter.reference_frame_id().empty()
+        ? drone_frame_id : target_adapter.reference_frame_id();
+    const std::string world_frame_id = configuration_->GetParameter("/tf/world_frame_id").as_string();
+
+    // The reference frame's TF ancestors, nearest first (bounded: a TF tree
+    // is shallow, and a loop must not hang the reference path).
+    std::vector<std::string> parent_chain;
+    {
+        std::string frame = reference_frame_id;
+        std::string parent;
+        for (int depth = 0; depth < 16 && tf_buffer_->_getParent(frame, tf2::TimePointZero, parent); ++depth) {
+            parent_chain.push_back(parent);
+            frame = parent;
+        }
+    }
+
+    const std::optional<ObjectTargetFrameKind> kind = ClassifyObjectTargetFrame(
+        reference_frame_id, parent_chain, drone_frame_id, world_frame_id);
+    if (!kind) {
+        throw std::runtime_error(
+            "object target reference frame '" + reference_frame_id + "' is neither the world frame '" +
+            world_frame_id + "' nor attached to the drone frame '" + drone_frame_id +
+            "': a target in it would move with the drone or with that frame; refused");
+    }
+
+    iii_drone::types::transform_matrix_t ref_T_drone = iii_drone::types::transform_matrix_t::Identity();
+    if (*kind == ObjectTargetFrameKind::DroneAttached && reference_frame_id != drone_frame_id) {
+        try {
+            // A fixed body offset (static TF), not the drone's pose.
+            ref_T_drone = transformMatrixFromTransformMsg(tf_buffer_->lookupTransform(
+                reference_frame_id, drone_frame_id, tf2::TimePointZero).transform);
+        } catch (const tf2::TransformException & e) {
+            throw std::runtime_error(
+                "object target reference frame '" + reference_frame_id + "': no transform to the drone frame: " +
+                std::string(e.what()));
+        }
+    }
+
+    return ObjectTargetDroneTransform(w_T_c, target_adapter.target_transform(), *kind, ref_T_drone);
+
 }
 
 iii_drone::types::pose_t CombinedDroneAwarenessHandler::GetPoseOfTarget(const iii_drone::adapters::TargetAdapter & target_adapter) const {

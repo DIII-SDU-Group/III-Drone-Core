@@ -1430,23 +1430,15 @@ Reference CableLandingManeuverServer::getUpdatedTargetReference(
                 cable_pose_world.position,
                 cable_pose_world.orientation
             );
-            const transform_matrix_t ref_T_c = current_target.target_transform();
-            const transform_matrix_t w_T_ref = w_T_c * ref_T_c.inverse();
-
+            // The same frame-aware composition as the live target
+            // (ComposeObjectTargetTransform): a body-frame target applies the
+            // fixed body offset, a world-frame target never the drone's pose.
             try {
-                const auto ref_T_drone_msg = cda_handler->tf_buffer()->lookupTransform(
-                    current_target.reference_frame_id(),
-                    configuration_->GetParameter("/tf/drone_frame_id").as_string(),
-                    tf2::TimePointZero
-                );
-                const transform_matrix_t ref_T_drone = transformMatrixFromTransformMsg(
-                    ref_T_drone_msg.transform
-                );
-                return w_T_ref * ref_T_drone;
-            } catch (const tf2::TransformException & e) {
+                return cda_handler->ComposeObjectTargetTransform(w_T_c, current_target);
+            } catch (const std::runtime_error & e) {
                 throw std::runtime_error(
                     "CableLandingManeuverServer::getUpdatedTargetReference(): "
-                    "could not transform cached cable pose through target reference frame: " +
+                    "could not compose the cached cable pose with the target: " +
                     std::string(e.what())
                 );
             }
