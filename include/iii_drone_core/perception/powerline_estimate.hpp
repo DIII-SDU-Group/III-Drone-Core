@@ -60,5 +60,23 @@ namespace perception {
         return previous == MapperState::idle || previous == MapperState::frozen;
     }
 
+    /**
+     * @brief Whether a published line may put the vehicle on the cable by its
+     * distance from the gripper. Frozen lines are held fixed relative to the
+     * drone, so they stay next to the gripper wherever the drone goes: alone
+     * they are no evidence of a perch (2026-12-11, N65: a frozen mapper left
+     * behind by a finished mission made Core report "on cable" on the ground
+     * and refuse the takeoff). They count only with a confirmed gripper latch.
+     * Measured, predicted (world-fixed by the odometry) and unspecified lines
+     * count by distance as before.
+     */
+    inline bool LineDistanceCountsForOnCable(uint8_t estimate, bool gripper_latched) {
+        using Msg = iii_drone_interfaces::msg::Powerline;
+        if (estimate == Msg::ESTIMATE_FROZEN) {
+            return gripper_latched;
+        }
+        return estimate != Msg::ESTIMATE_NONE;
+    }
+
 } // namespace perception
 } // namespace iii_drone

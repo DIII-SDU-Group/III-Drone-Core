@@ -717,6 +717,7 @@ namespace control {
          */
         std::atomic<bool> gripper_tf_missing_{false};
         std::atomic<bool> closest_line_tf_missing_{false};
+        std::atomic<bool> frozen_lines_ignored_{false};
         std::atomic<bool> target_pose_unavailable_{false};
         std::mutex location_log_mutex_;
         int logged_location_ = -1;
@@ -901,6 +902,9 @@ namespace control {
          * @brief Powerline adapter history.
         */
         PowerlineAdapterHistory::SharedPtr powerline_adapter_history_;
+        // Powerline.estimate of the newest stored powerline (the adapter does
+        // not carry it): frozen lines do not put the vehicle on the cable alone.
+        std::atomic<uint8_t> powerline_estimate_{iii_drone_interfaces::msg::Powerline::ESTIMATE_UNSPECIFIED};
 
         /**
          * @brief Updates the combined drone awareness from the powerline.

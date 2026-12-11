@@ -4,6 +4,7 @@
 
 #include <iii_drone_core/control/combined_drone_awareness_handler.hpp>
 #include <iii_drone_core/control/object_target_frame.hpp>
+#include <iii_drone_core/perception/powerline_estimate.hpp>
 #include <iii_drone_core/utils/vehicle_clock.hpp>
 
 #include <cstdio>
@@ -358,6 +359,7 @@ void CombinedDroneAwarenessHandler::Start() {
         [this](const iii_drone_interfaces::msg::Powerline::SharedPtr msg) {
             if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::powerline_sub_: Powerline received");
             iii_drone::adapters::PowerlineAdapter adapter(*msg);
+            powerline_estimate_.store(msg->estimate);
             powerline_adapter_history_->Store(adapter);
             updateCombinedDroneAwarenessFromPowerline();
         }
@@ -1930,7 +1932,25 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
     if (!powerline_adapter_history_->empty()) {
         powerline = (*powerline_adapter_history_)[0];
     }
-    if (powerline && !powerline->single_line_adapters().empty()) {
+    // Frozen lines are held relative to the drone: they put it on the cable
+    // only with a confirmed latch (the raw evidence, whatever
+    // use_gripper_status_condition says), never on their own.
+    const uint8_t powerline_estimate = powerline_estimate_.load();
+    const bool lines_count = iii_drone::perception::LineDistanceCountsForOnCable(
+        powerline_estimate, adapter.gripper_latched());
+    if (powerline && !powerline->single_line_adapters().empty() && !lines_count &&
+        powerline_estimate == iii_drone_interfaces::msg::Powerline::ESTIMATE_FROZEN &&
+        !frozen_lines_ignored_.exchange(true)) {
+        RCLCPP_INFO(  // log: edge frozen_lines_ignored_
+            node_->get_logger(),
+            "CombinedDroneAwarenessHandler: the PL mapper's lines are frozen and no latch is confirmed; "
+            "they do not place the vehicle on the cable");
+    } else if (lines_count && frozen_lines_ignored_.exchange(false)) {
+        RCLCPP_INFO(  // log: edge frozen_lines_ignored_
+            node_->get_logger(),
+            "CombinedDroneAwarenessHandler: the PL mapper's lines count for the on-cable check again");
+    }
+    if (powerline && !powerline->single_line_adapters().empty() && lines_count) {
 
         bool could_transform = false;
 
