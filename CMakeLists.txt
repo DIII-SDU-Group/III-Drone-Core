@@ -616,6 +616,11 @@ if (BUILD_TESTING)
     test/control/cable_axis_yaw_test.cpp
   )
 
+  # Object targets: the reference frame never makes the target follow the drone.
+  iii_drone_core_add_isolated_gtest(iii_drone_core_object_target_frame_test
+    test/control/object_target_frame_test.cpp
+  )
+
   if(TARGET iii_drone_core_callback_lifetime_test)
     target_include_directories(iii_drone_core_callback_lifetime_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
   endif()
@@ -827,6 +832,12 @@ if (BUILD_TESTING)
 
   if(TARGET iii_drone_core_cable_axis_yaw_test)
     target_include_directories(iii_drone_core_cable_axis_yaw_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+  endif()
+
+  if(TARGET iii_drone_core_object_target_frame_test)
+    target_include_directories(iii_drone_core_object_target_frame_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_object_target_frame_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_object_target_frame_test ${dependencies})
   endif()
 
   if(TARGET iii_drone_core_powerline_direction_test)
