@@ -135,6 +135,25 @@ namespace control {
             std::optional<double> altitude_floor_m = std::nullopt
         ) const;
 
+        // The conductors are infinite parallel lines, so the clearance is the
+        // same in every cross-section of the corridor: a shortest path is a
+        // shortest path in the cross-section (cross-corridor and height),
+        // lifted with its along-corridor travel spread over its length. The
+        // cross-section search does not grow with the along-corridor
+        // distance; its 3D path is validated by the exact checks. Empty when
+        // it finds no path or its path does not validate (the 3D search runs).
+        std::optional<std::vector<iii_drone::types::point_t>> planSectionPath(
+            const iii_drone::types::point_t & start,
+            const iii_drone::types::point_t & goal,
+            const iii_drone::adapters::PowerlineAdapter & powerline,
+            double floor_z,
+            double margin,
+            int max_expansions,
+            bool start_requires_terminal_exception
+        ) const;
+        // Tests compare it with the 3D search.
+        bool section_search_enabled_ = true;
+
         ReferenceTrajectory smoothPathLeastSquares(
             const std::vector<iii_drone::types::point_t> & waypoints,
             const State & start_state,

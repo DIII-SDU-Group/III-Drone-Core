@@ -556,6 +556,13 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         return {start, goal};
     }
 
+    if (section_search_enabled_ && t_planning_parameters && t_planning_parameters->plane_direction) {
+        if (auto section = planSectionPath(start, goal, powerline, bounds_min.z(), margin,
+                max_expansions, start_requires_terminal_exception)) {
+            return *section;
+        }
+    }
+
     // The grid: every node whose point lies within the bounds (the start's
     // and goal's cells always do, the bounds hold them with the margin).
     const auto cellsAlong = [&](float low, float high, int terminal_a, int terminal_b) {
@@ -885,6 +892,230 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
             (use_top_detour ? "top " : "") + "detour: " + detour_refusals[{side_sign, use_top_detour}];
     }
     throw std::runtime_error(message);
+}
+
+std::optional<std::vector<point_t>> CableAwareTrajectoryPlanner::planSectionPath(
+    const point_t & start,
+    const point_t & goal,
+    const PowerlineAdapter & powerline,
+    double floor_z,
+    double margin,
+    int max_expansions,
+    bool start_requires_terminal_exception
+) const {
+    constexpr bool goal_requires_terminal_exception = false;
+    const Eigen::Vector3d along_axis = *t_planning_parameters->plane_direction;
+    const Eigen::Vector3d cross_axis(-along_axis.y(), along_axis.x(), 0.0);
+    const double resolution = gridResolution(configuration_);
+    const Eigen::Vector3d start_d = start.cast<double>();
+    const Eigen::Vector3d goal_d = goal.cast<double>();
+    const double start_along = start_d.dot(along_axis);
+    const double goal_along = goal_d.dot(along_axis);
+    const Eigen::Vector2d start_section(start_d.dot(cross_axis), start_d.z());
+    const Eigen::Vector2d goal_section(goal_d.dot(cross_axis), goal_d.z());
+
+    // Section bounds: the terminals and conductors with the margin; the
+    // altitude floor at the bottom.
+    double c_min = std::min(start_section.x(), goal_section.x());
+    double c_max = std::max(start_section.x(), goal_section.x());
+    double z_max = std::max(start_section.y(), goal_section.y());
+    for (const auto & line : powerline.single_line_adapters()) {
+        const Eigen::Vector3d p = line.position().cast<double>();
+        c_min = std::min(c_min, p.dot(cross_axis));
+        c_max = std::max(c_max, p.dot(cross_axis));
+        z_max = std::max(z_max, p.z());
+    }
+    c_min -= margin;
+    c_max += margin;
+    z_max += margin;
+    const double z_min = floor_z;
+    const auto cellsAlong = [&](double low, double high) {
+        return static_cast<int>(std::floor((high - low) / resolution + 1.0e-6)) + 1;
+    };
+    const int nc = cellsAlong(c_min, c_max);
+    const int nz = cellsAlong(z_min, z_max);
+    const std::int64_t cell_count = static_cast<std::int64_t>(nc) * nz;
+    if (nc < 2 || nz < 1 || cell_count > kMaxFlatGridCells) return std::nullopt;
+    // The section grid does not grow with the along-corridor distance; its
+    // search may expand every cell (the planning time limit bounds it).
+    max_expansions = static_cast<int>(std::max<std::int64_t>(max_expansions, cell_count));
+    summary_.max_expansions = max_expansions;
+
+    struct Cell { int c; int z; };
+    const auto toCell = [&](const Eigen::Vector2d & section) {
+        return Cell{static_cast<int>(std::round((section.x() - c_min) / resolution)),
+                    static_cast<int>(std::round((section.y() - z_min) / resolution))};
+    };
+    const auto inBounds = [&](const Cell & cell) {
+        return cell.c >= 0 && cell.z >= 0 && cell.c < nc && cell.z < nz;
+    };
+    const auto keyOf = [&](const Cell & cell) {
+        return static_cast<std::int64_t>(cell.c) + static_cast<std::int64_t>(nc) * cell.z;
+    };
+    const auto cellOf = [&](std::int64_t key) {
+        return Cell{static_cast<int>(key % nc), static_cast<int>(key / nc)};
+    };
+    const Cell start_cell = toCell(start_section);
+    const Cell goal_cell = toCell(goal_section);
+    if (!inBounds(start_cell) || !inBounds(goal_cell)) return std::nullopt;
+    const std::int64_t start_key = keyOf(start_cell);
+    const std::int64_t goal_key = keyOf(goal_cell);
+    if (start_key == goal_key) return std::nullopt;
+
+    // A section point as a 3D point at the start's along-corridor position:
+    // its clearance to every conductor is that of the section point.
+    const auto toPoint = [&](const Cell & cell) {
+        const Eigen::Vector3d p = start_along * along_axis +
+            (c_min + cell.c * resolution) * cross_axis +
+            Eigen::Vector3d(0.0, 0.0, z_min + cell.z * resolution);
+        return point_t(p.cast<float>());
+    };
+    const auto nodePoint = [&](std::int64_t key) {
+        return key == start_key ? start : toPoint(cellOf(key));
+    };
+    auto edgeIsSafe = [&](const point_t & a, const point_t & b) {
+        return segmentIsSafeForPlanning(
+            a, b, powerline, start, goal, start_requires_terminal_exception, goal_requires_terminal_exception);
+    };
+    const auto heuristic = [&](const Cell & cell) {
+        const int dc = std::abs(goal_cell.c - cell.c);
+        const int dz = std::abs(goal_cell.z - cell.z);
+        constexpr double kSqrt2 = 1.4142135623730951;
+        return static_cast<float>(resolution * (kSqrt2 * std::min(dc, dz) + std::abs(dc - dz)));
+    };
+
+    FlatNodeStore store(cell_count);
+    int expansions = 0;
+    int cells_checked = 0;
+    const auto cellIsSafe = [&](std::int64_t key) {
+        const std::uint8_t flags = store.flags(key);
+        if (flags & kNodeSafetyKnown) return (flags & kNodeSafe) != 0U;
+        ++cells_checked;
+        const bool safe = pointIsSafeForPlanning(
+            nodePoint(key), powerline, start, goal, start_requires_terminal_exception, goal_requires_terminal_exception);
+        store.setFlags(key, static_cast<std::uint8_t>(flags | kNodeSafetyKnown | (safe ? kNodeSafe : 0U)));
+        return safe;
+    };
+    if (!cellIsSafe(goal_key)) return std::nullopt;
+
+    std::priority_queue<QueueEntry> open_set;
+    store.setG(start_key, 0.0F);
+    open_set.push({heuristic(start_cell), 0.0F, start_key});
+    bool found = false;
+    while (!open_set.empty() && expansions < max_expansions) {
+        const QueueEntry entry = open_set.top();
+        open_set.pop();
+        const std::int64_t current_key = entry.key;
+        const std::uint8_t current_flags = store.flags(current_key);
+        if (current_flags & kNodeClosed) continue;
+        store.setFlags(current_key, static_cast<std::uint8_t>(current_flags | kNodeClosed));
+        ++expansions;
+        if ((expansions & 255) == 0) enforcePlanningDeadline("the cross-section A* search");
+        if (current_key == goal_key) {
+            found = true;
+            break;
+        }
+        const point_t current_point = nodePoint(current_key);
+        if (!cellIsSafe(current_key)) continue;
+        const Cell current = cellOf(current_key);
+        const float current_g = store.g(current_key);
+        for (int dc = -1; dc <= 1; ++dc) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                if (dc == 0 && dz == 0) continue;
+                const Cell next{current.c + dc, current.z + dz};
+                if (!inBounds(next)) continue;
+                const std::int64_t next_key = keyOf(next);
+                if (store.flags(next_key) & kNodeClosed) continue;
+                if (!cellIsSafe(next_key)) continue;
+                const point_t next_point = nodePoint(next_key);
+                if (!edgeIsSafe(current_point, next_point)) continue;
+                const float step = current_key == start_key
+                    ? static_cast<float>((next_point - current_point).cast<double>().norm())
+                    : static_cast<float>(resolution * ((dc != 0 && dz != 0) ? 1.4142135623730951 : 1.0));
+                const float tentative_g = current_g + step;
+                if (tentative_g < store.g(next_key)) {
+                    store.setParent(next_key, current_key);
+                    store.setG(next_key, tentative_g);
+                    open_set.push({tentative_g + heuristic(next), tentative_g, next_key});
+                }
+            }
+        }
+    }
+    summary_.expansions = expansions;
+    summary_.cells_checked = cells_checked;
+    summary_.grid_x = nc;
+    summary_.grid_y = 1;
+    summary_.grid_z = nz;
+    if (!found) return std::nullopt;
+
+    // The section path: the start, the grid nodes (a straight run of equal
+    // steps kept by its ends only: the lifted path is the same), the goal.
+    std::vector<std::int64_t> keys;
+    for (std::int64_t cursor = goal_key; ; cursor = store.parent(cursor)) {
+        keys.push_back(cursor);
+        if (cursor == start_key) break;
+    }
+    std::reverse(keys.begin(), keys.end());
+    std::vector<Eigen::Vector2d> section{start_section};
+    for (std::size_t i = 1; i < keys.size(); ++i) {
+        const Cell cell = cellOf(keys[i]);
+        const Eigen::Vector2d point(c_min + cell.c * resolution, z_min + cell.z * resolution);
+        if (i + 1 < keys.size() && i >= 2) {
+            const Cell previous = cellOf(keys[i - 1]);
+            const Cell before = cellOf(keys[i - 2]);
+            const Cell after = cellOf(keys[i + 1]);
+            const bool straight =
+                previous.c - before.c == cell.c - previous.c && previous.z - before.z == cell.z - previous.z &&
+                after.c - cell.c == cell.c - previous.c && after.z - cell.z == cell.z - previous.z;
+            if (straight) continue;
+        }
+        section.push_back(point);
+    }
+    // The goal's cell is replaced by the exact goal.
+    section.back() = goal_section;
+    if (section.size() < 2) return std::nullopt;
+
+    // Lift: inside the start's clearance (an escape) the path stays in the
+    // start's cross-section; from its first point outside every clearance the
+    // along-corridor travel is spread over the remaining section length.
+    std::vector<double> arc(section.size(), 0.0);
+    for (std::size_t i = 1; i < section.size(); ++i) {
+        arc[i] = arc[i - 1] + (section[i] - section[i - 1]).norm();
+    }
+    const auto sectionPoint = [&](const Eigen::Vector2d & p, double along) {
+        return point_t(Eigen::Vector3d(along * along_axis + p.x() * cross_axis +
+            Eigen::Vector3d(0.0, 0.0, p.y())).cast<float>());
+    };
+    std::size_t lift_from = 0;
+    if (start_requires_terminal_exception) {
+        while (lift_from + 1 < section.size() &&
+               !pointIsSafe(sectionPoint(section[lift_from], start_along), powerline)) {
+            ++lift_from;
+        }
+    }
+    const double lift_length = arc.back() - arc[lift_from];
+    std::vector<point_t> path;
+    path.reserve(section.size());
+    path.push_back(start);
+    for (std::size_t i = 1; i + 1 < section.size(); ++i) {
+        const double fraction = i <= lift_from || lift_length <= 1.0e-9
+            ? 0.0 : (arc[i] - arc[lift_from]) / lift_length;
+        path.push_back(sectionPoint(section[i], start_along + fraction * (goal_along - start_along)));
+    }
+    path.push_back(goal);
+
+    // Every lifted piece passes the exact planning check, or the 3D search runs.
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        if (!edgeIsSafe(path[i - 1], path[i])) {
+            RCLCPP_DEBUG(node_->get_logger(),
+                "CableAwareTrajectoryPlanner::planSectionPath(): lifted piece %zu does not keep the clearance; using the 3D search.", i);
+            return std::nullopt;
+        }
+    }
+    path_description_ = std::to_string(path.size()) + "-waypoint cross-section A* path (" +
+        std::to_string(expansions) + " expansions)";
+    summary_.path_kind = "section A*";
+    return path;
 }
 
 ReferenceTrajectory CableAwareTrajectoryPlanner::smoothPathLeastSquares(
