@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <functional>
 #include <limits>
 #include <string>
 
@@ -92,6 +94,11 @@ namespace control {
         // samples the active trajectory.
         bool NeedsPlan(const Reference & goal_reference, bool reset) const;
 
+        // The clock the planning time limit is measured with (steady_clock
+        // by default). Tests inject one to make the limit deterministic.
+        using PlanningClock = std::function<std::chrono::steady_clock::time_point()>;
+        void SetPlanningClock(PlanningClock clock) { planning_clock_ = std::move(clock); }
+
         // The last planning call's summary.
         const CableAwarePlanSummary & LastPlanSummary() const { return summary_; }
 
@@ -153,6 +160,7 @@ namespace control {
         ) const;
         // Tests compare it with the 3D search.
         bool section_search_enabled_ = true;
+        PlanningClock planning_clock_;
 
         ReferenceTrajectory smoothPathLeastSquares(
             const std::vector<iii_drone::types::point_t> & waypoints,

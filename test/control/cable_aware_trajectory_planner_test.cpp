@@ -889,50 +889,158 @@ TEST(CableAwareTrajectoryPlannerTest, TheAltitudeFloorKeepsALowCrossingOffTheGro
   if (initialized_here) rclcpp::shutdown();
 }
 
+
+namespace {
+
+std::shared_ptr<iii_drone::configuration::Configuration> MakeLimitedPlannerConfiguration(double limit_s)
+{
+  auto base = MakeStagingPlannerConfiguration();
+  const std::string limit_name = "/control/trajectory_generator/cable_aware_planning_time_limit_s";
+  std::vector<iii_drone::configuration::configuration_entry_t> entries{
+    {limit_name, rclcpp::ParameterType::PARAMETER_DOUBLE},
+    {"/control/trajectory_generator/cable_aware_max_astar_expansions", rclcpp::ParameterType::PARAMETER_INTEGER}};
+  for (const auto & name : {
+         "/control/trajectory_generator/cable_aware_clearance_m",
+         "/control/trajectory_generator/cable_aware_grid_resolution_m",
+         "/control/trajectory_generator/cable_aware_grid_margin_m",
+         "/control/trajectory_interpolator/interpolation_avg_velocity_m_s",
+         "/control/trajectory_interpolator/interpolation_max_velocity_m_s",
+         "/control/trajectory_interpolator/interpolation_max_acceleration_m_s2",
+         "/control/dt"}) {
+    entries.push_back({name, rclcpp::ParameterType::PARAMETER_DOUBLE});
+  }
+  return std::make_shared<iii_drone::configuration::Configuration>(
+    "cable-aware-time-limit-test", entries, [base, limit_name, limit_s](const std::string & name) {
+      if (name == limit_name) return rclcpp::Parameter(name, limit_s);
+      return base->GetParameter(name);
+    });
+}
+
+// A deterministic planning clock: every reading advances it by step (zero:
+// frozen), and from reading jump_at on it is a second later.
+struct FakePlanningClock {
+  std::shared_ptr<int> readings = std::make_shared<int>(0);
+  std::chrono::steady_clock::duration step{};
+  int jump_at = std::numeric_limits<int>::max();
+
+  iii_drone::control::CableAwareTrajectoryPlanner::PlanningClock clock() const {
+    auto count = readings;
+    const auto advance = step;
+    const int jump = jump_at;
+    return [count, advance, jump]() {
+      const int reading = ++*count;
+      auto now = std::chrono::steady_clock::time_point{} + (reading - 1) * advance;
+      if (reading >= jump) now += std::chrono::seconds(1);
+      return now;
+    };
+  }
+};
+
+}  // namespace
+
 // A plan that cannot finish within the planning time limit fails, naming the
-// limit, its duration and the search so far, instead of holding the vehicle
-// for as long as the search takes.
+// limit, its duration and where it was, instead of holding the vehicle for
+// as long as the search takes. The clock is injected: every reading advances
+// it 1 ms, so the 2 ms limit is passed at the same check on every run
+// (2026-12-12: with the real clock and a 2 ms limit this raced the
+// cross-section search, which plans this crossing in about 2 ms).
 TEST(CableAwareTrajectoryPlannerTest, APlanBeyondItsTimeLimitFailsWithItsDuration)
 {
   const bool initialized_here = !rclcpp::ok();
   if (initialized_here) iii_drone_test::IsolatedInit();
   {
     auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_time_limit_test");
-    auto base = MakeStagingPlannerConfiguration();
     const std::string limit_name = "/control/trajectory_generator/cable_aware_planning_time_limit_s";
-    std::vector<iii_drone::configuration::configuration_entry_t> entries{
-      {limit_name, rclcpp::ParameterType::PARAMETER_DOUBLE}};
-    for (const auto & name : {
-           "/control/trajectory_generator/cable_aware_clearance_m",
-           "/control/trajectory_generator/cable_aware_grid_resolution_m",
-           "/control/trajectory_generator/cable_aware_grid_margin_m",
-           "/control/dt"}) {
-      entries.push_back({name, rclcpp::ParameterType::PARAMETER_DOUBLE});
-    }
-    auto config = std::make_shared<iii_drone::configuration::Configuration>(
-      "cable-aware-time-limit-test", entries, [base, limit_name](const std::string & name) {
-        if (name == limit_name) return rclcpp::Parameter(name, 0.002);
-        return base->GetParameter(name);
-      });
-    iii_drone::control::CableAwareTrajectoryPlanner planner(config, node.get());
-    const auto & pair = SeriesWorstCases()[7];  // the far low crossing: tens of ms
+    const auto & pair = SeriesWorstCases()[7];  // the far low crossing
     const auto powerline = MakeSeriesOverview(pair.series);
     const iii_drone::control::State start_state(
       pair.start, pair.velocity, 0.0, iii_drone::types::vector_t::Zero(), rclcpp::Time(100, 0, RCL_ROS_TIME));
-    try {
-      planner.ComputeReferenceTrajectory(
-        start_state, iii_drone::control::Reference(pair.goal, pair.yaw), powerline, true, 0.5);
-      FAIL() << "the plan finished within 2 ms: " << planner.LastPlanSummary().Describe();
-    } catch (const std::exception & error) {
-      const std::string what = error.what();
-      EXPECT_NE(what.find("planning exceeded its 0.0 s time limit"), std::string::npos) << what;
-      EXPECT_NE(what.find(limit_name), std::string::npos) << what;
-      EXPECT_NE(what.find("failed:"), std::string::npos) << "the summary follows: " << what;
+    std::string first_failure;
+    for (int run = 0; run < 3; ++run) {
+      iii_drone::control::CableAwareTrajectoryPlanner planner(MakeLimitedPlannerConfiguration(0.002), node.get());
+      FakePlanningClock fake;
+      fake.step = std::chrono::milliseconds(1);
+      planner.SetPlanningClock(fake.clock());
+      try {
+        planner.ComputeReferenceTrajectory(
+          start_state, iii_drone::control::Reference(pair.goal, pair.yaw), powerline, true, 0.5);
+        FAIL() << "a plan past its 2 ms limit succeeded: " << planner.LastPlanSummary().Describe();
+      } catch (const std::exception & error) {
+        const std::string what = error.what();
+        EXPECT_NE(what.find("planning exceeded its 0.002 s time limit"), std::string::npos) << what;
+        EXPECT_NE(what.find(limit_name), std::string::npos) << what;
+        EXPECT_NE(what.find("after 0.002 s, during "), std::string::npos) << what;
+        EXPECT_NE(what.find("failed:"), std::string::npos) << "the summary follows: " << what;
+        if (run == 0) first_failure = what; else EXPECT_EQ(what, first_failure) << "deterministic";
+      }
+      EXPECT_FALSE(planner.LastPlanSummary().succeeded);
+      EXPECT_NEAR(planner.LastPlanSummary().wall_s, 0.003, 1.0e-9);
+      EXPECT_FALSE(planner.has_active_trajectory_);
     }
-    EXPECT_FALSE(planner.LastPlanSummary().succeeded);
-    EXPECT_GT(planner.LastPlanSummary().wall_s, 0.002);
-    EXPECT_LT(planner.LastPlanSummary().wall_s, 0.5);
-    EXPECT_FALSE(planner.has_active_trajectory_);
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+// Every planning path checks the limit at its end: a plan whose clock passes
+// the limit only after its last stage still fails, whether it went direct,
+// through the cross-section search, the 3D search or a detour.
+TEST(CableAwareTrajectoryPlannerTest, EveryPlanningPathFailsAPlanThatFinishedPastItsLimit)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_time_limit_paths_test");
+    const auto series = MakeSeriesOverview(1);
+    const auto & crossing = SeriesWorstCases()[0];
+    struct Case {
+      std::string name;
+      iii_drone::adapters::PowerlineAdapter powerline;
+      iii_drone::types::point_t start;
+      iii_drone::types::point_t goal;
+      bool section;
+      std::string path_kind;
+    };
+    const std::vector<Case> cases{
+      {"direct", series, {8.0F, -4.0F, 2.0F}, {9.0F, -3.0F, 2.5F}, true, "direct"},
+      {"cross-section", series, crossing.start, crossing.goal, true, "section A*"},
+      {"3D", series, crossing.start, crossing.goal, false, "A*"},
+      // A goal whose grid cell lies inside the clearance goes to the detour.
+      {"detour", MakeSingleConductorPowerline(iii_drone::types::point_t(0.0F, 0.0F, 5.1F),
+        iii_drone::types::vector_t(1.0F, 0.0F, 0.0F)), {0.0F, -6.0F, 0.0F}, {0.0F, 0.0F, 7.2F}, false, "detour"},
+    };
+    for (const auto & item : cases) {
+      const iii_drone::control::State start_state(
+        item.start, iii_drone::types::vector_t::Zero(), 0.0, iii_drone::types::vector_t::Zero(),
+        rclcpp::Time(100, 0, RCL_ROS_TIME));
+      const iii_drone::control::Reference goal(item.goal, 0.0);
+      // The plan with a frozen clock: how many readings it takes.
+      iii_drone::control::CableAwareTrajectoryPlanner counted(MakeLimitedPlannerConfiguration(0.5), node.get());
+      counted.section_search_enabled_ = item.section;
+      FakePlanningClock frozen;
+      counted.SetPlanningClock(frozen.clock());
+      ASSERT_NO_THROW(counted.ComputeReferenceTrajectory(start_state, goal, item.powerline, true, -10.0))
+        << item.name;
+      ASSERT_EQ(counted.LastPlanSummary().path_kind, item.path_kind) << item.name;
+      const int readings = *frozen.readings;
+      ASSERT_GE(readings, 3) << item.name;
+      // The same plan, its clock past the limit from its second-to-last
+      // reading on (the end check; the last is the summary's duration).
+      iii_drone::control::CableAwareTrajectoryPlanner late(MakeLimitedPlannerConfiguration(0.5), node.get());
+      late.section_search_enabled_ = item.section;
+      FakePlanningClock jumping;
+      jumping.jump_at = readings - 1;
+      late.SetPlanningClock(jumping.clock());
+      try {
+        late.ComputeReferenceTrajectory(start_state, goal, item.powerline, true, -10.0);
+        ADD_FAILURE() << item.name << ": a plan that finished past its limit succeeded";
+      } catch (const std::exception & error) {
+        const std::string what = error.what();
+        EXPECT_NE(what.find("planning exceeded its 0.5 s time limit"), std::string::npos) << item.name << ": " << what;
+        EXPECT_NE(what.find("during the end of planning"), std::string::npos) << item.name << ": " << what;
+      }
+      EXPECT_FALSE(late.LastPlanSummary().succeeded) << item.name;
+      EXPECT_FALSE(late.has_active_trajectory_) << item.name;
+    }
   }
   if (initialized_here) rclcpp::shutdown();
 }

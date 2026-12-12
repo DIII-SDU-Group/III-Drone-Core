@@ -346,7 +346,7 @@ TEST(CableAwarePlanningStart, APlanBeyondTheTimeLimitFailsWithItsDuration) {
     ASSERT_TRUE(fixture.server->has_failed_.Load());
     EXPECT_EQ(generator.planningRequests(), 1);
     const std::string error = fixture.client->lastErrorMessage();
-    EXPECT_NE(error.find("planning exceeded its 0.0 s time limit"), std::string::npos) << error;
+    EXPECT_NE(error.find("planning exceeded its 1e-06 s time limit"), std::string::npos) << error;
     EXPECT_NE(error.find("cable_aware_planning_time_limit_s"), std::string::npos) << error;
 }
 
