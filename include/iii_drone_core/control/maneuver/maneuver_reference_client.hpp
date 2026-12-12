@@ -292,7 +292,7 @@ namespace maneuver {
          * pending goal hand-off and stream. Core is asked, and awaited within
          * timeout_ms (at least half the reference stream timeout), to end
          * every owner minted by this process so far (ReleaseConsumerControl,
-         * REASON_OTHER): queued and executing goals, terminal holds, object
+         * REASON_FRESH_RUN): queued and executing goals, terminal holds, object
          * sessions and retained callbacks. Goals of the new run mint larger
          * counters and are unaffected.
          *

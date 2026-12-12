@@ -8871,13 +8871,16 @@ iii_drone::control::maneuver::ManeuverRequestScope scopeOf(
 
 std::shared_ptr<iii_drone_interfaces::srv::ReleaseConsumerControl::Response> releaseConsumer(
     iii_drone::control::maneuver::ManeuverScheduler & scheduler,
-    const iii_drone::control::maneuver::ManeuverRequestScope & scope) {
+    const iii_drone::control::maneuver::ManeuverRequestScope & scope,
+    uint8_t reason =
+        iii_drone_interfaces::srv::ReleaseConsumerControl::Request::REASON_OPERATOR_MODE_CHANGE,
+    uint8_t px4_nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER) {
     using Release = iii_drone_interfaces::srv::ReleaseConsumerControl;
     auto request = std::make_shared<Release::Request>();
     request->producer_epoch = scope.epoch;
     request->last_request_counter = scope.last_counter;
-    request->reason = Release::Request::REASON_OPERATOR_MODE_CHANGE;
-    request->px4_nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+    request->reason = reason;
+    request->px4_nav_state = px4_nav_state;
     auto response = std::make_shared<Release::Response>();
     scheduler.releaseConsumerControl(request, response);
     return response;
@@ -8978,6 +8981,62 @@ TEST(ManeuverReferenceClientTransaction, MissionExitReleaseRetiresCompletedOwner
     EXPECT_FALSE(fixture.scheduler.reference_callback_struct_->snapshot().callback);
     EXPECT_EQ(fixture.query()->reason, "no retained terminal hold");
     EXPECT_TRUE(fixture.hover->consumerReleased(kRequestA));
+}
+
+// Proof soak 2026-12-12: the operator's Hold ended a Custom Operation (PX4
+// nav_state 28 -> 4) and Core logged "Mission Exit: consumer ... (operator mode
+// change, PX4 nav_state 0)" and "Mission Exit: retired released ... owner". A
+// Custom Operation deactivation, a fresh run and the mission's Land handoff are
+// named as such, with the PX4 state the consumer reported.
+TEST(ManeuverReferenceClientTransaction, ConsumerReleaseLogNamesTheRealCauseAndNavState) {
+    using Release = iii_drone_interfaces::srv::ReleaseConsumerControl;
+    RclcppContext context;
+    ScopedLogCapture logs;
+    TerminalCompletionFixture fixture("consumer_release_log_cause");
+    fixture.observeSourceExternal();
+    fixture.finishWithoutSchedulerTick(
+        iii_drone::control::maneuver::MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION,
+        "cable_aware_fly_to_position", true);
+    ASSERT_TRUE(fixture.query()->accepted);
+
+    // The Custom Operation deactivates: PX4 switched to Hold.
+    auto response = releaseConsumer(fixture.scheduler, scopeOf(kRequestA),
+        Release::Request::REASON_MODE_DEACTIVATED,
+        px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER);
+    ASSERT_TRUE(response->accepted);
+    EXPECT_EQ(response->retired_owner_count, 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "Mode deactivated: consumer " + scopeOf(kRequestA).epoch + " released control up to "
+        "request 1 (PX4 left the consumer's mode; PX4 nav_state 4 = Hold)"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "Mode deactivated: retired released terminal hold owner"), 1U);
+    EXPECT_STREQ(fixture.hover->releasedConsumerKind(), "Mode deactivated");
+
+    // A fresh run does not know PX4's state; it is not reported as Manual (0).
+    response = releaseConsumer(fixture.scheduler, scopeOf(kRequestA),
+        Release::Request::REASON_FRESH_RUN, Release::Request::NAV_STATE_UNKNOWN);
+    ASSERT_TRUE(response->accepted);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "New run: consumer " + scopeOf(kRequestA).epoch + " released control up to request 1 "
+        "(a new run releases what earlier runs left; PX4 nav_state unknown)"), 1U);
+
+    // The mission hands flight to PX4's Land.
+    response = releaseConsumer(fixture.scheduler, scopeOf(kRequestA),
+        Release::Request::REASON_PX4_HANDOFF,
+        px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LAND);
+    ASSERT_TRUE(response->accepted);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "Handoff to PX4: consumer " + scopeOf(kRequestA).epoch + " released control up to "
+        "request 1 (the consumer hands flight to a PX4 mode; PX4 nav_state 18 = Land)"), 1U);
+
+    // None of them is a Mission Exit; an operator mode change still is.
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO, "Mission Exit"), 0U);
+    response = releaseConsumer(fixture.scheduler, scopeOf(kRequestA));
+    ASSERT_TRUE(response->accepted);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "Mission Exit: consumer " + scopeOf(kRequestA).epoch + " released control up to "
+        "request 1 (operator mode change; PX4 nav_state 4 = Hold)"), 1U);
+    EXPECT_STREQ(fixture.hover->releasedConsumerKind(), "Mission Exit");
 }
 
 TEST(ManeuverReferenceClientTransaction, MissionExitReleaseScopeExcludesOtherProducersNewerRequestsAndMalformed) {
@@ -10156,7 +10215,9 @@ TEST_P(FreshRunAfterEnd, NewRunStartsFromTheMeasuredStateWithNothingRetained) {
     EXPECT_EQ(start, ManeuverReferenceClient::FreshRunStart::Clean);
     EXPECT_GE(fixture.release_count.load(), 1);
     EXPECT_EQ(fixture.last_release.reason,
-        iii_drone_interfaces::srv::ReleaseConsumerControl::Request::REASON_OTHER);
+        iii_drone_interfaces::srv::ReleaseConsumerControl::Request::REASON_FRESH_RUN);
+    EXPECT_EQ(fixture.last_release.px4_nav_state,
+        iii_drone_interfaces::srv::ReleaseConsumerControl::Request::NAV_STATE_UNKNOWN);
     if (end == EarlierRunEnd::Abort) {
         // The executing goal ends through its server; the next tick retires the rest.
         endCurrentManeuver(core, false);

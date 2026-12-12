@@ -8,6 +8,7 @@
 #include <iii_drone_core/control/maneuver/fly_to_object_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/follow_waypoint_path_maneuver_server.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_request_identity.hpp>
+#include <iii_drone_core/control/maneuver/consumer_release_description.hpp>
 #include <iii_drone_core/diagnostics/hil_trace.hpp>
 
 #include <iii_drone_core/adapters/state_adapter.hpp>
@@ -2576,7 +2577,8 @@ bool ManeuverScheduler::retireReleasedConsumerOwner() {
     // navigation evidence is needed: the consumer explicitly released.
     std::lock_guard<std::mutex> lock(reference_stream_mutex_);
     if (!released_consumer_scope_) return false;
-    return retireConsumerOwnerInScopeLocked(hover, *released_consumer_scope_, "Mission Exit");
+    return retireConsumerOwnerInScopeLocked(hover, *released_consumer_scope_,
+        released_consumer_kind_);
 }
 
 bool ManeuverScheduler::retireConsumerOwnerInScopeLocked(
@@ -2729,7 +2731,6 @@ void ManeuverScheduler::releaseConsumerControl(
     const std::shared_ptr<iii_drone_interfaces::srv::ReleaseConsumerControl::Request> request,
     std::shared_ptr<iii_drone_interfaces::srv::ReleaseConsumerControl::Response> response
 ) {
-    using Release = iii_drone_interfaces::srv::ReleaseConsumerControl;
     ManeuverRequestScope scope;
     scope.epoch = request->producer_epoch;
     scope.last_counter = request->last_request_counter;
@@ -2740,13 +2741,20 @@ void ManeuverScheduler::releaseConsumerControl(
             "ManeuverScheduler::releaseConsumerControl(): Refusing malformed consumer scope");
         return;
     }
+    // The release names its real cause: only an operator mode change, a stick
+    // override or a failsafe is a Mission Exit (proof soak 2026-12-12: a
+    // Custom Operation ended by the operator's Hold was logged as "Mission
+    // Exit ... operator mode change, PX4 nav_state 0").
+    const ConsumerReleaseDescription description = DescribeConsumerRelease(request->reason);
+    const std::string nav_state_label = Px4NavStateLabel(request->px4_nav_state);
     std::unique_lock<std::shared_mutex> lck(maneuver_mutex_);
     {
         std::lock_guard<std::mutex> lock(reference_stream_mutex_);
         released_consumer_scope_ = scope;
+        released_consumer_kind_ = description.kind;
     }
     for (auto & entry : registered_maneuvers_) {
-        entry.second->ReleaseConsumerScope(scope);
+        entry.second->ReleaseConsumerScope(scope, description.kind);
     }
     response->cleared_queued_count =
         maneuver_queue_ ? maneuver_queue_->ClearRequestScope(scope) : 0U;
@@ -2758,25 +2766,18 @@ void ManeuverScheduler::releaseConsumerControl(
     response->accepted = true;
     response->reason = "consumer released";
 
-    const char * reason_label =
-        request->reason == Release::Request::REASON_OPERATOR_MODE_CHANGE ? "operator mode change" :
-        request->reason == Release::Request::REASON_OPERATOR_STICK_OVERRIDE ? "operator stick override" :
-        request->reason == Release::Request::REASON_FAILSAFE ? "failsafe" : "other";
-    // REASON_OTHER: a new mission run (or activation) releasing what earlier
-    // runs left, not a Mission Exit.
-    const char * release_label = request->reason == Release::Request::REASON_OTHER
-        ? "New run" : "Mission Exit";
     RCLCPP_INFO(node_->get_logger(),
-        "%s: consumer %s released control up to request %lu (%s, PX4 nav_state %u): "
+        "%s: consumer %s released control up to request %lu (%s; PX4 nav_state %s): "
         "%u queued cleared, %u executing released, %u retained owner retired",
-        release_label, scope.epoch.c_str(), static_cast<unsigned long>(scope.last_counter), reason_label,
-        static_cast<unsigned>(request->px4_nav_state),
+        description.kind, scope.epoch.c_str(), static_cast<unsigned long>(scope.last_counter),
+        description.cause, nav_state_label.c_str(),
         response->cleared_queued_count, response->released_active_count,
         response->retired_owner_count);
     auto event = iii_drone::diagnostics::HilTrace::event("consumer_control_released");
     event.text("producer_epoch", scope.epoch);
     event.number("last_request_counter", scope.last_counter);
-    event.text("reason", reason_label);
+    event.text("kind", description.kind);
+    event.text("reason", description.cause);
     event.number("px4_nav_state", request->px4_nav_state);
     event.number("cleared_queued_count", response->cleared_queued_count);
     event.number("released_active_count", response->released_active_count);

@@ -132,6 +132,7 @@ set(III_DRONE_LIBRARY_HEADERS
 
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/reference_callback_token.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/maneuver_request_identity.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/consumer_release_description.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/maneuver_profile_policy.hpp"
 
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/maneuver_reference_client.hpp"
@@ -493,6 +494,11 @@ if (BUILD_TESTING)
     test/control/goal_rejection_reason_test.cpp
   )
 
+  # ReleaseConsumerControl names its real cause and PX4 state in Core's log.
+  iii_drone_core_add_isolated_gtest(iii_drone_core_consumer_release_description_test
+    test/control/consumer_release_description_test.cpp
+  )
+
   iii_drone_core_add_isolated_gtest(iii_drone_core_math_types_test
     test/utils/math_types_test.cpp
   )
@@ -656,6 +662,10 @@ if (BUILD_TESTING)
 
   if(TARGET iii_drone_core_goal_rejection_reason_test)
     target_include_directories(iii_drone_core_goal_rejection_reason_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+  endif()
+  if(TARGET iii_drone_core_consumer_release_description_test)
+    target_include_directories(iii_drone_core_consumer_release_description_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    ament_target_dependencies(iii_drone_core_consumer_release_description_test iii_drone_interfaces)
   endif()
   if(TARGET iii_drone_core_opti_track_body_alignment_test)
     target_include_directories(iii_drone_core_opti_track_body_alignment_test PRIVATE ${III_DRONE_INCLUDE_DIRS})

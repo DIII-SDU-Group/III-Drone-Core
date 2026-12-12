@@ -585,9 +585,13 @@ namespace maneuver {
             terminal_hold_transfer_service_;
         rclcpp::Service<iii_drone_interfaces::srv::ReleaseConsumerControl>::SharedPtr
             release_consumer_control_service_;
-        // Mission Exit scope; guarded by reference_stream_mutex_. Sticky so an
-        // owner retained after an in-scope goal ends is retired on the next tick.
+        // Released consumer scope (Mission Exit, a fresh run, a mode
+        // deactivation, a PX4 handoff); guarded by reference_stream_mutex_.
+        // Sticky so an owner retained after an in-scope goal ends is retired on
+        // the next tick. released_consumer_kind_ names that release in the
+        // retirement log (DescribeConsumerRelease; a static string).
         std::optional<ManeuverRequestScope> released_consumer_scope_;
+        const char * released_consumer_kind_ = "Consumer release";
 
         struct ReferenceStreamState {
             std::string stream_id;
@@ -681,11 +685,11 @@ namespace maneuver {
         );
         std::shared_ptr<TerminalTrackingHold> retainedTerminalHold() const;
         bool retireCompletedTerminalHoldAfterNativeHold();
-        /** Mission Exit: retire the retained owner of a released consumer scope. */
+        /** Consumer release: retire the retained owner of a released consumer scope. */
         bool retireReleasedConsumerOwner();
         /**
          * Retire the retained owner of one consumer scope (reference_stream_mutex_
-         * held); label names the cause in the log ("Mission Exit", "Fresh start").
+         * held); label names the cause in the log (the release kind, "Fresh start").
          */
         bool retireConsumerOwnerInScopeLocked(
             const std::shared_ptr<HoverManeuverServer> & hover,

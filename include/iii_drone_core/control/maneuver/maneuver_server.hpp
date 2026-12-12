@@ -250,15 +250,23 @@ namespace maneuver {
         );
 
         /**
-         * @brief Mission Exit: the consumer that minted this scope released its
-         * command authority. Goals in scope end without executing further and
-         * without controlled-cancel ACK waits; late goals in scope are accepted
-         * and aborted. The scope is sticky until replaced by a newer release.
+         * @brief The consumer that minted this scope released its command
+         * authority (Mission Exit, a fresh run, a mode deactivation, a PX4
+         * handoff). Goals in scope end without executing further and without
+         * controlled-cancel ACK waits; late goals in scope are accepted and
+         * aborted. The scope is sticky until replaced by a newer release.
+         * kind names the release in the log (DescribeConsumerRelease; a
+         * static string).
          */
-        void ReleaseConsumerScope(const ManeuverRequestScope & scope);
+        void ReleaseConsumerScope(
+            const ManeuverRequestScope & scope,
+            const char * kind = "Consumer release");
 
         /** True when request_identity belongs to a released consumer scope. */
         bool consumerReleased(const std::string & request_identity) const;
+
+        /** The kind of the latest consumer release, for the log. */
+        const char * releasedConsumerKind() const;
 
         /**
          * @brief Shared pointer type.
@@ -492,6 +500,7 @@ namespace maneuver {
 
         mutable std::mutex released_consumer_mutex_;
         std::optional<ManeuverRequestScope> released_consumer_scope_;
+        const char * released_consumer_kind_ = "Consumer release";
 
         /** Marks goal admission on this thread (see operatorNativeControl()). */
         class GoalAdmissionScope {
