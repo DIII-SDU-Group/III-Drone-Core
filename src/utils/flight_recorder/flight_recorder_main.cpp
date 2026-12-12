@@ -23,27 +23,37 @@
  * executor stops, the recorder writes the rest of its cache and the bag's
  * metadata, and only then is ROS shut down.
  *
+ * At the end of a recording it logs which topics lost samples in the
+ * middleware, one line per topic, and the total in place of rosbag2's own
+ * (transport_loss.hpp): best-effort losses at INFO, reliable ones at WARN.
+ *
  * The bag carries every topic's message definition: where rosbag2's lookup
  * finds none (the action servers' _action/feedback and _action/status topics,
  * 22 per flight), DefinitionCompleter builds it from the installed interface
  * files (message_definitions.hpp), so the MCAP decodes without the packages.
  */
 
+#include <chrono>
 #include <csignal>
+#include <cstdarg>
 #include <cstdio>
 #include <exception>
 #include <memory>
 #include <pthread.h>
 #include <thread>
+#include <vector>
 
+#include <rcl/event.h>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/experimental/executors/events_executor/events_executor.hpp>
+#include <rcutils/logging.h>
 #include <rosbag2_cpp/writer.hpp>
 #include <rosbag2_cpp/writers/sequential_writer.hpp>
 #include <rosbag2_transport/config_options_from_node_params.hpp>
 #include <rosbag2_transport/recorder.hpp>
 
 #include "iii_drone_core/utils/flight_recorder/message_definitions.hpp"
+#include "iii_drone_core/utils/flight_recorder/transport_loss.hpp"
 
 namespace {
 
@@ -75,6 +85,61 @@ private:
         iii_drone::utils::flight_recorder::AmentInterfaceFileReader()};
 };
 
+using iii_drone::utils::flight_recorder::IsRosbag2TransportLossTotal;
+using iii_drone::utils::flight_recorder::LossLogLevel;
+using iii_drone::utils::flight_recorder::TransportLossTracker;
+using iii_drone::utils::flight_recorder::TransportLossReport;
+
+rcutils_logging_output_handler_t g_output_handler = nullptr;
+
+/** The installed output handler, without rosbag2's total (the report replaces it). */
+void OutputHandlerWithoutRosbag2LossTotal(
+    const rcutils_log_location_t * location, int severity, const char * name,
+    rcutils_time_point_value_t timestamp, const char * format, va_list * args)
+{
+    if (IsRosbag2TransportLossTotal(name, severity, format)) {
+        return;  // silent: TransportLossReport logs the total with the topics
+    }
+    if (g_output_handler != nullptr) {
+        g_output_handler(location, severity, name, timestamp, format, args);
+    }
+}
+
+/** Reads every recorded topic's publisher count and cumulative message-lost
+ *  count from the middleware into the tracker. The subscriptions are found
+ *  through the node's callback groups (locked), not the recorder's own map,
+ *  which its discovery thread writes. */
+void ObserveTransportLosses(rclcpp::Node & node, TransportLossTracker & tracker)
+{
+    std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions;
+    node.get_node_base_interface()->for_each_callback_group([&subscriptions](rclcpp::CallbackGroup::SharedPtr group) {
+        group->collect_all_ptrs(
+            [&subscriptions](const rclcpp::SubscriptionBase::SharedPtr & subscription) {
+                subscriptions.push_back(subscription);
+            },
+            [](const rclcpp::ServiceBase::SharedPtr &) {}, [](const rclcpp::ClientBase::SharedPtr &) {},
+            [](const rclcpp::TimerBase::SharedPtr &) {}, [](const rclcpp::Waitable::SharedPtr &) {});
+    });
+    const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    for (const auto & subscription : subscriptions) {
+        const auto & handlers = subscription->get_event_handlers();
+        const auto handler = handlers.find(RCL_SUBSCRIPTION_MESSAGE_LOST);
+        if (handler == handlers.end()) {
+            continue;  // silent: a middleware without message-lost events reports none
+        }
+        const auto data = handler->second->take_data();
+        if (!data) {
+            continue;  // silent: rclcpp logged why the event could not be taken
+        }
+        const std::string topic = subscription->get_topic_name();
+        // The QoS is read once, at the topic's first reading (the tracker keeps it).
+        const bool reliable = tracker.IsNew(topic) &&
+            subscription->get_actual_qos().reliability() == rclcpp::ReliabilityPolicy::Reliable;
+        const auto status = std::static_pointer_cast<rclcpp::QOSMessageLostInfo>(data);
+        tracker.Observe(topic, reliable, subscription->get_publisher_count(), status->total_count, now_s);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -88,6 +153,8 @@ int main(int argc, char ** argv)
     pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
 
     rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+    g_output_handler = rcutils_logging_get_output_handler();
+    rcutils_logging_set_output_handler(OutputHandlerWithoutRosbag2LossTotal);
 
     int status = 0;
     try {
@@ -114,10 +181,24 @@ int main(int argc, char ** argv)
         auto recorder = std::make_shared<rosbag2_transport::Recorder>(
             writer, storage_options, record_options, "rosbag2_recorder", rclcpp::NodeOptions());
         recorder->record();
+        // About once a second: which topic lost samples, and whether at a
+        // publisher match (transport_loss.hpp).
+        TransportLossTracker losses;
+        auto loss_timer = recorder->create_wall_timer(
+            std::chrono::seconds(1), [&recorder, &losses]() { ObserveTransportLosses(*recorder, losses); });
         executor->add_node(recorder);
         executor->spin();
 
+        loss_timer->cancel();
+        ObserveTransportLosses(*recorder, losses);
         recorder->stop();
+        for (const auto & line : TransportLossReport(losses.Losses())) {
+            if (line.level == LossLogLevel::kWarn) {
+                RCLCPP_WARN(recorder->get_logger(), "%s", line.text.c_str());
+            } else {
+                RCLCPP_INFO(recorder->get_logger(), "%s", line.text.c_str());
+            }
+        }
         executor->remove_node(recorder);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "flight_recorder: %s\n", error.what());
