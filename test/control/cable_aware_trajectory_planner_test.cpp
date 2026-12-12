@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <random>
+
+#include <eigen3/Eigen/Core>
 
 #define private public
 #include <iii_drone_core/control/cable_aware_trajectory_planner.hpp>
@@ -382,6 +387,156 @@ TEST(CableAwareTrajectoryPlannerTest, AGoalWhoseCellIsInsideTheClearanceGoesToTh
     for (std::size_t i = 1; i < path.size(); ++i) {
       EXPECT_TRUE(planner.segmentIsSafe(path[i - 1], path[i], powerline)) << "segment " << i;
     }
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+namespace {
+
+// The planner's parameters in the SIM and HIL parameter set (2026-12-12).
+std::shared_ptr<iii_drone::configuration::Configuration> MakeStagingPlannerConfiguration(
+  double clearance_m = 2.0)
+{
+  const std::vector<std::pair<std::string, double>> values{
+    {"/control/trajectory_generator/cable_aware_clearance_m", clearance_m},
+    {"/control/trajectory_generator/cable_aware_grid_resolution_m", 0.5},
+    {"/control/trajectory_generator/cable_aware_grid_margin_m", 3.0},
+    {"/control/trajectory_interpolator/interpolation_avg_velocity_m_s", 0.45},
+    {"/control/trajectory_interpolator/interpolation_max_velocity_m_s", 0.45},
+    {"/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", 1.0},
+    {"/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", 0.8},
+    {"/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", 0.5},
+    {"/control/dt", 0.2},
+  };
+  std::vector<iii_drone::configuration::configuration_entry_t> entries;
+  for (const auto & [name, value] : values) {
+    (void) value;
+    entries.push_back({name, rclcpp::ParameterType::PARAMETER_DOUBLE});
+  }
+  return std::make_shared<iii_drone::configuration::Configuration>(
+    "cable-aware-staging-test", entries,
+    [values](const std::string & name) {
+      for (const auto & [key, value] : values) {
+        if (key == name) return rclcpp::Parameter(name, value);
+      }
+      return rclcpp::Parameter(name, 0.0);
+    });
+}
+
+// An independent check of a trajectory against the clearance: the exact
+// closest approach of every straight piece between consecutive references
+// to every conductor line (double precision, no sampling). A conductor the
+// start lies inside the clearance of may be approached no closer than the
+// start less the planner's 0.05 m escape allowance.
+struct IndependentClearance {
+  double worst_shortfall_m = 0.0;
+  std::string where;
+};
+
+IndependentClearance IndependentlyMeasure(
+  const iii_drone::control::ReferenceTrajectory & trajectory,
+  const iii_drone::adapters::PowerlineAdapter & powerline,
+  double clearance_m)
+{
+  Eigen::Vector3d direction = powerline.projection_plane().normal.cast<double>();
+  direction.z() = 0.0;
+  direction.normalize();
+  const auto perpendicular = [&](const Eigen::Vector3d & v) {
+    return Eigen::Vector3d(v - v.dot(direction) * direction);
+  };
+  const auto & references = trajectory.references();
+  const Eigen::Vector3d start = references.front().position().cast<double>();
+  IndependentClearance result;
+  for (const auto & line : powerline.single_line_adapters()) {
+    const Eigen::Vector3d p = line.position().cast<double>();
+    const double start_distance = perpendicular(start - p).norm();
+    const double required = start_distance < clearance_m
+      ? std::min(clearance_m, start_distance - 0.05) : clearance_m;
+    for (std::size_t i = 1; i < references.size(); ++i) {
+      const Eigen::Vector3d a = references[i - 1].position().cast<double>();
+      const Eigen::Vector3d b = references[i].position().cast<double>();
+      const Eigen::Vector3d u = perpendicular(b - a);
+      const Eigen::Vector3d w = perpendicular(a - p);
+      const double uu = u.dot(u);
+      const double s = uu > 1.0e-18 ? std::clamp(-u.dot(w) / uu, 0.0, 1.0) : 0.0;
+      const double distance = (w + s * u).norm();
+      if (required - distance > result.worst_shortfall_m) {
+        result.worst_shortfall_m = required - distance;
+        result.where = "segment " + std::to_string(i - 1) + "-" + std::to_string(i) +
+          " is " + std::to_string(distance) + " m from line " + std::to_string(line.id()) +
+          " (required " + std::to_string(required) + " m)";
+      }
+    }
+  }
+  return result;
+}
+
+// The stored overview of the SIM flight 2026-12-12_12-43-20Z (int2),
+// recorded on /mission/powerline_overview_provider/stored_powerline_points
+// and stored_powerline_pose: four conductors along yaw 1.3344 rad. Line 3
+// is the one the failure named (2.55 m from the start).
+iii_drone::adapters::PowerlineAdapter MakeRecordedSimOverview()
+{
+  const rclcpp::Time stamp(0, 0, RCL_ROS_TIME);
+  const auto identity = iii_drone::math::eulToQuat(iii_drone::types::euler_angles_t(0.0F, 0.0F, 0.0F));
+  const std::vector<std::pair<int, iii_drone::types::point_t>> positions{
+    {1, iii_drone::types::point_t(-0.038484811782836914F, -1.6553815603256226F, 9.152530670166016F)},
+    {2, iii_drone::types::point_t(-1.609837532043457F, -1.2768751382827759F, 6.154105186462402F)},
+    {3, iii_drone::types::point_t(1.454100251197815F, -2.0148942470550537F, 4.247544288635254F)},
+    {4, iii_drone::types::point_t(-1.608066439628601F, -1.2772961854934692F, 2.3626317977905273F)},
+  };
+  std::vector<iii_drone::adapters::SingleLineAdapter> lines;
+  for (const auto & [id, position] : positions) {
+    lines.emplace_back(stamp, "world", id, position, position, identity, true);
+  }
+  const double yaw = 1.3344137604378503;
+  return iii_drone::adapters::PowerlineAdapter(
+    stamp, lines,
+    iii_drone::types::createPlane(
+      iii_drone::types::point_t(-0.9565141201019287F, -1.434240698814392F, 0.6065301895141602F),
+      iii_drone::types::vector_t(
+        static_cast<float>(std::cos(yaw)), static_cast<float>(std::sin(yaw)), 0.0F)));
+}
+
+}  // namespace
+
+// SIM int2 2026-12-12_12-43-20Z (N78): the cable-aware staging fly-to
+// (custom_operation.cable_aware_fly_to_position, the deploy workflow's) from
+// the inspection take-off point to the staging target failed at once:
+// "generated trajectory violates cable clearance: reference 21 of 77 at
+// [1.32, -1.15, 2.28] is 2.00 m from line 3 (clearance 2.00 m)". The
+// planner checked its A* edges at samples 0.25 m apart; between two samples
+// an edge passed a hair closer to line 3 than the clearance, and the
+// trajectory's references, at other places along that edge, found it.
+TEST(CableAwareTrajectoryPlannerTest, RecordedSimStagingFromTheTakeOffPointPlansWithinItsOwnClearance)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_recorded_staging_test");
+    iii_drone::control::CableAwareTrajectoryPlanner planner(MakeStagingPlannerConfiguration(), node.get());
+    const auto powerline = MakeRecordedSimOverview();
+    // The vehicle's position and velocity when the plan was requested (the
+    // hold reference on /control/maneuver_controller/reference, 12:44:16.31Z)
+    // and the dispatched target (custom_operation log).
+    const iii_drone::control::State start_state(
+      iii_drone::types::point_t(0.04657730832695961F, 0.011362613178789616F, 2.484280586242676F),
+      iii_drone::types::vector_t(0.006242527160793543F, -0.0061272080056369305F, 0.001519756973721087F),
+      -1.5711642503738403,
+      iii_drone::types::vector_t::Zero(),
+      rclcpp::Time(100, 0, RCL_ROS_TIME));
+    const iii_drone::control::Reference goal_reference(
+      iii_drone::types::point_t(4.875321622013821F, -4.387724253834537F, 1.6959560140367096F),
+      -0.45517035433843755);
+
+    iii_drone::control::ReferenceTrajectory trajectory;
+    try {
+      trajectory = planner.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true);
+    } catch (const std::exception & error) {
+      FAIL() << error.what();
+    }
+    const auto measured = IndependentlyMeasure(planner.active_trajectory_, powerline, 2.0);
+    EXPECT_LE(measured.worst_shortfall_m, 1.0e-6) << measured.where;
   }
   if (initialized_here) rclcpp::shutdown();
 }
