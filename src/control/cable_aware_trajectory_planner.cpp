@@ -557,8 +557,9 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
     }
 
     if (section_search_enabled_ && t_planning_parameters && t_planning_parameters->plane_direction) {
-        if (auto section = planSectionPath(start, goal, powerline, bounds_min.z(), margin,
-                max_expansions, start_requires_terminal_exception)) {
+        // iii-parameter-snapshot: /control/trajectory_generator/cable_aware_* this search's grid, margin and budget, read at the start of each plan
+        if (auto section = planSectionPath(start, goal, powerline, bounds_min.z(), margin, max_expansions,
+                start_requires_terminal_exception)) {
             return *section;
         }
     }

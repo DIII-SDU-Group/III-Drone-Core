@@ -331,8 +331,10 @@ TEST(CableAwarePlanningStart, ASlowPlanStartsOnceAndContinuesTheHold) {
 // refuses it at the limit.
 TEST(CableAwarePlanningStart, APlanBeyondTheTimeLimitFailsWithItsDuration) {
     RclcppContext context;
-    // The planner itself enforces a 1 ms limit; its search needs more.
-    SlowCableAwareGenerator generator(0.0, 0.001);
+    // The planner itself enforces a 1 us limit: any plan exceeds it (a 1 ms
+    // limit was not enough once the cross-section search planned this goal
+    // in about 1 ms).
+    SlowCableAwareGenerator generator(0.0, 1.0e-6);
     PlanningStartFixture fixture(0.5);
     fixture.start(Reference(kSeriesTarget, -1.66));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
