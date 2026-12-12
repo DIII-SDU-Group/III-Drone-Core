@@ -2157,6 +2157,16 @@ bool ManeuverReferenceClient::CancelManeuverGoalHandoff(const std::string & requ
             reference_mode_.Store(reference_mode_t::MANEUVER);
             return true;
         }
+        if (!handoff.goal_accepted && !isManeuverMode()) {
+            // A goal refused at admission (e.g. by the straight-path conductor
+            // guard) that never took control: there is nothing to stop, and
+            // the client keeps its hover reference. Not a fault to warn about.
+            RCLCPP_DEBUG(logger_,
+                "ManeuverReferenceClient::CancelManeuverGoalHandoff(): request %s was never accepted "
+                "and no maneuver mode is active; nothing to stop.",
+                handoff.request_identity.c_str());
+            return true;
+        }
     }
 
     // An ordinary successor, a delayed-stop predecessor, or any successor

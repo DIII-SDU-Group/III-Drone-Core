@@ -11237,6 +11237,24 @@ TEST(ManeuverReferenceClientTransaction, ADegradedTerminalDuringAManeuverHoldsIt
     EXPECT_NEAR(stopped.position()(0), kRestX, 1.0e-5);
 }
 
+// N74 SIM (2026-12-12): a Custom Operation goal refused at admission (the
+// straight-path conductor guard) never took control, yet its cleanup stopped
+// the client and logged "StopManeuver(): Cannot stop maneuver while a maneuver
+// mode is not active" (WARN) on every refusal. Nothing is stopped now.
+TEST(ManeuverReferenceClientTransaction, CancellingAGoalRefusedAtAdmissionStopsNothing) {
+    RclcppContext context;
+    ClientFixture fixture("refused_goal_cancel");
+    const auto mode_before = fixture.client.reference_mode_.Load();
+    ASSERT_FALSE(fixture.client.isManeuverMode(mode_before));
+    ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestA));
+    const auto stops_before = fixture.client.stop_maneuver_timer_generation_;
+    EXPECT_TRUE(fixture.client.CancelManeuverGoalHandoff(kRequestA));
+    EXPECT_EQ(fixture.client.stop_maneuver_timer_generation_, stops_before) << "no StopManeuver()";
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), mode_before);
+    EXPECT_FALSE(fixture.client.pending_goal_handoff_);
+    EXPECT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+}
+
 // Soak-2 S007 (2026-12-12, flight 2026-12-12_08-40-45Z): FlyToPosition's
 // terminal hold failed and Core failed the action at its committed rest. The
 // Custom Operation's stop (on the failure result) reached the client before
