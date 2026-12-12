@@ -157,6 +157,8 @@ struct PlanningParameters {
     std::optional<std::chrono::steady_clock::time_point> deadline;
     double time_limit_s = 0.0;
     std::chrono::steady_clock::time_point started{};
+    // The clock of the planner's time limit (empty: steady_clock).
+    const std::function<std::chrono::steady_clock::time_point()> * clock = nullptr;
 };
 thread_local const PlanningParameters * t_planning_parameters = nullptr;
 
@@ -262,15 +264,23 @@ double planningTimeLimit(const Configuration::SharedPtr & configuration) {
     return getDouble(configuration, "/control/trajectory_generator/cable_aware_planning_time_limit_s", 0.0);
 }
 
+std::chrono::steady_clock::time_point planningNow(
+    const std::function<std::chrono::steady_clock::time_point()> * clock
+) {
+    return clock && *clock ? (*clock)() : std::chrono::steady_clock::now();
+}
+
 PlanningParameters makePlanningParameters(
     const Configuration::SharedPtr & configuration,
     const PowerlineAdapter & powerline,
-    double clearance_m
+    double clearance_m,
+    const std::function<std::chrono::steady_clock::time_point()> * clock,
+    std::chrono::steady_clock::time_point started
 ) {
     PlanningParameters parameters{
         clearance_m, gridResolution(configuration),
         cable_clearance::HorizontalUnitDirection(powerline.projection_plane().normal),
-        std::nullopt, planningTimeLimit(configuration), std::chrono::steady_clock::now()};
+        std::nullopt, planningTimeLimit(configuration), started, clock};
     if (parameters.time_limit_s > 0.0) {
         parameters.deadline = parameters.started + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(parameters.time_limit_s));
@@ -280,15 +290,18 @@ PlanningParameters makePlanningParameters(
 
 // Throws once the active plan has used up its time limit: a plan that
 // cannot finish in time fails clearly with its duration instead of holding
-// the vehicle indefinitely.
+// the vehicle indefinitely. Checked inside every search (every 256
+// expansions), at each stage boundary (after each search, the lift, the
+// detours, trajectory generation and validation) and at the end of the plan,
+// so a plan that exceeded its limit never succeeds.
 void enforcePlanningDeadline(const char * phase) {
     if (!t_planning_parameters || !t_planning_parameters->deadline) return;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = planningNow(t_planning_parameters->clock);
     if (now < *t_planning_parameters->deadline) return;
-    char buffer[300];
+    char buffer[320];
     std::snprintf(buffer, sizeof(buffer),
-        "CableAwareTrajectoryPlanner: planning exceeded its %.1f s time limit "
-        "(/control/trajectory_generator/cable_aware_planning_time_limit_s) after %.2f s, during %s",
+        "CableAwareTrajectoryPlanner: planning exceeded its %g s time limit "
+        "(/control/trajectory_generator/cable_aware_planning_time_limit_s) after %.3f s, during %s",
         t_planning_parameters->time_limit_s,
         std::chrono::duration<double>(now - t_planning_parameters->started).count(), phase);
     throw std::runtime_error(buffer);
@@ -313,12 +326,13 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
 ) {
     if (NeedsPlan(goal_reference, reset)) {
         const double cpu_started = threadCpuSeconds();
-        const auto plan_started = std::chrono::steady_clock::now();
+        const PlanningClock * clock = planning_clock_ ? &planning_clock_ : nullptr;
+        const auto plan_started = planningNow(clock);
         // One plan reads its parameters once (clearance, grid, time limit)
         // and the conductors' direction once, for the search and the
         // validation of its trajectory alike.
         const PlanningParameters planning_parameters =
-            makePlanningParameters(configuration_, powerline, clearance());
+            makePlanningParameters(configuration_, powerline, clearance(), clock, plan_started);
         const PlanningParameterScope planning_scope(planning_parameters);
         summary_ = CableAwarePlanSummary{};
         summary_.planned = true;
@@ -328,8 +342,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
         summary_.time_limit_s = std::max(0.0, planning_parameters.time_limit_s);
         const auto finishSummary = [&](bool succeeded) {
             summary_.succeeded = succeeded;
-            summary_.wall_s = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - plan_started).count();
+            summary_.wall_s = std::chrono::duration<double>(planningNow(clock) - plan_started).count();
             summary_.cpu_s = std::max(0.0, threadCpuSeconds() - cpu_started);
         };
         try {
@@ -392,6 +405,8 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
             summary_.trajectory_kind = trajectory_kind_;
             summary_.references = active_trajectory_.references().size();
             summary_.trajectory_duration_s = duration_s_;
+            // A plan that finished past its limit fails too.
+            enforcePlanningDeadline("the end of planning");
         } catch (const std::exception & error) {
             // A failed plan leaves no active trajectory: the next request
             // plans again instead of streaming a stale one.
@@ -431,7 +446,8 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
     std::optional<PlanningParameters> own_parameters;
     std::optional<PlanningParameterScope> own_scope;
     if (!t_planning_parameters) {
-        own_parameters.emplace(makePlanningParameters(configuration_, powerline, clearance()));
+        const PlanningClock * clock = planning_clock_ ? &planning_clock_ : nullptr;
+        own_parameters.emplace(makePlanningParameters(configuration_, powerline, clearance(), clock, planningNow(clock)));
         own_scope.emplace(*own_parameters);
     }
     path_description_ = "no path";
@@ -741,6 +757,7 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
     }
     summary_.expansions = expansions;
     summary_.cells_checked = cells_checked;
+    enforcePlanningDeadline("the A* search");
 
     if (searched_path) {
         const std::vector<point_t> & path = *searched_path;
@@ -1047,6 +1064,7 @@ std::optional<std::vector<point_t>> CableAwareTrajectoryPlanner::planSectionPath
     summary_.grid_x = nc;
     summary_.grid_y = 1;
     summary_.grid_z = nz;
+    enforcePlanningDeadline("the cross-section A* search");
     if (!found) return std::nullopt;
 
     // The section path: the start, the grid nodes (a straight run of equal
@@ -1113,6 +1131,7 @@ std::optional<std::vector<point_t>> CableAwareTrajectoryPlanner::planSectionPath
             return std::nullopt;
         }
     }
+    enforcePlanningDeadline("the cross-section path's lift and check");
     path_description_ = std::to_string(path.size()) + "-waypoint cross-section A* path (" +
         std::to_string(expansions) + " expansions)";
     summary_.path_kind = "section A*";
