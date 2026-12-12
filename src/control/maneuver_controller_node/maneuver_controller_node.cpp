@@ -32,6 +32,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
 
     configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_window_size", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_update_period_ms", int_t);
+    configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_max_rise_m", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/landed_altitude_threshold", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/on_cable_max_euc_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/combined_drone_awareness_pub_period_ms", int_t);
@@ -154,6 +155,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.CreateConfiguration("combined_drone_awareness_handler", {
         ConfigurationEntry("/control/maneuver_controller/ground_estimate_window_size", int_t),
         ConfigurationEntry("/control/maneuver_controller/ground_estimate_update_period_ms", int_t),
+        ConfigurationEntry("/control/maneuver_controller/ground_estimate_max_rise_m", double_t),
         ConfigurationEntry("/control/maneuver_controller/landed_altitude_threshold", double_t),
         ConfigurationEntry("/control/maneuver_controller/on_cable_max_euc_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_reached_position_euclidean_distance_threshold", double_t),

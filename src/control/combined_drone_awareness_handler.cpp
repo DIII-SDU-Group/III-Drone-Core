@@ -1786,6 +1786,7 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
         // with the estimate however briefly the vehicle was armed.
         ground_altitude_update_timer_->cancel();
         std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
+        // iii-parameter-snapshot: /control/maneuver_controller/ground_estimate_max_rise_m read at every sample above; the estimator keeps only this sample's outcome
         ground_estimator_.Observe(observation, config);
         return;
     }
