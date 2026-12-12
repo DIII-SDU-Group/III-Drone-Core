@@ -137,9 +137,11 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     // The mission executor's reference continuity envelope and setpoint
     // period: the cable push ramps are sized to stay inside it
     // (ReferenceContinuityRamp).
-    for (const char * name : iii_drone::control::maneuver::ReferenceContinuityRamp::kParameters) {
-        configurator.DeclareParameter(name, double_t);
-    }
+    // ReferenceContinuityRamp::kParameters, as literals (the schema
+    // consistency scan resolves literals; a configuration test checks the
+    // cable push views against that list).
+    configurator.DeclareParameter("/mission/reference_continuity_acceleration_tolerance_m_s2", double_t);
+    configurator.DeclareParameter("/control/dt", double_t);
     configurator.DeclareParameter("/tf/cable_gripper_frame_id", string_t);
     configurator.DeclareParameter("/tf/drone_frame_id", string_t);
     configurator.DeclareParameter("/tf/world_frame_id", string_t);

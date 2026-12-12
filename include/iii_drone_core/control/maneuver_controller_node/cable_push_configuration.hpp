@@ -21,10 +21,19 @@ namespace iii_drone::control::maneuver_controller_node::detail {
 inline std::vector<iii_drone::configuration::configuration_entry_t> WithReferenceContinuityRamp(
     std::vector<iii_drone::configuration::configuration_entry_t> entries)
 {
-    for (const char * name : iii_drone::control::maneuver::ReferenceContinuityRamp::kParameters) {
+    // Literal names (ReferenceContinuityRamp::kParameters; the schema
+    // consistency scan resolves literals, and a configuration test checks the
+    // two lists agree).
+    using iii_drone::configuration::configuration_entry_t;
+    const auto double_t = rclcpp::ParameterType::PARAMETER_DOUBLE;
+    for (auto & entry : std::vector<configuration_entry_t>{
+             configuration_entry_t("/mission/reference_continuity_acceleration_tolerance_m_s2", double_t),
+             configuration_entry_t("/control/maneuver_controller/controlled_cancel_max_jerk_m_s3", double_t),
+             configuration_entry_t("/control/trajectory_interpolator/interpolation_max_jerk_m_s3", double_t),
+             configuration_entry_t("/control/dt", double_t)}) {
         const bool present = std::any_of(entries.begin(), entries.end(),
-            [name](const auto & entry) { return entry.full_name == name; });
-        if (!present) entries.emplace_back(name, rclcpp::ParameterType::PARAMETER_DOUBLE);
+            [&entry](const auto & existing) { return existing.full_name == entry.full_name; });
+        if (!present) entries.push_back(std::move(entry));
     }
     return entries;
 }
