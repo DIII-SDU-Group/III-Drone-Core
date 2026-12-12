@@ -276,6 +276,13 @@ namespace maneuver {
 
     protected:
         /**
+         * Publishes that the goal with request_identity was refused or
+         * failed, and why (the operator's client shows the reason with the
+         * failed result).
+         */
+        void publishGoalRejection(const std::string & request_identity, const std::string & reason) const;
+
+        /**
          * @brief Fresh PX4-native navigation without PX4 failsafe: an operator
          * (or test driver) ended external control. Used only to classify logs
          * of maneuvers that are already running; always false while a goal is
@@ -596,9 +603,6 @@ namespace maneuver {
 
         /** Refused goals and their reasons, on kGoalRejectionTopic. */
         rclcpp::Publisher<iii_drone_interfaces::msg::ManeuverGoalRejection>::SharedPtr goal_rejection_publisher_;
-
-        /** Publishes that the goal with request_identity was refused, and why. */
-        void publishGoalRejection(const std::string & request_identity, const std::string & reason) const;
 
         /**
          * @brief Function pointer for updating an already registered maneuver (with goal handle).

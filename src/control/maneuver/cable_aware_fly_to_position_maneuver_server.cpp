@@ -5,8 +5,10 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <future>
 #include <limits>
+#include <string>
 
 using namespace iii_drone::control::maneuver;
 using namespace iii_drone::control;
@@ -34,6 +36,16 @@ double getDoubleParameter(
     }
     return fallback;
 }
+
+// A plan that delays the goal's start by more than this is logged at WARN
+// (on the Pi the recorded worst case takes well under 0.1 s).
+constexpr double kSlowPlanningWarnS = 1.0;
+// The trajectory generator enforces the planning time limit itself and
+// answers with a failure; this much longer without any answer means the
+// request or its response was lost.
+constexpr double kPlanningResponseAllowanceS = 2.0;
+constexpr char kPlanningTimeLimitParameter[] =
+    "/control/trajectory_generator/cable_aware_planning_time_limit_s";
 
 bool isFlightCapableForPositionFlight(const CombinedDroneAwarenessAdapter & awareness) {
     return awareness.in_flight() || (
@@ -189,6 +201,11 @@ void CableAwareFlyToPositionManeuverServer::startExecution(Maneuver & maneuver) 
     waiting_for_initial_plan_ = false;
     has_failed_ = false;
     {
+        std::lock_guard<std::mutex> lock(planning_mutex_);
+        planning_anchor_.reset();
+        plans_requested_ = 0;
+    }
+    {
         std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
         terminal_hold_.reset();
         execution_powerline_ = storedPowerlineOverview();
@@ -200,9 +217,50 @@ void CableAwareFlyToPositionManeuverServer::startExecution(Maneuver & maneuver) 
     cda_handler->ClearTarget();
 }
 
-Reference CableAwareFlyToPositionManeuverServer::planningHoldReference(const State & state) const {
-    std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
-    return terminal_seed_ ? terminal_seed_->CopyWithNewStamp(node()->now()) : Reference(state);
+Reference CableAwareFlyToPositionManeuverServer::planningAnchor(const State & state) const {
+    {
+        std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
+        if (terminal_seed_) return terminal_seed_->CopyWithNewStamp(node()->now());
+    }
+    // Hold where the vehicle is, at rest. Until 2026-12-12 the hold followed
+    // the measured state (position and velocity) at every update, so the
+    // vehicle drifted freely while it planned (0.1 m/s in SIM, the wind's
+    // speed in the field), and the plan, computed from where planning began,
+    // started up to 0.74 m away: the consumer rejected the jump and the goal
+    // was planned again after a bounded stop (N79 SIM: one goal planned four
+    // times, 6.2 to 7.4 s each).
+    return Reference(state.position(), state.yaw(), vector_t::Zero(), 0.0,
+        vector_t::Zero(), 0.0, node()->now());
+}
+
+Reference CableAwareFlyToPositionManeuverServer::planningHoldReference() const {
+    std::lock_guard<std::mutex> lock(planning_mutex_);
+    return planning_anchor_ ? planning_anchor_->CopyWithNewStamp(node()->now())
+        : Reference(awareness_handler()->GetState());
+}
+
+State CableAwareFlyToPositionManeuverServer::planningStartState(
+    const Reference & anchor,
+    const State & state
+) const {
+    const vector_t velocity = anchor.velocity().allFinite() ? anchor.velocity() : vector_t::Zero();
+    return State(anchor.position(), velocity, anchor.yaw(), vector_t::Zero(), state.stamp());
+}
+
+std::optional<double> CableAwareFlyToPositionManeuverServer::planningAltitudeFloor() const {
+    const std::string name = "/control/maneuver_controller/minimum_target_altitude";
+    if (!configuration_->HasParameter(name)) return std::nullopt;
+    return awareness_handler()->ground_altitude_estimate() +
+        configuration_->GetParameter(name).as_double();
+}
+
+double CableAwareFlyToPositionManeuverServer::planningTimeLimit() const {
+    return getDoubleParameter(configuration_, kPlanningTimeLimitParameter, 0.0);
+}
+
+double CableAwareFlyToPositionManeuverServer::planningElapsed() const {
+    std::lock_guard<std::mutex> lock(planning_mutex_);
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - planning_started_).count();
 }
 
 bool CableAwareFlyToPositionManeuverServer::canCancel() {
@@ -253,13 +311,28 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
             }
         }
         if (first_iteration_) {
-            trajectory_generator_client_->Reset(state);
+            // Planning is part of the goal's start-up: the vehicle holds the
+            // anchor, the plan starts at the anchor, and the stream begins
+            // when the plan arrives, continuous with the hold however long
+            // the plan took (bounded by the planning time limit).
+            const Reference anchor = planningAnchor(state);
+            const State plan_start = planningStartState(anchor, state);
+            const std::optional<double> altitude_floor = planningAltitudeFloor();
+            int plan_number = 0;
+            {
+                std::lock_guard<std::mutex> lock(planning_mutex_);
+                planning_anchor_ = anchor;
+                planning_started_ = std::chrono::steady_clock::now();
+                plan_number = ++plans_requested_;
+            }
+            trajectory_generator_client_->Reset(plan_start);
             trajectory_generator_client_->ComputeReferenceTrajectoryAsync(
-                state,
+                plan_start,
                 target_reference_,
                 true,
                 true,
-                trajectory_mode_t::cable_aware
+                trajectory_mode_t::cable_aware,
+                altitude_floor
             );
             first_iteration_ = false;
             waiting_for_initial_plan_ = true;
@@ -268,37 +341,74 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
                 seeded = terminal_seed_.has_value();
             }
-            RCLCPP_INFO(  // log: once-per-goal (first iteration)
+            char floor_text[48] = "the lower terminal";
+            if (altitude_floor) std::snprintf(floor_text, sizeof(floor_text), "z %.2f m", *altitude_floor);
+            RCLCPP_INFO(  // log: once-per-goal (first iteration; again only after a rebase)
                 node()->get_logger(),
-                "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request; holding %s until trajectory is available.",
-                seeded ? "the predecessor's terminal rest command" : "current position"
+                "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request %d for request %s; holding %s at [%.3f, %.3f, %.3f] (yaw %.3f) until the trajectory is available; the plan starts there (altitude floor %s, planning time limit %.1f s).",
+                plan_number,
+                current_maneuver().Load().requestIdentity().c_str(),
+                seeded ? "the predecessor's terminal rest command" : "the measured position at rest",
+                anchor.position().x(), anchor.position().y(), anchor.position().z(), anchor.yaw(),
+                floor_text,
+                planningTimeLimit()
             );
-            return planningHoldReference(state);
+            return planningHoldReference();
         }
 
         if (waiting_for_initial_plan_) {
             if (!trajectory_generator_client_->done()) {
+                const double limit_s = planningTimeLimit();
+                const double elapsed_s = planningElapsed();
+                if (limit_s > 0.0 && elapsed_s > limit_s + kPlanningResponseAllowanceS) {
+                    char buffer[400];
+                    std::snprintf(buffer, sizeof(buffer),
+                        "the initial cable-aware trajectory did not arrive within %.1f s (the %.1f s "
+                        "planning time limit, %s, plus %.1f s for the request); the trajectory "
+                        "generator did not answer",
+                        elapsed_s, limit_s, kPlanningTimeLimitParameter, kPlanningResponseAllowanceS);
+                    publishGoalRejection(current_maneuver().Load().requestIdentity(), buffer);
+                    throw std::runtime_error(buffer);
+                }
                 RCLCPP_DEBUG(
                     node()->get_logger(),
                     "CableAwareFlyToPositionManeuverServer::computeReference(): Waiting for initial cable-aware trajectory; holding."
                 );
-                return planningHoldReference(state);
+                return planningHoldReference();
             }
+            const double elapsed_s = planningElapsed();
             if (!trajectory_generator_client_->lastRequestSucceeded()) {
-                throw std::runtime_error(
-                    "Initial cable-aware trajectory generation failed: "
-                    + trajectory_generator_client_->lastErrorMessage()
-                );
+                char buffer[120];
+                std::snprintf(buffer, sizeof(buffer),
+                    "initial cable-aware trajectory generation failed after %.2f s: ", elapsed_s);
+                const std::string reason = buffer + trajectory_generator_client_->lastErrorMessage();
+                publishGoalRejection(current_maneuver().Load().requestIdentity(), reason);
+                throw std::runtime_error(reason);
             }
             waiting_for_initial_plan_ = false;
             {
                 std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
                 terminal_seed_.reset();
             }
-            RCLCPP_INFO(  // log: edge waiting_for_initial_plan_
-                node()->get_logger(),
-                "CableAwareFlyToPositionManeuverServer::computeReference(): Initial cable-aware trajectory ready; streaming planned references."
-            );
+            int plan_number = 0;
+            {
+                std::lock_guard<std::mutex> lock(planning_mutex_);
+                plan_number = plans_requested_;
+            }
+            const std::string summary = trajectory_generator_client_->lastPlanSummary();
+            if (elapsed_s > kSlowPlanningWarnS) {
+                RCLCPP_WARN(  // log: edge waiting_for_initial_plan_ (once per plan)
+                    node()->get_logger(),
+                    "CableAwareFlyToPositionManeuverServer::computeReference(): Initial cable-aware trajectory %d for request %s ready after %.3f s, slower than %.1f s (the vehicle held its anchor meanwhile); streaming planned references. Plan: %s",
+                    plan_number, current_maneuver().Load().requestIdentity().c_str(), elapsed_s,
+                    kSlowPlanningWarnS, summary.empty() ? "no summary" : summary.c_str());
+            } else {
+                RCLCPP_INFO(  // log: edge waiting_for_initial_plan_ (once per plan)
+                    node()->get_logger(),
+                    "CableAwareFlyToPositionManeuverServer::computeReference(): Initial cable-aware trajectory %d for request %s ready after %.3f s; streaming planned references. Plan: %s",
+                    plan_number, current_maneuver().Load().requestIdentity().c_str(), elapsed_s,
+                    summary.empty() ? "no summary" : summary.c_str());
+            }
         } else if (trajectory_generator_client_->done() && !trajectory_generator_client_->lastRequestSucceeded()) {
             throw std::runtime_error(
                 "Cable-aware trajectory update failed: "

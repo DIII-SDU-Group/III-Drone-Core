@@ -10,6 +10,7 @@
 #include <memory>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 
 /*****************************************************************************/
@@ -143,7 +144,8 @@ namespace control {
             const iii_drone::control::Reference & reference,
             bool set_reference,
             bool reset,
-            trajectory_mode_t trajectory_mode
+            trajectory_mode_t trajectory_mode,
+            std::optional<double> altitude_floor_m = std::nullopt
         );
 
         void ComputeReferenceTrajectoryAsync(
@@ -221,6 +223,12 @@ namespace control {
         std::string lastErrorMessage() const;
 
         /**
+         * @brief The plan summary of the last completed request that planned
+         * (cable-aware planning), empty after a reset until one completes.
+         */
+        std::string lastPlanSummary() const;
+
+        /**
          * @brief Shared pointer type.
          */
         typedef std::shared_ptr<TrajectoryGeneratorClient> SharedPtr;
@@ -280,6 +288,7 @@ namespace control {
 
         iii_drone::utils::Atomic<bool> last_request_success_{true};
         iii_drone::utils::Atomic<std::string> last_error_message_;
+        iii_drone::utils::Atomic<std::string> last_plan_summary_;
 
         /**
          * @brief Service future

@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <future>
+#include <optional>
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
 
 using namespace iii_drone::control::trajectory_generator_node;
@@ -28,6 +29,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_grid_margin_m", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_clearance_m", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_max_astar_expansions", int_t);
+    configurator.DeclareParameter("/control/trajectory_generator/cable_aware_planning_time_limit_s", double_t);
     configurator.DeclareParameter("/tf/world_frame_id", string_t);
 
     iii_drone::control::trajectory_generator_node::detail::ConfigureTrajectoryInterpolator(
@@ -39,6 +41,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/trajectory_generator/cable_aware_grid_margin_m", double_t),
         ConfigurationEntry("/control/trajectory_generator/cable_aware_clearance_m", double_t),
         ConfigurationEntry("/control/trajectory_generator/cable_aware_max_astar_expansions", int_t),
+        ConfigurationEntry("/control/trajectory_generator/cable_aware_planning_time_limit_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_velocity_m_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_avg_yaw_rate_rad_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t),
@@ -211,6 +214,9 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
         powerline_overview_client_cb_group_
     );
 
+    compute_reference_trajectory_cb_group_ = this->create_callback_group(
+        rclcpp::CallbackGroupType::Reentrant
+    );
     compute_reference_trajectory_service_ = this->create_service<iii_drone_interfaces::srv::ComputeReferenceTrajectory>(
         "compute_reference_trajectory",
         std::bind(
@@ -218,7 +224,9 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
             this, 
             std::placeholders::_1, 
             std::placeholders::_2
-        )
+        ),
+        rclcpp::ServicesQoS(),
+        compute_reference_trajectory_cb_group_
     );
 
     return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS;
@@ -323,55 +331,68 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     uint64_t nanoseconds;
     std::string type;
     
+    // The planners outlive a deactivation that runs while this request does.
+    const auto cable_aware_planner = cable_aware_trajectory_planner_;
+    const auto trajectory_interpolator = trajectory_interpolator_;
+    std::string plan_summary;
     try {
+    if (!cable_aware_planner || !trajectory_interpolator) {
+        throw std::runtime_error("TrajectoryGeneratorNode: the trajectory generator is not active.");
+    }
     if ((trajectory_mode_t)request->trajectory_mode.mode == trajectory_mode_t::cable_aware) {
-
         type = "CableAwareAStarLLS";
-
         RCLCPP_DEBUG(
             this->get_logger(),
             "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): Using cable-aware A* + LLS smoothing."
         );
-
+        std::lock_guard<std::mutex> planner_lock(cable_aware_planner_mutex_);
         auto start = std::chrono::high_resolution_clock::now();
-
-        iii_drone::adapters::PowerlineAdapter powerline = getStoredPowerlineOverview();
-
-        ref_traj = cable_aware_trajectory_planner_->ComputeReferenceTrajectory(
-            state_adapter.state(),
-            reference_adapter.reference(),
-            powerline,
-            request->reset
-        );
-
+        const std::optional<double> altitude_floor_m = request->has_altitude_floor
+            ? std::optional<double>(request->altitude_floor_m) : std::nullopt;
+        // Only a new plan needs the stored overview; a request that samples
+        // the active trajectory (20 Hz while the maneuver streams) does not
+        // fetch it again.
+        const bool plans = cable_aware_planner->NeedsPlan(reference_adapter.reference(), request->reset);
+        try {
+            const iii_drone::adapters::PowerlineAdapter powerline = plans
+                ? getStoredPowerlineOverview() : iii_drone::adapters::PowerlineAdapter();
+            ref_traj = cable_aware_planner->ComputeReferenceTrajectory(
+                state_adapter.state(),
+                reference_adapter.reference(),
+                powerline,
+                request->reset,
+                altitude_floor_m
+            );
+        } catch (...) {
+            if (plans && cable_aware_planner->LastPlanSummary().planned) {
+                plan_summary = cable_aware_planner->LastPlanSummary().Describe();
+            }
+            throw;
+        }
+        if (plans) plan_summary = cable_aware_planner->LastPlanSummary().Describe();
         auto end = std::chrono::high_resolution_clock::now();
-
         nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-
     } else {
-
         type = "Interpolation";
-
         RCLCPP_DEBUG(
             this->get_logger(), 
             "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): Using interpolation."
         );
-
+        std::lock_guard<std::mutex> interpolator_lock(trajectory_interpolator_mutex_);
         auto start = std::chrono::high_resolution_clock::now();
-
         if (static_cast<trajectory_mode_t>(request->trajectory_mode.mode) ==
             trajectory_mode_t::bounded_positional) {
             const Reference start = request->use_start_reference
                 ? start_reference_adapter.reference()
                 : Reference(state_adapter.state().position(), state_adapter.state().yaw());
-            ref_traj = trajectory_interpolator_->ComputeBoundedPositionalTrajectory(
+            ref_traj = trajectory_interpolator->ComputeBoundedPositionalTrajectory(
                 start, reference_adapter.reference(), request->set_reference, request->reset);
         } else if (request->use_start_reference) {
             RCLCPP_DEBUG(
                 this->get_logger(),
                 "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): Using full start reference for interpolation."
             );
-            ref_traj = trajectory_interpolator_->ComputeReferenceTrajectory(
+            ref_traj = trajectory_interpolator->ComputeReferenceTrajectory(
                 start_reference_adapter.reference(),
                 reference_adapter.reference(),
                 request->set_reference,
@@ -379,18 +400,15 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
                 static_cast<trajectory_mode_t>(request->trajectory_mode.mode) == trajectory_mode_t::cable_takeoff
             );
         } else {
-            ref_traj = trajectory_interpolator_->ComputeReferenceTrajectory(
+            ref_traj = trajectory_interpolator->ComputeReferenceTrajectory(
                 state_adapter.state(),
                 reference_adapter.reference(),
                 request->set_reference,
                 request->reset
             );
         }
-
         auto end = std::chrono::high_resolution_clock::now();
-
         nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-
     }
     } catch (const std::exception & ex) {
         RCLCPP_ERROR(
@@ -409,6 +427,7 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
         response->success = true;
         response->error_message = "";
     }
+    response->plan_summary = plan_summary;
 
     // HIL: a FlyToPosition interpolation request went unanswered for ~4.7 s
     // (the maneuver controller reused its last trajectory). Report slow
@@ -417,11 +436,13 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     if (nanoseconds > kSlowComputationNs) {
         RCLCPP_WARN(
             this->get_logger(),
-            "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): %s trajectory computation took %.0f ms (trajectory mode %d, reset %d)",
+            "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): %s trajectory computation took %.0f ms (trajectory mode %d, reset %d)%s%s",
             type.c_str(),
             static_cast<double>(nanoseconds) * 1.0e-6,
             static_cast<int>(request->trajectory_mode.mode),
-            static_cast<int>(request->reset)
+            static_cast<int>(request->reset),
+            plan_summary.empty() ? "" : "; ",
+            plan_summary.c_str()
         );
     }
 

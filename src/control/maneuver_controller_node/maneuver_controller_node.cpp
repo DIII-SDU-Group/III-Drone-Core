@@ -131,6 +131,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_loss_grace_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/object_min_standoff_m", double_t);
     configurator.DeclareParameter("/control/trajectory_generator/cable_aware_clearance_m", double_t);
+    configurator.DeclareParameter("/control/trajectory_generator/cable_aware_planning_time_limit_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_jerk_m_s3", double_t);
@@ -208,6 +209,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_yaw_rate_threshold_rad_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_settle_time_s", double_t),
         ConfigurationEntry("/control/trajectory_generator/cable_aware_clearance_m", double_t),
+        ConfigurationEntry("/control/trajectory_generator/cable_aware_planning_time_limit_s", double_t),
         ConfigurationEntry("/tf/world_frame_id", string_t),
     });
     configurator.CreateConfiguration("follow_waypoint_path_maneuver_server", {

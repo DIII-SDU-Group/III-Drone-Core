@@ -1,10 +1,12 @@
 #pragma once
 
+#include <limits>
 #include <string>
 
 #include <iii_drone_core/control/flight_speed_limits.hpp>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <eigen3/Eigen/Core>
@@ -22,6 +24,49 @@
 namespace iii_drone {
 namespace control {
 
+    /**
+     * What one cable-aware plan did, for the flight record: the path the
+     * search found, the size of the search and its grid, the trajectory it
+     * streams and the time it took. Filled by every planning call
+     * (ComputeReferenceTrajectory with a new goal or reset), also when the
+     * plan fails.
+     */
+    struct CableAwarePlanSummary {
+        bool planned = false;
+        bool succeeded = false;
+        // "direct", "A*" or "detour".
+        std::string path_kind = "none";
+        // The path in words (e.g. "34-waypoint A* path (1874 expansions)").
+        std::string path_description = "no path";
+        int expansions = 0;
+        int max_expansions = 0;
+        // The A* grid: cells per axis and the resolution; zero when the plan
+        // did not search (a direct path).
+        int grid_x = 0;
+        int grid_y = 0;
+        int grid_z = 0;
+        double grid_resolution_m = 0.0;
+        // Grid cells whose clearance the search checked.
+        int cells_checked = 0;
+        std::size_t waypoints = 0;
+        double path_length_m = 0.0;
+        // "piecewise-linear" or "LLS-smoothed".
+        std::string trajectory_kind = "none";
+        std::size_t references = 0;
+        double trajectory_duration_s = 0.0;
+        double clearance_m = 0.0;
+        // Wall-clock and thread CPU time of the planning call.
+        double wall_s = 0.0;
+        double cpu_s = 0.0;
+        // The planning time limit in force (0: none).
+        double time_limit_s = 0.0;
+        // The lowest altitude (world z) the path may reach (NaN: no search).
+        double floor_z_m = std::numeric_limits<double>::quiet_NaN();
+
+        // One line for the log: path, search, grid, length, trajectory, time.
+        std::string Describe() const;
+    };
+
     class CableAwareTrajectoryPlanner {
     public:
         CableAwareTrajectoryPlanner(
@@ -29,12 +74,26 @@ namespace control {
             rclcpp_lifecycle::LifecycleNode * node
         );
 
+        // altitude_floor_m: the lowest altitude (world z) the path may
+        // reach, usually the ground estimate plus the minimum target
+        // altitude; the path never descends below the lower of its start
+        // and target and this floor. Without one, the lower terminal is the
+        // floor.
         ReferenceTrajectory ComputeReferenceTrajectory(
             const State & start_state,
             const Reference & goal_reference,
             const iii_drone::adapters::PowerlineAdapter & powerline,
-            bool reset
+            bool reset,
+            std::optional<double> altitude_floor_m = std::nullopt
         );
+
+        // Whether ComputeReferenceTrajectory with this goal and reset flag
+        // plans (and so needs the stored powerline overview), or only
+        // samples the active trajectory.
+        bool NeedsPlan(const Reference & goal_reference, bool reset) const;
+
+        // The last planning call's summary.
+        const CableAwarePlanSummary & LastPlanSummary() const { return summary_; }
 
         typedef std::shared_ptr<CableAwareTrajectoryPlanner> SharedPtr;
 
@@ -53,6 +112,7 @@ namespace control {
         // What the last plan was, for a clearance failure's message.
         mutable std::string path_description_{"no path"};
         std::string trajectory_kind_{"no"};
+        mutable CableAwarePlanSummary summary_;
 
         // Planning keeps cable_clearance::kPlanningMarginM beyond the
         // clearance (a terminal inside that margin may be approached as close
@@ -71,7 +131,8 @@ namespace control {
         std::vector<iii_drone::types::point_t> planAStarPath(
             const iii_drone::types::point_t & start,
             const iii_drone::types::point_t & goal,
-            const iii_drone::adapters::PowerlineAdapter & powerline
+            const iii_drone::adapters::PowerlineAdapter & powerline,
+            std::optional<double> altitude_floor_m = std::nullopt
         ) const;
 
         ReferenceTrajectory smoothPathLeastSquares(

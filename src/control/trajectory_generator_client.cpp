@@ -71,6 +71,7 @@ void TrajectoryGeneratorClient::Reset(const State & state) {
     reference_trajectory_adapter_history_ = std::move(history);
     last_request_success_ = true;
     last_error_message_ = std::string();
+    last_plan_summary_ = std::string();
     busy_ = false;
     done_ = false;
 
@@ -170,7 +171,8 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     const Reference & reference,
     bool set_reference,
     bool reset,
-    trajectory_mode_t trajectory_mode
+    trajectory_mode_t trajectory_mode,
+    std::optional<double> altitude_floor_m
 ) {
 
     std::uint64_t request_generation;
@@ -206,6 +208,8 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
     request->reset = reset;
 
     request->trajectory_mode.mode = trajectory_mode;
+    request->has_altitude_floor = altitude_floor_m.has_value();
+    request->altitude_floor_m = altitude_floor_m.value_or(0.0);
 
     // Send request
     auto future = client_->async_send_request(
@@ -417,6 +421,10 @@ bool TrajectoryGeneratorClient::lastRequestSucceeded() const {
 
 }
 
+std::string TrajectoryGeneratorClient::lastPlanSummary() const {
+    return last_plan_summary_.Load();
+}
+
 std::string TrajectoryGeneratorClient::lastErrorMessage() const {
 
     return last_error_message_.Load();
@@ -462,6 +470,9 @@ void TrajectoryGeneratorClient::serviceResultCallback(
         (!response_success && response->error_message.empty() ?
             "TrajectoryGeneratorClient::serviceResultCallback(): Trajectory generation failed." :
             response->error_message);
+    if (!response->plan_summary.empty()) {
+        last_plan_summary_ = response->plan_summary;
+    }
     if (response_success) {
         // A failed or empty replan must not overwrite this generation's last
         // usable trajectory.

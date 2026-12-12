@@ -7,6 +7,7 @@
 /*****************************************************************************/
 // Std:
 
+#include <mutex>
 #include <thread>
 
 /*****************************************************************************/
@@ -190,6 +191,13 @@ namespace trajectory_generator_node {
 
         rclcpp::CallbackGroup::SharedPtr powerline_overview_client_cb_group_;
         rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr get_powerline_overview_client_;
+
+        // The service runs in a reentrant group: a cable-aware plan (up to
+        // its planning time limit) never holds up an interpolation request
+        // of another maneuver. Each planner serves one request at a time.
+        rclcpp::CallbackGroup::SharedPtr compute_reference_trajectory_cb_group_;
+        std::mutex cable_aware_planner_mutex_;
+        std::mutex trajectory_interpolator_mutex_;
 
     };
 
