@@ -5,6 +5,9 @@
 #include <iii_drone_core/perception/pl_dir_computer_node/pl_dir_computer_node.hpp>
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
 
+#include <cstdio>
+#include <string>
+
 using namespace iii_drone::perception::pl_dir_computer_node;
 using namespace iii_drone::types;
 using namespace iii_drone::math;
@@ -445,8 +448,10 @@ void PowerlineDirectionComputerNode::commandCallback(
         {
             std::lock_guard<std::mutex> lock(camera_evidence_mutex_);
             camera_evidence_.Reset();
+            camera_direction_log_.Reset();
         }
-        camera_direction_available_.reset();
+        // A transform missing before the stop says nothing about this run.
+        tf_missing_.Reset();
 
 		setRunning(true);
 
@@ -572,27 +577,57 @@ void PowerlineDirectionComputerNode::onCameraLineAngle(float pl_yaw) {
 void PowerlineDirectionComputerNode::publishCameraDirectionStatus() {
 
     CameraDirectionEvidence::Assessment assessment;
+    CameraDirectionAvailabilityLog::Line line;
+    double unavailable_for_s = 0.0;
+    std::size_t unreported_losses = 0;
     {
         std::lock_guard<std::mutex> lock(camera_evidence_mutex_);
-        assessment = camera_evidence_.Assess(CameraDirectionEvidence::Clock::now());
+        const auto now = CameraDirectionEvidence::Clock::now();
+        assessment = camera_evidence_.Assess(now);
+        line = camera_direction_log_.Observe(assessment.available, now);
+        unavailable_for_s = camera_direction_log_.UnavailableForS();
+        unreported_losses = camera_direction_log_.UnreportedLosses();
     }
 
-    if (camera_direction_available_ != assessment.available) {
-        const bool first_assessment = !camera_direction_available_.has_value();
-        camera_direction_available_ = assessment.available;
-        if (first_assessment && !assessment.available) {
-            RCLCPP_INFO(this->get_logger(),
+    // INFO, not WARN: losing the camera direction is expected (at cable
+    // contact the conductor fills the image; on approach or departure it
+    // can leave the view). The fused direction is still predicted from the
+    // attitude, and GetGripperAlignmentYaw, the one consumer that needs the
+    // camera, holds and warns itself when it acts on it. One line per state
+    // change, at most one loss line per 10 s (CameraDirectionAvailabilityLog).
+    switch (line) {
+        case CameraDirectionAvailabilityLog::Line::NotYetAvailable:
+            RCLCPP_INFO(this->get_logger(),  // log: edge camera_direction_log_
                 "PowerlineDirectionComputerNode: camera direction not yet available: %s",
                 assessment.reason.c_str());
-        } else if (assessment.available) {
-            RCLCPP_INFO(this->get_logger(),
-                "PowerlineDirectionComputerNode: camera direction available again (%zu camera line detections in the window)",
+            break;
+        case CameraDirectionAvailabilityLog::Line::Available:
+            RCLCPP_INFO(this->get_logger(),  // log: edge camera_direction_log_
+                "PowerlineDirectionComputerNode: camera direction available (%zu camera line detections in the window)",
                 assessment.detections);
-        } else {
-            RCLCPP_WARN(this->get_logger(),
-                "PowerlineDirectionComputerNode: camera direction unavailable: %s",
-                assessment.reason.c_str());
+            break;
+        case CameraDirectionAvailabilityLog::Line::Unavailable: {
+            const std::string earlier = unreported_losses == 0 ? std::string()
+                : " (" + std::to_string(unreported_losses) + " shorter loss(es) since the last report)";
+            char lasting[48] = "";
+            if (unavailable_for_s >= 1.0) {
+                std::snprintf(lasting, sizeof(lasting), " for %.1f s", unavailable_for_s);
+            }
+            RCLCPP_INFO(this->get_logger(),  // log: edge camera_direction_log_
+                "PowerlineDirectionComputerNode: camera direction unavailable%s: %s; until it returns the direction is only predicted from the attitude and the mission takes no cable yaw from the camera%s",
+                lasting, assessment.reason.c_str(), earlier.c_str());
+            break;
         }
+        case CameraDirectionAvailabilityLog::Line::AvailableAgain:
+            RCLCPP_INFO(this->get_logger(),  // log: edge camera_direction_log_
+                "PowerlineDirectionComputerNode: camera direction available again after %.1f s (%zu camera line detections in the window)",
+                unavailable_for_s, assessment.detections);
+            break;
+        case CameraDirectionAvailabilityLog::Line::None:
+            RCLCPP_DEBUG(this->get_logger(),
+                "PowerlineDirectionComputerNode: camera direction %s (%zu detections in the window)",
+                assessment.available ? "available" : "unavailable", assessment.detections);
+            break;
     }
 
     iii_drone_interfaces::msg::StringStamped msg;
