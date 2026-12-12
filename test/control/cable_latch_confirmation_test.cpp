@@ -429,7 +429,9 @@ TEST(CableHoldCheck, TheRampFromThePushStaysInsideTheContinuityEnvelope) {
         auto received = start;
         double t = 0.0;
         for (const double target : targets) {
-            for (int tick = 0; tick < 40; ++tick) {
+            // 2 s at the shortest period: the ramp from the push (3.11 m/s^2
+            // at 1.92 m/s^3) takes 1.6 s.
+            for (int tick = 0; tick < 100; ++tick) {
                 t += std::chrono::duration<double>(period).count();
                 received += period;
                 const double setpoint = ramp.Step(target, At(t));
@@ -550,6 +552,7 @@ TEST(ReferenceContinuityRamp, TheRateHoldsTheEnvelopeAtEveryPhaseAndSlack) {
     const std::vector<std::vector<int>> patterns = {{}, {1, 0}, {0, 1}, {2, 0}, {0, 2}, {2, 1, 0}, {1}};
     for (const auto & envelope : envelopes) {
         ManeuverReferenceSafetyConfig config;
+        config.loss_timeout = std::chrono::milliseconds(1500);  // /mission/reference_loss_timeout_ms
         config.acceleration_tolerance_m_s2 = envelope.tolerance;
         config.max_jerk_m_s3 = envelope.jerk;
         const double jerk = ReferenceContinuityRamp::MaxAccelerationJerk(

@@ -10573,8 +10573,21 @@ TEST(CableLandingLatchFailure, ThePushRampsIntoTheHoldCheckInsideTheEnvelopeAtTh
         std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
         landing.landing_params_ = landing.readLandingParams();
     }
-    // The parameters of the test configuration are the profiles' defaults.
-    EXPECT_NEAR(landing.landing_params_.continuity_ramp_jerk_m_s3, 1.9167, 1e-3);
+    // The envelope the executor judges with: the test configuration's.
+    const auto & config = *harness.fixture.config;
+    ManeuverReferenceSafetyConfig envelope;
+    envelope.loss_timeout = std::chrono::milliseconds(1500);
+    envelope.acceleration_tolerance_m_s2 =
+        config.GetParameter("/mission/reference_continuity_acceleration_tolerance_m_s2").as_double();
+    envelope.max_jerk_m_s3 = std::max(
+        config.GetParameter("/control/maneuver_controller/controlled_cancel_max_jerk_m_s3").as_double(),
+        config.GetParameter("/control/trajectory_interpolator/interpolation_max_jerk_m_s3").as_double());
+    const double period_s = config.GetParameter("/control/dt").as_double();
+    ASSERT_NEAR(period_s, 0.2, 1e-9);
+    EXPECT_NEAR(landing.landing_params_.continuity_ramp_jerk_m_s3,
+        iii_drone::control::maneuver::ReferenceContinuityRamp::MaxAccelerationJerk(
+            envelope.acceleration_tolerance_m_s2, envelope.max_jerk_m_s3, period_s), 1e-9);
+    EXPECT_LT(landing.landing_params_.continuity_ramp_jerk_m_s3, 4.0) << "the W7 rate";
     EXPECT_LE(landing.landing_params_.push_limits.jerk_m_s3, landing.landing_params_.continuity_ramp_jerk_m_s3);
 
     constexpr auto kProducerPeriod = std::chrono::milliseconds(50);
@@ -10610,7 +10623,7 @@ TEST(CableLandingLatchFailure, ThePushRampsIntoTheHoldCheckInsideTheEnvelopeAtTh
 
             // The executor's ticks: every 0.2 s from the phase, reading the
             // latest reference or one `behind` older.
-            ManeuverReferenceSafetyGuard guard{ManeuverReferenceSafetyConfig{}};
+            ManeuverReferenceSafetyGuard guard{envelope};
             const auto received0 = ManeuverReferenceSafetyGuard::Clock::time_point{};
             int consumer_tick = 0;
             for (int t_ms = phase_ms; t_ms < static_cast<int>(produced.size()) * 50; t_ms += 200, ++consumer_tick) {
