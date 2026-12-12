@@ -30,6 +30,8 @@ inline void ConfigureFlyToObjectManeuverServer(
         configuration_entry_t("/control/maneuver_controller/controlled_cancel_yaw_rate_threshold_rad_s", double_t),
         configuration_entry_t("/control/maneuver_controller/controlled_cancel_settle_time_s", double_t),
         configuration_entry_t("/control/maneuver_controller/maneuver_execution_period_ms", int_t),
+        configuration_entry_t("/control/maneuver_controller/transit_following_error_limit_m", double_t),
+        configuration_entry_t("/control/maneuver_controller/transit_following_error_duration_s", double_t),
         configuration_entry_t("/tf/world_frame_id", string_t),
     });
 }

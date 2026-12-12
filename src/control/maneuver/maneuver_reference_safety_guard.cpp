@@ -259,6 +259,14 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference
     }
 
     const Reference & previous = *last_reference_;
+    {
+        // The producer's stamps (nanoseconds: a different clock type must not throw).
+        const int64_t previous_ns = previous.stamp().nanoseconds();
+        const int64_t reference_ns = reference.stamp().nanoseconds();
+        if (previous_ns > 0 && reference_ns > 0) {
+            evaluation.producer_gap_s = static_cast<double>(reference_ns - previous_ns) * 1e-9;
+        }
+    }
     const double elapsed_s2 = elapsed_s * elapsed_s;
     const double elapsed_s3 = elapsed_s2 * elapsed_s;
     iii_drone::types::point_t expected_position = previous.position();
@@ -331,6 +339,9 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference
         event.text("decision", "begin_stop");
         event.text("reason", "reference violates continuity envelope");
         event.decimal("reference_age_s", evaluation.reference_age_s);
+        if (std::isfinite(evaluation.producer_gap_s)) {
+            event.decimal("producer_gap_s", evaluation.producer_gap_s);
+        }
         event.decimal("position_error_m", evaluation.position_error_m);
         event.decimal("position_limit_m", evaluation.position_limit_m);
         event.decimal("velocity_error_m_s", evaluation.velocity_error_m_s);

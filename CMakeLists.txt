@@ -129,6 +129,7 @@ set(III_DRONE_LIBRARY_HEADERS
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/follow_waypoint_path_maneuver_server.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/cable_aware_fly_to_position_maneuver_server.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/terminal_tracking_hold.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/transit_following_error_guard.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/fly_to_object_maneuver_server.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/cable_landing_maneuver_server.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver/cable_takeoff_maneuver_server.hpp"
@@ -204,6 +205,7 @@ set(III_DRONE_LIBRARY_SOURCES
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/follow_waypoint_path_maneuver_server.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/cable_aware_fly_to_position_maneuver_server.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/terminal_tracking_hold.cpp"
+  "${PROJECT_SOURCE_DIR}/src/control/maneuver/transit_following_error_guard.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/object_tracking_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/fly_to_object_maneuver_server.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/cable_landing_maneuver_server.cpp"
@@ -610,6 +612,10 @@ if (BUILD_TESTING)
     test/control/straight_path_cable_guard_test.cpp
   )
 
+  iii_drone_core_add_isolated_gtest(iii_drone_core_transit_following_error_guard_test
+    test/control/transit_following_error_guard_test.cpp
+  )
+
   iii_drone_core_add_isolated_gtest(iii_drone_core_cable_landing_heading_lock_test
     test/control/cable_landing_heading_lock_test.cpp
   )
@@ -829,6 +835,11 @@ if (BUILD_TESTING)
     ament_target_dependencies(iii_drone_core_parameter_freshness_test ${dependencies})
   endif()
 
+  if(TARGET iii_drone_core_transit_following_error_guard_test)
+    target_include_directories(iii_drone_core_transit_following_error_guard_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_transit_following_error_guard_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_transit_following_error_guard_test ${dependencies})
+  endif()
   if(TARGET iii_drone_core_straight_path_cable_guard_test)
     target_include_directories(iii_drone_core_straight_path_cable_guard_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_straight_path_cable_guard_test iii_drone_lib)

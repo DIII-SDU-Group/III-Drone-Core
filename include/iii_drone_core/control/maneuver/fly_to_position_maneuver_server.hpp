@@ -117,6 +117,7 @@ namespace maneuver {
 
     protected:
         iii_drone::control::Reference initializationReference(const State & state) const override;
+        std::optional<TransitFollowingErrorPhase> transitFollowingErrorPhase() const override;
 
     private:
         /**

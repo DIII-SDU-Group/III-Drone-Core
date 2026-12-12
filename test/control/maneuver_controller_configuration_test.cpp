@@ -41,7 +41,7 @@ void DeclareFlyToObjectParameters(
     iii_drone::control::maneuver_controller_node::detail::LifecycleConfigurator & configurator)
 {
     using Type = rclcpp::ParameterType;
-    const std::array<std::pair<const char *, Type>, 15> parameters{{
+    const std::array<std::pair<const char *, Type>, 17> parameters{{
         {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/minimum_target_altitude", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", Type::PARAMETER_DOUBLE},
@@ -57,6 +57,8 @@ void DeclareFlyToObjectParameters(
         {"/control/maneuver_controller/controlled_cancel_velocity_threshold_m_s", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/controlled_cancel_yaw_rate_threshold_rad_s", Type::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/controlled_cancel_settle_time_s", Type::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/transit_following_error_limit_m", Type::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/transit_following_error_duration_s", Type::PARAMETER_DOUBLE},
     }};
     for (const auto & [name, type] : parameters) {
         configurator.DeclareParameter(name, type);

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 #include <thread>
 
@@ -850,14 +851,22 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
         );
     }
 
+    // The producer's own gap between the two references beside the consumer's:
+    // a consumer that compared non-adjacent references shows at once (W7 6.4).
+    char producer_gap[96] = "";
+    if (std::isfinite(evaluation.producer_gap_s)) {
+        std::snprintf(producer_gap, sizeof(producer_gap), " (the producer stamped them %.3f s apart)",
+            evaluation.producer_gap_s);
+    }
     RCLCPP_ERROR(
         logger_,
-        "ManeuverReferenceClient::beginReferenceLossStop(): %s after %.3f s; "
+        "ManeuverReferenceClient::beginReferenceLossStop(): %s after %.3f s%s; "
         "position %.3f/%.3f m, velocity %.3f/%.3f m/s, acceleration %.3f/%.3f m/s^2, "
         "yaw %.3f/%.3f rad, yaw_rate %.3f/%.3f rad/s, yaw_acceleration %.3f/%.3f rad/s^2. "
         "Rejecting further server references and starting %.3f s local bounded stop.",
         evaluation.reason.c_str(),
         evaluation.reference_age_s,
+        producer_gap,
         evaluation.position_error_m,
         evaluation.position_limit_m,
         evaluation.velocity_error_m_s,

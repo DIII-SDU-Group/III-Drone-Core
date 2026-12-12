@@ -206,6 +206,9 @@ namespace maneuver {
          * @return iii_drone::control::Reference The hover reference.
          */
         iii_drone::control::Reference computeReference(const iii_drone::control::State & state) override;
+        std::optional<TransitFollowingErrorPhase> transitFollowingErrorPhase() const override;
+        void onTransitFollowingErrorTrip(const std::string & reason) override;
+        std::string transitFollowingErrorAction() const override;
         iii_drone::control::Reference initializationReference(const iii_drone::control::State & state) const override;
 
         /**

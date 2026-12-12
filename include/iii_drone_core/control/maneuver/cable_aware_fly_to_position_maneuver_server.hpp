@@ -61,6 +61,7 @@ namespace maneuver {
         std::optional<ControlledCancellationConfig> controlledCancellationConfig() const override;
         bool rebaseExecution(const State & stopped_state, std::string & reason) override;
         iii_drone::control::Reference computeReference(const iii_drone::control::State & state) override;
+        std::optional<TransitFollowingErrorPhase> transitFollowingErrorPhase() const override;
         bool hasSucceeded(Maneuver & maneuver) override;
         bool hasFailed(Maneuver & maneuver) override;
         std::shared_ptr<void> getFeedback(Maneuver & maneuver) override;

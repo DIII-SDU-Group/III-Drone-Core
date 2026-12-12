@@ -17,6 +17,8 @@ using namespace iii_drone::utils;
 
 #include <algorithm>
 #include <cmath>
+
+#include <iii_drone_core/utils/math.hpp>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -266,6 +268,7 @@ ReferenceStreamRecoveryDisposition ManeuverServer::PrepareReferenceStreamRecover
         return ReferenceStreamRecoveryDisposition::REJECT;
     }
     resetControlledCancellation();
+    resetTransitFollowingErrorWatch();
     return referenceLossRecoveryDisposition(stopped_state, reason);
 }
 
@@ -487,7 +490,165 @@ Reference ManeuverServer::computeManagedReference(const State & state) {
         }
         latest_managed_reference_ = reference;
     }
+    observeTransitFollowingError(state, reference);
     return reference;
+}
+
+void ManeuverServer::EnableTransitFollowingErrorGuard(
+    iii_drone::configuration::Configuration::SharedPtr configuration
+) {
+    // A view without the two parameters (a unit test's partial view) leaves
+    // the guard off; the controller's views all hold them.
+    const bool complete = configuration &&
+        configuration->HasParameter("/control/maneuver_controller/transit_following_error_limit_m") &&
+        configuration->HasParameter("/control/maneuver_controller/transit_following_error_duration_s");
+    std::lock_guard<std::mutex> lock(following_error_mutex_);
+    following_error_configuration_ = complete ? std::move(configuration) : nullptr;
+}
+
+TransitFollowingErrorLimits ManeuverServer::transitFollowingErrorLimits() const {
+    TransitFollowingErrorLimits limits;
+    if (!following_error_configuration_) {
+        return limits;
+    }
+    // Read at use: an operator change applies at the next evaluation.
+    limits.limit_m = following_error_configuration_->GetParameter(
+        "/control/maneuver_controller/transit_following_error_limit_m").as_double();
+    limits.duration_s = following_error_configuration_->GetParameter(
+        "/control/maneuver_controller/transit_following_error_duration_s").as_double();
+    return limits;
+}
+
+void ManeuverServer::beginTransitFollowingErrorWatch() {
+    std::lock_guard<std::mutex> lock(following_error_mutex_);
+    following_error_guard_.Reset();
+    following_error_failure_.reset();
+    following_error_terminal_wait_logged_ = false;
+    following_error_watch_start_ = node_->now();
+    following_error_watching_ = true;
+}
+
+void ManeuverServer::endTransitFollowingErrorWatch() {
+    std::lock_guard<std::mutex> lock(following_error_mutex_);
+    following_error_watching_ = false;
+    following_error_guard_.Reset();
+}
+
+void ManeuverServer::resetTransitFollowingErrorWatch() {
+    std::lock_guard<std::mutex> lock(following_error_mutex_);
+    following_error_guard_.Reset();
+    following_error_terminal_wait_logged_ = false;
+}
+
+std::optional<std::string> ManeuverServer::transitFollowingErrorFailure() const {
+    std::lock_guard<std::mutex> lock(following_error_mutex_);
+    return following_error_failure_;
+}
+
+std::string ManeuverServer::transitFollowingErrorAction() const {
+    return "the maneuver fails (TRANSIT_FOLLOWING_ERROR) and the vehicle holds its measured position";
+}
+
+void ManeuverServer::onTransitFollowingErrorTrip(const std::string & reason) {
+    std::lock_guard<std::mutex> lock(following_error_mutex_);
+    following_error_failure_ = reason;
+}
+
+void ManeuverServer::observeTransitFollowingError(const State & state, const Reference & reference) {
+    {
+        std::lock_guard<std::mutex> lock(following_error_mutex_);
+        if (!following_error_configuration_ || !following_error_watching_ ||
+            following_error_guard_.tripped()) {
+            return;
+        }
+    }
+    // The derived phase takes the server's own locks: never under ours.
+    const auto phase = transitFollowingErrorPhase();
+    const bool watched = phase.has_value() && transitFollowingErrorApplies();
+
+    std::optional<std::string> reason;
+    {
+        std::lock_guard<std::mutex> lock(following_error_mutex_);
+        if (!following_error_watching_ || following_error_guard_.tripped()) {
+            return;
+        }
+        if (!watched) {
+            following_error_guard_.Reset();
+            return;
+        }
+        TransitFollowingErrorSample sample;
+        sample.time_s = node_->now().seconds();
+        sample.reference_position = reference.position();
+        sample.reference_velocity = reference.velocity();
+        sample.vehicle_position = state.position();
+        sample.vehicle_velocity = state.velocity();
+        const auto attitude = iii_drone::math::quatToEul(state.quaternion());
+        sample.vehicle_roll_rad = attitude.x();
+        sample.vehicle_pitch_rad = attitude.y();
+        sample.vehicle_yaw_rad = state.yaw();
+        const auto trip = following_error_guard_.Observe(sample, transitFollowingErrorLimits());
+        if (!trip) {
+            return;
+        }
+        reason = TransitFollowingErrorGuard::Describe(
+            *trip, action_name_, current_maneuver_.Load().requestIdentity(), phase->name,
+            (node_->now() - following_error_watch_start_).seconds(), phase->target,
+            transitFollowingErrorAction());
+    }
+    RCLCPP_ERROR(node_->get_logger(), "%s", reason->c_str());  // log: once-per-goal (the guard trips once)
+    // The operator's client (the Custom Operation) shows the reason with the failed result.
+    publishGoalRejection(current_maneuver_.Load().requestIdentity(), *reason);
+    onTransitFollowingErrorTrip(*reason);
+}
+
+bool ManeuverServer::transitFollowingErrorApplies() const {
+    // The vehicle flies free on Core's stream: in flight, not on a cable,
+    // armed and offboard, and the consumer applies this stream (not paused
+    // for its reference-loss stop).
+    const auto & awareness = awareness_handler_;
+    return awareness && awareness->state_available() &&
+        awareness->in_flight() && !awareness->on_cable() &&
+        awareness->armed() && awareness->offboard() &&
+        !reference_stream_paused_.Load() && !abort_after_reference_loss_.Load();
+}
+
+bool ManeuverServer::transitFollowingErrorDefersTerminalStart(
+    const State & state, const Reference & final_reference
+) {
+    TransitFollowingErrorLimits limits;
+    {
+        std::lock_guard<std::mutex> lock(following_error_mutex_);
+        if (!following_error_watching_) {
+            return false;
+        }
+        if (following_error_failure_) {
+            // Failed: no terminal hold may take the command over.
+            return true;
+        }
+        limits = transitFollowingErrorLimits();
+    }
+    if (!limits.enabled() || !transitFollowingErrorApplies() ||
+        !final_reference.position().allFinite() || !state.position().allFinite()) {
+        return false;
+    }
+    const double error_m = (final_reference.position() - state.position()).norm();
+    if (!(error_m > limits.limit_m)) {
+        return false;
+    }
+    bool log = false;
+    {
+        std::lock_guard<std::mutex> lock(following_error_mutex_);
+        log = !following_error_terminal_wait_logged_;
+        following_error_terminal_wait_logged_ = true;
+    }
+    if (log) {
+        RCLCPP_INFO(node_->get_logger(),  // log: once-per-goal (following_error_terminal_wait_logged_)
+            "%s: terminal tracking waits: the vehicle is %.2f m from the final reference, more than "
+            "the %.2f m transit following-error limit; the guard fails the maneuver if it stays "
+            "there for %.1f s",
+            action_name_.c_str(), error_m, limits.limit_m, limits.duration_s);
+    }
+    return true;
 }
 
 void ManeuverServer::resetControlledCancellation() {
@@ -720,11 +881,18 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("goal_id", goalUuidToString(uuid));
         decision.text("decision", "ACCEPT_AND_EXECUTE");
         decision.commit();
-        RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and executing goal", action_name_.c_str());
+        // INFO: the aircraft profiles log the controller at INFO; a goal's
+        // acceptance with its request names which request held the server
+        // when a later goal finds it busy (the 2026-12-11 lock race).
+        RCLCPP_INFO(  // log: per-request
+            node_->get_logger(), "%s goal accepted: request %s, executes now (goal %s)",
+            action_name_.c_str(), goal->request_identity.c_str(), goalUuidToString(uuid).c_str());
         return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
     }
 
-    RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and deferring goal", action_name_.c_str());
+    RCLCPP_INFO(  // log: per-request
+        node_->get_logger(), "%s goal accepted: request %s, queued behind the current maneuver (goal %s)",
+        action_name_.c_str(), goal->request_identity.c_str(), goalUuidToString(uuid).c_str());
 
     auto decision = iii_drone::diagnostics::HilTrace::event("maneuver_server_goal_decision");
     decision.text("endpoint", action_name_);
@@ -1086,6 +1254,14 @@ void ManeuverServer::asyncExecute(
         action_name_.c_str()
     );
 
+    // The in-transit following-error guard watches this execution's
+    // references until the worker ends it (every return below).
+    beginTransitFollowingErrorWatch();
+    struct TransitFollowingErrorWatchEnd {
+        ManeuverServer * server;
+        ~TransitFollowingErrorWatchEnd() { server->endTransitFollowingErrorWatch(); }
+    } transit_following_error_watch_end{this};
+
     reference_callback_token_->resource().set(
         std::bind(
             &ManeuverServer::computeManagedReference,
@@ -1259,6 +1435,14 @@ void ManeuverServer::asyncExecute(
             );
             success = false;
             terminal_reason = "REFERENCE_LOSS_ABORT";
+            break;
+        }
+
+        if (transitFollowingErrorFailure()) {
+            // Logged with its reason when the guard tripped; the client
+            // holds the measured position when it stops the failed action.
+            success = false;
+            terminal_reason = "TRANSIT_FOLLOWING_ERROR";
             break;
         }
 

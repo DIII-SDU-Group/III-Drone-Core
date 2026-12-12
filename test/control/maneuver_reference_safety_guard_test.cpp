@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <thread>
 
@@ -334,4 +335,39 @@ TEST(ManeuverReferenceSafetyGuard, DeliveryAndContinuityUseTheStreamTimeSource) 
     // A real gap in stream time still expires the deadline.
     stream_time += std::chrono::milliseconds(600);
     EXPECT_EQ(guard.observeMiss().decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
+}
+
+// The flight record must show a consumer that compared non-adjacent
+// references (W7 6.4, 2026-12-11: the executor's continuity line said "after
+// 0.200 s"; that the producer had stamped the two references 0.248 s apart
+// took a bag reconstruction). The evaluation carries the producer's gap.
+TEST(ManeuverReferenceSafetyGuard, ARejectionNamesTheProducersGapBetweenTheTwoReferences) {
+    ManeuverReferenceSafetyConfig config;
+    ManeuverReferenceSafetyGuard guard(config);
+    const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+    const rclcpp::Time produced(1797031953, 100000000, RCL_ROS_TIME);
+    // The cable push: vertical acceleration only (CableLanding's push reference).
+    const auto push = [](double acceleration, const rclcpp::Time & stamp) {
+        return Reference({NAN, NAN, NAN}, NAN, {0.0, 0.0, NAN}, 0.0, {NAN, NAN, static_cast<float>(acceleration)}, NAN, stamp);
+    };
+    const auto pushing = push(2.947, produced);
+    const auto later = push(1.955, produced + rclcpp::Duration::from_seconds(0.248));
+
+    ASSERT_EQ(guard.observeReference(pushing, start).decision, ManeuverReferenceSafetyDecision::ACCEPT);
+    const auto evaluation = guard.observeReference(later, start + std::chrono::milliseconds(200));
+    ASSERT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
+    EXPECT_NEAR(evaluation.reference_age_s, 0.200, 1e-9);
+    EXPECT_NEAR(evaluation.producer_gap_s, 0.248, 1e-9);
+    EXPECT_NEAR(evaluation.acceleration_error_m_s2, 0.992, 1e-6);
+
+    // References without a stamp leave the gap unknown.
+    ManeuverReferenceSafetyGuard unstamped(config);
+    const rclcpp::Time zero(0, 0, RCL_ROS_TIME);
+    ASSERT_EQ(unstamped.observeReference(
+        Reference(point_t::Zero(), 0.0, vector_t::Zero(), 0.0, vector_t::Zero(), 0.0, zero), start).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+    const auto unknown = unstamped.observeReference(
+        Reference(point_t::Zero(), 0.0, vector_t::Zero(), 0.0, vector_t::Zero(), 0.0, zero),
+        start + std::chrono::milliseconds(200));
+    EXPECT_TRUE(std::isnan(unknown.producer_gap_s));
 }

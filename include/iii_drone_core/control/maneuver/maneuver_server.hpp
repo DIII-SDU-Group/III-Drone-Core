@@ -55,6 +55,7 @@
 #include <iii_drone_core/control/maneuver/maneuver_request_identity.hpp>
 #include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 #include <iii_drone_core/control/maneuver/reference_callback_token.hpp>
+#include <iii_drone_core/control/maneuver/transit_following_error_guard.hpp>
 
 #include <iii_drone_core/adapters/combined_drone_awareness_adapter.hpp>
 
@@ -327,6 +328,73 @@ namespace maneuver {
             MANEUVER_RESULT_TYPE_CANCEL,
             MANEUVER_RESULT_TYPE_ABORT
         };
+
+        /**
+         * @brief The in-transit following-error guard
+         * (docs/maneuver-action-lifecycle-contract.md, "Transit Following
+         * Error"). A server that streams a reference the vehicle is expected
+         * to follow closely enables it with the Configuration view that holds
+         * /control/maneuver_controller/transit_following_error_limit_m and
+         * _duration_s; both are read at every evaluation.
+         */
+        void EnableTransitFollowingErrorGuard(
+            iii_drone::configuration::Configuration::SharedPtr configuration);
+
+        /** What the current reference is, for the guard: a name and the nominal target. */
+        struct TransitFollowingErrorPhase {
+            std::string name;
+            std::optional<iii_drone::types::point_t> target;
+        };
+
+        /**
+         * @brief The phase of the current reference when the vehicle is
+         * expected to follow it closely, else empty (the guard does not
+         * watch: a terminal hold, a stop, a planning hold, a failed or
+         * stopping object session). Called on the reference thread after
+         * computeReference has returned. Default: never watched.
+         */
+        virtual std::optional<TransitFollowingErrorPhase> transitFollowingErrorPhase() const {
+            return std::nullopt;
+        }
+
+        /**
+         * @brief Ends the maneuver after the guard tripped. Default: the
+         * action fails at the next evaluation (TRANSIT_FOLLOWING_ERROR) and
+         * the client holds the measured position. An object maneuver fails
+         * its tracking session instead, whose bounded stop and failure hold
+         * end the action.
+         */
+        virtual void onTransitFollowingErrorTrip(const std::string & reason);
+        /** What onTransitFollowingErrorTrip does, for the ERROR line. */
+        virtual std::string transitFollowingErrorAction() const;
+
+        /**
+         * @brief Compares one reference with the measured state (the
+         * reference callback does this after computeReference). Not watched
+         * outside an execution, without the guard, in an excluded phase,
+         * while the stream is paused or the vehicle is not flying free
+         * (not in flight, on a cable, not armed or not offboard).
+         */
+        void observeTransitFollowingError(const State & state, const Reference & reference);
+
+        /**
+         * @brief True while the guard is enabled and the vehicle is farther
+         * than its limit from the final reference: a terminal hold must not
+         * start then (its 0.4 m correction cannot reach the vehicle, and its
+         * committed rest would keep pulling it); the transit guard keeps
+         * watching and fails the maneuver if the vehicle does not close in.
+         */
+        bool transitFollowingErrorDefersTerminalStart(
+            const State & state, const Reference & final_reference);
+
+        /** The guard's failure of the current execution, if it tripped (default trip path). */
+        std::optional<std::string> transitFollowingErrorFailure() const;
+
+        /** The guard watches from here (asyncExecute, after startExecution) until End. */
+        void beginTransitFollowingErrorWatch();
+        void endTransitFollowingErrorWatch();
+        /** A rebase restarts the comparison (the reference restarts at the stopped state). */
+        void resetTransitFollowingErrorWatch();
 
         /**
          * @brief Function to get the maneuver type of the specific maneuver server.
@@ -623,6 +691,15 @@ namespace maneuver {
          */
         std::shared_ptr<void> server_;
 
+        iii_drone::configuration::Configuration::SharedPtr following_error_configuration_;
+        mutable std::mutex following_error_mutex_;
+        TransitFollowingErrorGuard following_error_guard_;
+        bool following_error_watching_ = false;
+        bool following_error_terminal_wait_logged_ = false;
+        rclcpp::Time following_error_watch_start_;
+        std::optional<std::string> following_error_failure_;
+        TransitFollowingErrorLimits transitFollowingErrorLimits() const;
+        bool transitFollowingErrorApplies() const;
         Reference computeManagedReference(const State & state);
         void resetControlledCancellation();
         bool startControlledCancellation(const ControlledCancellationConfig & config);

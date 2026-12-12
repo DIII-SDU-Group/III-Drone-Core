@@ -66,6 +66,8 @@ FlyToPositionManeuverServer::FlyToPositionManeuverServer(
 
     stored_powerline_overview_ = std::make_shared<StoredPowerlineOverviewReader>(node);
 
+    EnableTransitFollowingErrorGuard(configuration_);
+
     createServer<iii_drone_interfaces::action::FlyToPosition>();
 
 }
@@ -458,11 +460,14 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
     // The nominal interpolation must have reached its original stationary
     // endpoint before correction begins.
     // The normal FTP contract has no CableAware clearance envelope.
+    // A vehicle still farther than the transit following-error limit from
+    // that endpoint keeps the nominal endpoint (the guard keeps watching).
     if (!has_failed_ && !active_blend_to_next_ &&
         interpolationFinalReferenceStreamed(target_reference_) &&
         (ref.position() - target_reference_->position()).norm() <= kFinalReferencePositionToleranceM &&
         ref.velocity().norm() <= kFinalReferenceVelocityToleranceMps &&
-        ref.acceleration().norm() <= kFinalReferenceAccelerationToleranceMps2) {
+        ref.acceleration().norm() <= kFinalReferenceAccelerationToleranceMps2 &&
+        !transitFollowingErrorDefersTerminalStart(state, ref)) {
         auto limits = TerminalPositionTrackingController::Limits{};
         limits.arrival_tolerance_m = active_completion_position_tolerance_m_ > 0.0
             ? active_completion_position_tolerance_m_
@@ -486,6 +491,17 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
 
     return ref;
 
+}
+
+std::optional<ManeuverServer::TransitFollowingErrorPhase>
+FlyToPositionManeuverServer::transitFollowingErrorPhase() const {
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        // The terminal hold has its own authority and clearance checks.
+        if (terminal_hold_) return std::nullopt;
+    }
+    if (has_failed_) return std::nullopt;
+    return TransitFollowingErrorPhase{"straight leg", target_reference_.Load().position()};
 }
 
 bool FlyToPositionManeuverServer::hasSucceeded(Maneuver & maneuver) {
