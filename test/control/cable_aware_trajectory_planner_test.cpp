@@ -839,8 +839,8 @@ TEST(CableAwareTrajectoryPlannerTest, RecordedSeriesWorstCasesPlanFastWithinThei
       // About 0.015 s (recorded) and 0.12 s (far) on one workstation core;
       // the bounds leave room for a loaded test machine.
       EXPECT_LT(elapsed_s, far ? 2.0 : 0.5) << pair.name << ": " << summary.Describe();
-      EXPECT_EQ(summary.path_kind, "A*") << pair.name << ": " << summary.Describe();
-      EXPECT_LE(summary.expansions, far ? 40000 : 6000) << pair.name << ": " << summary.Describe();
+      EXPECT_EQ(summary.path_kind, "section A*") << pair.name << ": " << summary.Describe();
+      EXPECT_LE(summary.expansions, far ? 3000 : 1000) << pair.name << ": " << summary.Describe();
       EXPECT_TRUE(summary.succeeded);
       const auto measured = IndependentlyMeasure(planner.active_trajectory_, powerline, 2.0);
       EXPECT_LE(measured.worst_shortfall_m, iii_drone::control::cable_clearance::kValidationToleranceM)
@@ -933,6 +933,162 @@ TEST(CableAwareTrajectoryPlannerTest, APlanBeyondItsTimeLimitFailsWithItsDuratio
     EXPECT_GT(planner.LastPlanSummary().wall_s, 0.002);
     EXPECT_LT(planner.LastPlanSummary().wall_s, 0.5);
     EXPECT_FALSE(planner.has_active_trajectory_);
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+namespace {
+
+// The 12-08 HCA line's stored overview (flight-data/real/overviews/
+// powerline_overview.yaml, captured 2026-12-08T14:12Z): four conductors
+// 18.6 to 25.5 m above the capture origin, along (east, north) =
+// (-0.9707, 0.2401), in local east-north-up metres from the capture origin.
+iii_drone::adapters::PowerlineAdapter MakeRealHcaOverview()
+{
+  return MakeConductors({
+      {-8.735F, -4.516F, 22.422F}, {-7.886F, -1.083F, 20.739F},
+      {-8.681F, -4.299F, 18.565F}, {-8.444F, -3.338F, 25.542F}},
+    std::atan2(0.2401156723499298, -0.970744252204895));
+}
+
+// A point of a corridor given by its unit along direction: cross-corridor,
+// along-corridor and height.
+iii_drone::types::point_t CorridorPoint(double along_x, double along_y, double cross, double along, double z)
+{
+  return iii_drone::types::point_t(
+    static_cast<float>(cross * -along_y + along * along_x),
+    static_cast<float>(cross * along_x + along * along_y),
+    static_cast<float>(z));
+}
+
+std::shared_ptr<iii_drone::configuration::Configuration> MakeRealPlannerConfiguration()
+{
+  return MakeStagingPlannerConfiguration(2.5, 50000);
+}
+
+struct LongCrossing {
+  std::string name;
+  bool real;
+  iii_drone::types::point_t start;
+  iii_drone::types::point_t goal;
+};
+
+std::vector<LongCrossing> LongCrossings()
+{
+  std::vector<LongCrossing> cases;
+  const double sx = 0.23418733477592468, sy = 0.9721914529800415;  // the SIM corridor
+  for (const double length : {100.0, 150.0, 200.0}) {
+    const std::string l = std::to_string(static_cast<int>(length));
+    cases.push_back({"SIM low crossing " + l + " m", false,
+      CorridorPoint(sx, sy, length / 2, 0.3 * length, 2.5), CorridorPoint(sx, sy, -length / 2, -0.3 * length, 2.5)});
+    cases.push_back({"SIM top-to-low crossing " + l + " m", false,
+      CorridorPoint(sx, sy, length / 2, -0.3 * length, 11.5), CorridorPoint(sx, sy, -length / 2, 0.3 * length, 1.8)});
+    cases.push_back({"SIM along the corridor " + l + " m", false,
+      CorridorPoint(sx, sy, 6, -length / 2, 7.0), CorridorPoint(sx, sy, -7, length / 2, 5.0)});
+  }
+  const double rx = -0.970744252204895, ry = 0.2401156723499298;  // the 12-08 line
+  cases.push_back({"real crossing at conductor height 110 m", true,
+    CorridorPoint(rx, ry, -50, 0, 22), CorridorPoint(rx, ry, 60, 0, 22)});
+  cases.push_back({"real crossing at conductor height 200 m, 100 m along", true,
+    CorridorPoint(rx, ry, -90, -50, 23), CorridorPoint(rx, ry, 110, 50, 23)});
+  cases.push_back({"real crossing at conductor height, 300 m along", true,
+    CorridorPoint(rx, ry, -20, -150, 22), CorridorPoint(rx, ry, 25, 150, 22)});
+  cases.push_back({"real high-to-low diagonal 200 m", true,
+    CorridorPoint(rx, ry, -80, -60, 24), CorridorPoint(rx, ry, 80, 60, 5)});
+  return cases;
+}
+
+}  // namespace
+
+// N84 scale (2026-12-12): the 3D A* grows with the box around start, goal
+// and conductors. A 64 m SIM crossing used 36,500 of its 50,000 expansions;
+// at 100 to 300 m, and across the real 12-08 line at conductor height, it ran
+// out and the plan failed or fell back to the fixed side detours. The
+// conductors are infinite parallel lines, so a shortest path is a shortest
+// path in the corridor's cross-section, lifted along it: the cross-section
+// search does not grow with the along-corridor distance. Every crossing plans
+// in milliseconds, keeps its clearance by an independent exact measurement and
+// stays above the altitude floor.
+TEST(CableAwareTrajectoryPlannerTest, LongCrossingsPlanInTheCrossSectionWithinTheirClearance)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_long_crossings_test");
+    int three_d_failures = 0;
+    for (const auto & crossing : LongCrossings()) {
+      const double clearance = crossing.real ? 2.5 : 2.0;
+      const double floor = crossing.real ? 1.0 : 0.5;
+      const auto powerline = crossing.real ? MakeRealHcaOverview() : MakeSeriesOverview(1);
+      const iii_drone::control::State start_state(
+        crossing.start, iii_drone::types::vector_t::Zero(), 0.0, iii_drone::types::vector_t::Zero(),
+        rclcpp::Time(100, 0, RCL_ROS_TIME));
+      const iii_drone::control::Reference goal_reference(crossing.goal, 0.0);
+      iii_drone::control::CableAwareTrajectoryPlanner planner(
+        crossing.real ? MakeRealPlannerConfiguration() : MakeStagingPlannerConfiguration(), node.get());
+      const auto started = std::chrono::steady_clock::now();
+      try {
+        planner.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true, floor);
+      } catch (const std::exception & error) {
+        ADD_FAILURE() << crossing.name << ": " << error.what();
+        continue;
+      }
+      const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+      const auto & summary = planner.LastPlanSummary();
+      // About 0.015 s on one workstation core, 0.065 s on the Pi 5 estimate.
+      EXPECT_LT(elapsed_s, 1.0) << crossing.name << ": " << summary.Describe();
+      EXPECT_TRUE(summary.path_kind == "section A*" || summary.path_kind == "direct")
+        << crossing.name << ": " << summary.Describe();
+      EXPECT_LE(summary.expansions, 10000) << crossing.name << ": " << summary.Describe();
+      const auto measured = IndependentlyMeasure(planner.active_trajectory_, powerline, clearance);
+      EXPECT_LE(measured.worst_shortfall_m, iii_drone::control::cable_clearance::kValidationToleranceM)
+        << crossing.name << ": " << measured.where;
+      const double lowest_allowed = std::min<double>(floor, std::min(crossing.start.z(), crossing.goal.z()));
+      for (const auto & reference : planner.active_trajectory_.references()) {
+        ASSERT_GE(reference.position().z(), lowest_allowed - 1.0e-4) << crossing.name;
+      }
+      // The 3D search alone, for the record: it runs out on most of these.
+      iii_drone::control::CableAwareTrajectoryPlanner three_d(
+        crossing.real ? MakeRealPlannerConfiguration() : MakeStagingPlannerConfiguration(), node.get());
+      three_d.section_search_enabled_ = false;
+      try {
+        three_d.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true, floor);
+        if (three_d.LastPlanSummary().path_kind == "detour") ++three_d_failures;
+      } catch (const std::exception &) {
+        ++three_d_failures;
+      }
+    }
+    EXPECT_GE(three_d_failures, 6) << "the 3D search was expected to run out on the long crossings";
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+// A start inside a conductor's clearance (below it, after a cable take-off)
+// escapes in its own cross-section before the along-corridor travel starts,
+// so the escape stays within its along-corridor allowance on a long flight.
+TEST(CableAwareTrajectoryPlannerTest, ALongFlightFromInsideTheClearanceEscapesBeforeItTravels)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_long_escape_test");
+    const auto powerline = MakeSeriesOverview(1);
+    const double sx = 0.23418733477592468, sy = 0.9721914529800415;
+    // The SIM take-off point, 1.35 m below and beside conductor 4.
+    const iii_drone::types::point_t start(0.034F, -0.0005F, 2.095F);
+    const iii_drone::types::point_t goal = CorridorPoint(sx, sy, -12.0, 150.0, 2.0);
+    iii_drone::control::CableAwareTrajectoryPlanner planner(MakeStagingPlannerConfiguration(), node.get());
+    ASSERT_FALSE(planner.pointIsSafe(start, powerline));
+    const iii_drone::control::State start_state(
+      start, iii_drone::types::vector_t::Zero(), 0.0, iii_drone::types::vector_t::Zero(),
+      rclcpp::Time(100, 0, RCL_ROS_TIME));
+    ASSERT_NO_THROW(planner.ComputeReferenceTrajectory(
+      start_state, iii_drone::control::Reference(goal, 0.0), powerline, true, 0.5))
+      << planner.LastPlanSummary().Describe();
+    EXPECT_EQ(planner.LastPlanSummary().path_kind, "section A*") << planner.LastPlanSummary().Describe();
+    const auto measured = IndependentlyMeasure(planner.active_trajectory_, powerline, 2.0);
+    EXPECT_LE(measured.worst_shortfall_m, iii_drone::control::cable_clearance::kValidationToleranceM)
+      << measured.where;
   }
   if (initialized_here) rclcpp::shutdown();
 }
