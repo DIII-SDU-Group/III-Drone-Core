@@ -39,6 +39,22 @@ double shortestYawError(double current_yaw, double target_yaw) {
 
 }  // namespace
 
+std::string iii_drone::control::maneuver::DescribeWaypointPathRests(
+    const std::vector<WaypointPathWaypoint> & waypoints, bool repeat
+) {
+    // The reference comes to rest at every Stop waypoint before the last
+    // (a non-repeating path also ends at rest at its last waypoint).
+    std::string indices;
+    const std::size_t inner = repeat ? waypoints.size() : (waypoints.empty() ? 0 : waypoints.size() - 1);
+    for (std::size_t index = 0; index < inner; ++index) {
+        if (waypoints[index].transition != WaypointTransition::Stop) continue;
+        indices += (indices.empty() ? "" : ", ") + std::to_string(index);
+    }
+    if (indices.empty()) return "no rest before the end (every corner blended)";
+    return "rests at waypoint(s) " + indices + " of " + std::to_string(waypoints.size()) +
+        " (Stop transitions requested by the goal)";
+}
+
 void WaypointPathTerminalStopProof::reset() {
     settled_since_.reset();
     yaw_rate_.reset();
@@ -248,12 +264,15 @@ void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
         active_sample_ = plan_.sample(0.0);
         execution_start_time_ = node()->now();
         has_failed_ = false;
+        // The planned rests name every mid-route stop of the reference in
+        // the flight record (a dip to zero speed there is planned).
         RCLCPP_INFO(
             node()->get_logger(),
-            "FollowWaypointPath: planned prefix %.2fs, loop %.2fs, repeat=%s",
+            "FollowWaypointPath: planned prefix %.2fs, loop %.2fs, repeat=%s; %s",
             plan_.prefixDurationS(),
             plan_.loopDurationS(),
-            params.repeat ? "true" : "false"
+            params.repeat ? "true" : "false",
+            DescribeWaypointPathRests(active_waypoints_, active_repeat_).c_str()
         );
     } catch (const std::exception & error) {
         has_failed_ = true;
@@ -371,7 +390,9 @@ bool FollowWaypointPathManeuverServer::rebaseExecution(
         active_sample_ = plan_.sample(0.0);
         execution_start_time_ = node()->now();
         has_failed_ = false;
-        reason = "replanned remaining waypoint path from stopped state";
+        reason = "replanned remaining waypoint path from stopped state (planned prefix " +
+            std::to_string(plan_.prefixDurationS()) + " s; " +
+            DescribeWaypointPathRests(active_waypoints_, active_repeat_) + ")";
         return true;
     } catch (const std::exception & error) {
         reason = std::string("waypoint replan failed: ") + error.what();

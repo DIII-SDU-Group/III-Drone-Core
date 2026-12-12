@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <iii_drone_configuration/configuration.hpp>
 #include <iii_drone_interfaces/action/follow_waypoint_path.hpp>
@@ -17,6 +18,15 @@
 #include <iii_drone_core/control/windowed_mean_filter.hpp>
 
 namespace iii_drone::control::maneuver {
+
+/**
+ * Where a waypoint path's reference comes to rest before its end, for the
+ * planning log line: "rests at waypoint(s) 0 of 2 (Stop transitions requested
+ * by the goal)", or "no rest before the end (every corner blended)". A
+ * non-repeating path's last waypoint is its end, not listed.
+ */
+std::string DescribeWaypointPathRests(
+    const std::vector<WaypointPathWaypoint> & waypoints, bool repeat);
 
 // Tracks a settled terminal arrival across completion polls in the vehicle's
 // time (utils::VehicleNow: simulation time under use_sim_time, else steady):
