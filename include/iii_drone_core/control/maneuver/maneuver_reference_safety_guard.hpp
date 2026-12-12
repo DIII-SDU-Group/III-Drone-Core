@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <cmath>
 #include <functional>
 #include <optional>
@@ -36,6 +37,11 @@ struct ManeuverReferenceSafetyEvaluation {
     ManeuverReferenceSafetyDecision decision = ManeuverReferenceSafetyDecision::HOLD_LAST;
     std::string reason;
     double reference_age_s = 0.0;
+    // How far apart the producer stamped the previous and this reference (its
+    // own clock; NaN when either has no stamp). Against reference_age_s (the
+    // consumer's gap) it shows a consumer that sampled every n-th reference
+    // (W7 6.4: produced 0.248 s apart, compared 0.200 s apart).
+    double producer_gap_s = std::numeric_limits<double>::quiet_NaN();
     double position_error_m = 0.0;
     double position_limit_m = 0.0;
     double velocity_error_m_s = 0.0;

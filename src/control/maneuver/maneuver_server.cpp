@@ -881,11 +881,18 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("goal_id", goalUuidToString(uuid));
         decision.text("decision", "ACCEPT_AND_EXECUTE");
         decision.commit();
-        RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and executing goal", action_name_.c_str());
+        // INFO: the aircraft profiles log the controller at INFO; a goal's
+        // acceptance with its request names which request held the server
+        // when a later goal finds it busy (the 2026-12-11 lock race).
+        RCLCPP_INFO(  // log: per-request
+            node_->get_logger(), "%s goal accepted: request %s, executes now (goal %s)",
+            action_name_.c_str(), goal->request_identity.c_str(), goalUuidToString(uuid).c_str());
         return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
     }
 
-    RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::handleGoal(): %s: Accepting and deferring goal", action_name_.c_str());
+    RCLCPP_INFO(  // log: per-request
+        node_->get_logger(), "%s goal accepted: request %s, queued behind the current maneuver (goal %s)",
+        action_name_.c_str(), goal->request_identity.c_str(), goalUuidToString(uuid).c_str());
 
     auto decision = iii_drone::diagnostics::HilTrace::event("maneuver_server_goal_decision");
     decision.text("endpoint", action_name_);
