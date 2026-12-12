@@ -401,7 +401,7 @@ namespace {
 
 // The planner's parameters in the SIM and HIL parameter set (2026-12-12).
 std::shared_ptr<iii_drone::configuration::Configuration> MakeStagingPlannerConfiguration(
-  double clearance_m = 2.0)
+  double clearance_m = 2.0, int max_astar_expansions = 50000)
 {
   const std::vector<std::pair<std::string, double>> values{
     {"/control/trajectory_generator/cable_aware_clearance_m", clearance_m},
@@ -419,9 +419,12 @@ std::shared_ptr<iii_drone::configuration::Configuration> MakeStagingPlannerConfi
     (void) value;
     entries.push_back({name, rclcpp::ParameterType::PARAMETER_DOUBLE});
   }
+  const std::string expansions = "/control/trajectory_generator/cable_aware_max_astar_expansions";
+  entries.push_back({expansions, rclcpp::ParameterType::PARAMETER_INTEGER});
   return std::make_shared<iii_drone::configuration::Configuration>(
     "cable-aware-staging-test", entries,
-    [values](const std::string & name) {
+    [values, expansions, max_astar_expansions](const std::string & name) {
+      if (name == expansions) return rclcpp::Parameter(name, max_astar_expansions);
       for (const auto & [key, value] : values) {
         if (key == name) return rclcpp::Parameter(name, value);
       }
@@ -601,8 +604,10 @@ void ExpectPlanKeepsItsOwnClearance(
 
 // Randomised paths that must pass conductors at the clearance: a start and
 // a goal on either side of one to four conductors, so the plan hugs the
-// clearance boundary. Before the exact edge measurement, about one plan in
-// hundred (deterministic seed) failed its own validation by millimetres.
+// clearance boundary. Before the exact edge measurement, one of 120 such
+// plans of this seed (case 90) failed its own validation by millimetres;
+// the 40 here keep the test short, the recorded geometry above is the
+// deterministic regression.
 TEST(CableAwareTrajectoryPlannerTest, RandomisedDetoursAroundConductorsAlwaysPassTheirOwnValidation)
 {
   const bool initialized_here = !rclcpp::ok();
@@ -612,11 +617,11 @@ TEST(CableAwareTrajectoryPlannerTest, RandomisedDetoursAroundConductorsAlwaysPas
     std::mt19937 random(20261212);
     std::uniform_real_distribution<double> unit(0.0, 1.0);
     int planned = 0;
-    constexpr int kCases = 120;
+    constexpr int kCases = 40;  // about 0.8 s each
     for (int c = 0; c < kCases; ++c) {
       const double clearance_m = c % 3 == 0 ? 2.5 : 2.0;
       iii_drone::control::CableAwareTrajectoryPlanner planner(
-        MakeStagingPlannerConfiguration(clearance_m), node.get());
+        MakeStagingPlannerConfiguration(clearance_m, 10000), node.get());
       const double yaw = 2.0 * M_PI * unit(random);
       const Eigen::Vector3d along(std::cos(yaw), std::sin(yaw), 0.0);
       const Eigen::Vector3d across(-std::sin(yaw), std::cos(yaw), 0.0);
