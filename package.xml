@@ -44,6 +44,7 @@
   <depend>rosbag2_transport</depend>
   <depend>rosbag2_cpp</depend>
   <depend>ament_index_cpp</depend>
+  <depend>rcutils</depend>
 
   <exec_depend>rclpy</exec_depend>
   <!-- The charger/gripper driver loads III's bench interlock (iii_drone_core.payload). -->
