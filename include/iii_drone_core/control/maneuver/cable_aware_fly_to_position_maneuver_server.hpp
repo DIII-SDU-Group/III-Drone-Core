@@ -7,6 +7,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
+#include <chrono>
 #include <optional>
 #include <mutex>
 
@@ -87,12 +88,32 @@ namespace maneuver {
         iii_drone::configuration::Configuration::SharedPtr configuration_;
         iii_drone::control::TrajectoryGeneratorClient::SharedPtr trajectory_generator_client_;
         iii_drone::utils::Atomic<iii_drone::control::Reference> target_reference_;
-        // While the initial plan is computed: the predecessor's terminal rest
-        // command if this maneuver continues from one, else the current state.
-        iii_drone::control::Reference planningHoldReference(const State & state) const;
+        // The fixed point the vehicle holds while the initial plan is
+        // computed, and where the plan starts: the predecessor's terminal
+        // rest command if this maneuver continues from one, else the
+        // measured position (and yaw) when planning began, at rest. The plan
+        // starts exactly there, so the planned stream continues the hold
+        // however long the plan took.
+        iii_drone::control::Reference planningAnchor(const State & state) const;
+        iii_drone::control::Reference planningHoldReference() const;
+        // The plan's start state at the anchor.
+        iii_drone::control::State planningStartState(
+            const iii_drone::control::Reference & anchor, const State & state) const;
+        // The lowest altitude the plan may reach: the ground estimate plus
+        // the minimum target altitude.
+        std::optional<double> planningAltitudeFloor() const;
+        // The planning time limit (read at use) and how long the initial plan
+        // has taken so far.
+        double planningTimeLimit() const;
+        double planningElapsed() const;
 
         iii_drone::utils::Atomic<bool> first_iteration_ = true;
         iii_drone::utils::Atomic<bool> waiting_for_initial_plan_ = false;
+        mutable std::mutex planning_mutex_;
+        std::optional<iii_drone::control::Reference> planning_anchor_;
+        std::chrono::steady_clock::time_point planning_started_{};
+        // Initial plans requested for this goal (a rebase plans again).
+        int plans_requested_ = 0;
         // The predecessor's terminal-hold rest command when this maneuver
         // continues from it; held while the initial plan is computed so the
         // command stays continuous with what the vehicle was holding.

@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
+#include <optional>
 #include <random>
+#include <string>
+#include <vector>
 
 #include <eigen3/Eigen/Core>
 
@@ -734,6 +738,201 @@ TEST(CableAwareTrajectoryPlannerTest, EscapesFromAnywhereAroundTheTakeOffPointPl
     }
     EXPECT_GT(inside, 50);
     EXPECT_EQ(planned, inside) << "a start inside the clearance gets a bounded exit path";
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+namespace {
+
+// N79's SIM series (int2 2026-12-12, series 1 _14-42-34Z and series 2
+// _14-59-38Z): the stored overviews, recorded on the series' overview step.
+iii_drone::adapters::PowerlineAdapter MakeSeriesOverview(int series)
+{
+  const std::vector<iii_drone::types::point_t> positions = series == 1
+    ? std::vector<iii_drone::types::point_t>{
+        {-0.04966213053742063F, -1.658194151354921F, 9.226853370666504F},
+        {-1.621014831031082F, -1.2796877388447785F, 6.228427886962891F},
+        {1.4429229554728062F, -2.0177068292198377F, 4.321866989135742F},
+        {-1.6192437396385935F, -1.2801087859417932F, 2.4369544982910156F}}
+    : std::vector<iii_drone::types::point_t>{
+        {-0.09352844436649849F, -1.6557047642503326F, 9.130080223083496F},
+        {-1.6648811448601608F, -1.277198350847833F, 6.131654739379883F},
+        {1.3990566412900651F, -2.0152174429628733F, 4.225093841552734F},
+        {-1.6631100527603493F, -1.2776193979458537F, 2.340181350708008F}};
+  return MakeConductors(positions, std::atan2(0.9721914529800415, 0.23418733477592468));
+}
+
+struct SeriesPair {
+  const char * name;
+  int series;
+  iii_drone::types::point_t start;
+  iii_drone::types::vector_t velocity;
+  iii_drone::types::point_t goal;
+  double yaw;
+  // The planning time each recorded in SIM (the Debug -O0 planner, under
+  // the SIM's load); 0 for the synthetic far crossings.
+  double recorded_s;
+};
+
+// The slowest plans of the series (each crossing the corridor or flying over
+// it) and the low crossing that went under the lowest conductor at ground
+// level; the start is the vehicle's position when the plan was requested,
+// the goal the dispatched target.
+const std::vector<SeriesPair> & SeriesWorstCases()
+{
+  static const std::vector<SeriesPair> pairs{
+    {"s1 to positive_side_low_beside_lowest", 1, {5.939736843109131F, 1.8228471279144287F, 7.0695343017578125F},
+      {0.02936827763915062F, 0.10619151592254639F, 0.001036825473420322F}, {-4.237F, -1.037F, 2.497F}, 1.334, 3.4},
+    {"s1 to_activation5_start_outside (plan 3)", 1, {7.640288352966309F, -1.1651583909988403F, 11.454511642456055F},
+      {0.0023758509196341038F, -0.0005009721498936415F, -0.002575507154688239F}, {-3.079F, 1.839F, 2.517F}, -4.949, 7.249},
+    {"s1 activation5_start_to_low_entry_side", 1, {-2.9649693965911865F, 1.7818305492401123F, 2.087169647216797F},
+      {-0.015107451938092709F, -0.0013842397602275014F, 0.0807228535413742F}, {4.94F, -4.34F, 1.831F}, -0.443, 0.75},
+    {"s1 random_1", 1, {4.022537708282471F, -1.9919581413269043F, 2.605487823486328F},
+      {-0.01069263182580471F, 0.09105189889669418F, -0.00395286176353693F}, {-3.762F, 2.489F, 2.568F}, 1.334, 0.85},
+    {"s1 random_3 (plan 3)", 1, {5.197030544281006F, -3.93613600730896F, 7.787054061889648F},
+      {0.007601337973028421F, -0.005746310576796532F, 0.04765697196125984F}, {-5.124F, -0.337F, 4.225F}, 1.334, 7.801},
+    {"s2 to_activation5_start_outside (plan 4)", 2, {8.109493255615234F, -1.0423539876937866F, 11.315807342529297F},
+      {0.00156114692799747F, -0.0023763179779052734F, -0.0038151226472109556F}, {-3.121F, 1.849F, 2.42F}, -4.949, 7.4},
+    {"s2 back_to_low_entry_side", 2, {-5.232587814331055F, -0.25243309140205383F, 4.200252532958984F},
+      {-0.09693973511457443F, 0.05636147782206535F, 0.009054488502442837F}, {4.865F, -4.353F, 1.649F}, -0.447, 1.55},
+    // 64 m across the corridor at 2.5 m (the floor sends it over the top)
+    // and 64 m from above it on one side to low on the other.
+    {"far low crossing", 1, {-19.621039628982544F, 25.298512428998947F, 2.5F},
+      {0.0F, 0.0F, 0.0F}, {19.621039628982544F, -25.298512428998947F, 2.5F}, 0.0, 0.0},
+    {"far top-to-low crossing", 1, {-28.98853302001953F, -13.589145690202713F, 11.5F},
+      {0.0F, 0.0F, 0.0F}, {28.98853302001953F, 13.589145690202713F, 1.8F}, 0.0, 0.0},
+  };
+  return pairs;
+}
+
+}  // namespace
+
+// N84 (2026-12-12): these crossings took 0.75 to 7.8 s to plan in SIM (the
+// Debug runtime compiled the planner unoptimized) and the slow ones were
+// planned again and again. Every one now plans in milliseconds, keeps its
+// own clearance by an independent exact measurement, and never descends
+// below the altitude floor (the SIM ground estimate 0 plus the 0.5 m
+// minimum target altitude). The A* search sizes are deterministic.
+TEST(CableAwareTrajectoryPlannerTest, RecordedSeriesWorstCasesPlanFastWithinTheirClearance)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_series_worst_cases_test");
+    constexpr double kFloor = 0.5;
+    for (const auto & pair : SeriesWorstCases()) {
+      iii_drone::control::CableAwareTrajectoryPlanner planner(MakeStagingPlannerConfiguration(), node.get());
+      const auto powerline = MakeSeriesOverview(pair.series);
+      const iii_drone::control::State start_state(
+        pair.start, pair.velocity, 0.0, iii_drone::types::vector_t::Zero(), rclcpp::Time(100, 0, RCL_ROS_TIME));
+      const iii_drone::control::Reference goal_reference(pair.goal, pair.yaw);
+      const auto started = std::chrono::steady_clock::now();
+      try {
+        planner.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true, kFloor);
+      } catch (const std::exception & error) {
+        ADD_FAILURE() << pair.name << ": " << error.what();
+        continue;
+      }
+      const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+      const auto & summary = planner.LastPlanSummary();
+      const bool far = pair.recorded_s == 0.0;
+      // About 0.015 s (recorded) and 0.12 s (far) on one workstation core;
+      // the bounds leave room for a loaded test machine.
+      EXPECT_LT(elapsed_s, far ? 2.0 : 0.5) << pair.name << ": " << summary.Describe();
+      EXPECT_EQ(summary.path_kind, "A*") << pair.name << ": " << summary.Describe();
+      EXPECT_LE(summary.expansions, far ? 40000 : 6000) << pair.name << ": " << summary.Describe();
+      EXPECT_TRUE(summary.succeeded);
+      const auto measured = IndependentlyMeasure(planner.active_trajectory_, powerline, 2.0);
+      EXPECT_LE(measured.worst_shortfall_m, iii_drone::control::cable_clearance::kValidationToleranceM)
+        << pair.name << ": " << measured.where;
+      const double floor = std::min<double>(kFloor, std::min(pair.start.z(), pair.goal.z()));
+      for (const auto & reference : planner.active_trajectory_.references()) {
+        ASSERT_GE(reference.position().z(), floor - 1.0e-4) << pair.name;
+      }
+    }
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+// N79 SIM series 1 (int2 2026-12-12_14-42-34Z): the crossing from the high
+// negative side to the low positive side was planned under the lowest
+// conductor (2.44 m up) down to z -0.06 m and flown to z 0.00 m, along the
+// ground. The grid's bottom was 3 m below the lowest terminal or conductor.
+// Now the path stays above the altitude floor, or above the lower terminal
+// without one, and goes over the top instead.
+TEST(CableAwareTrajectoryPlannerTest, TheAltitudeFloorKeepsALowCrossingOffTheGround)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_altitude_floor_test");
+    const auto & pair = SeriesWorstCases().front();
+    const auto powerline = MakeSeriesOverview(pair.series);
+    const iii_drone::control::State start_state(
+      pair.start, pair.velocity, 0.0, iii_drone::types::vector_t::Zero(), rclcpp::Time(100, 0, RCL_ROS_TIME));
+    const iii_drone::control::Reference goal_reference(pair.goal, pair.yaw);
+    for (const std::optional<double> floor : {std::optional<double>(0.5), std::optional<double>()}) {
+      iii_drone::control::CableAwareTrajectoryPlanner planner(MakeStagingPlannerConfiguration(), node.get());
+      ASSERT_NO_THROW(planner.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true, floor));
+      double lowest = std::numeric_limits<double>::infinity();
+      for (const auto & reference : planner.active_trajectory_.references()) {
+        lowest = std::min<double>(lowest, reference.position().z());
+      }
+      const double expected_floor = floor ? *floor : static_cast<double>(pair.goal.z());
+      EXPECT_GE(lowest, expected_floor - 1.0e-4) << planner.LastPlanSummary().Describe();
+      // The lowest conductor hangs 2.44 m up: no way under it above 0.5 m.
+      EXPECT_GE(lowest, 2.0) << planner.LastPlanSummary().Describe();
+      EXPECT_NEAR(planner.LastPlanSummary().floor_z_m,
+        floor ? *floor : static_cast<double>(pair.goal.z()), 1.0e-5);
+    }
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+// A plan that cannot finish within the planning time limit fails, naming the
+// limit, its duration and the search so far, instead of holding the vehicle
+// for as long as the search takes.
+TEST(CableAwareTrajectoryPlannerTest, APlanBeyondItsTimeLimitFailsWithItsDuration)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_time_limit_test");
+    auto base = MakeStagingPlannerConfiguration();
+    const std::string limit_name = "/control/trajectory_generator/cable_aware_planning_time_limit_s";
+    std::vector<iii_drone::configuration::configuration_entry_t> entries{
+      {limit_name, rclcpp::ParameterType::PARAMETER_DOUBLE}};
+    for (const auto & name : {
+           "/control/trajectory_generator/cable_aware_clearance_m",
+           "/control/trajectory_generator/cable_aware_grid_resolution_m",
+           "/control/trajectory_generator/cable_aware_grid_margin_m",
+           "/control/dt"}) {
+      entries.push_back({name, rclcpp::ParameterType::PARAMETER_DOUBLE});
+    }
+    auto config = std::make_shared<iii_drone::configuration::Configuration>(
+      "cable-aware-time-limit-test", entries, [base, limit_name](const std::string & name) {
+        if (name == limit_name) return rclcpp::Parameter(name, 0.002);
+        return base->GetParameter(name);
+      });
+    iii_drone::control::CableAwareTrajectoryPlanner planner(config, node.get());
+    const auto & pair = SeriesWorstCases()[7];  // the far low crossing: tens of ms
+    const auto powerline = MakeSeriesOverview(pair.series);
+    const iii_drone::control::State start_state(
+      pair.start, pair.velocity, 0.0, iii_drone::types::vector_t::Zero(), rclcpp::Time(100, 0, RCL_ROS_TIME));
+    try {
+      planner.ComputeReferenceTrajectory(
+        start_state, iii_drone::control::Reference(pair.goal, pair.yaw), powerline, true, 0.5);
+      FAIL() << "the plan finished within 2 ms: " << planner.LastPlanSummary().Describe();
+    } catch (const std::exception & error) {
+      const std::string what = error.what();
+      EXPECT_NE(what.find("planning exceeded its 0.0 s time limit"), std::string::npos) << what;
+      EXPECT_NE(what.find(limit_name), std::string::npos) << what;
+      EXPECT_NE(what.find("failed:"), std::string::npos) << "the summary follows: " << what;
+    }
+    EXPECT_FALSE(planner.LastPlanSummary().succeeded);
+    EXPECT_GT(planner.LastPlanSummary().wall_s, 0.002);
+    EXPECT_LT(planner.LastPlanSummary().wall_s, 0.5);
+    EXPECT_FALSE(planner.has_active_trajectory_);
   }
   if (initialized_here) rclcpp::shutdown();
 }

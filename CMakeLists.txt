@@ -235,12 +235,17 @@ set(III_DRONE_LIBRARY_SOURCES
 
 )
 
+# The runtime (SIM, HIL and the Pi's cross-build) is a Debug build. The
+# cable-aware A* planner is Eigen-heavy search code that runs about 100 times
+# slower unoptimized: the recorded worst case took 2.9 s per plan on one
+# workstation core at -O0 and 0.03 s at -O2 (N84, 2026-12-12).
 option(III_DRONE_OPTIMIZE_CONTROL_KERNELS
-  "Optimize the bounded trajectory planner and stop kernels in Debug builds" ON)
+  "Optimize the bounded trajectory planner, the cable-aware planner and stop kernels in Debug builds" ON)
 if(III_DRONE_OPTIMIZE_CONTROL_KERNELS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   set_property(SOURCE
     "${PROJECT_SOURCE_DIR}/src/control/trajectory_interpolator.cpp"
     "${PROJECT_SOURCE_DIR}/src/control/kinematic_stop_trajectory.cpp"
+    "${PROJECT_SOURCE_DIR}/src/control/cable_aware_trajectory_planner.cpp"
     APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>"
   )
 endif()
@@ -607,6 +612,9 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_cable_aware_trajectory_planner_test
     test/control/cable_aware_trajectory_planner_test.cpp
   )
+  iii_drone_core_add_isolated_gtest(iii_drone_core_cable_aware_planning_start_test
+    test/control/cable_aware_planning_start_test.cpp
+  )
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_straight_path_cable_guard_test
     test/control/straight_path_cable_guard_test.cpp
@@ -778,7 +786,8 @@ if (BUILD_TESTING)
   # under the parallel load (ctest -LE timing, then -L timing).
   foreach(timing_test
       iii_drone_core_odometry_ingress_starvation_test
-      iii_drone_core_maneuver_reference_client_transaction_test)
+      iii_drone_core_maneuver_reference_client_transaction_test
+      iii_drone_core_cable_aware_planning_start_test)
     if(TEST ${timing_test})
       set_property(TEST ${timing_test} APPEND PROPERTY LABELS timing)
     endif()
@@ -844,6 +853,11 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_straight_path_cable_guard_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_straight_path_cable_guard_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_straight_path_cable_guard_test ${dependencies})
+  endif()
+  if(TARGET iii_drone_core_cable_aware_planning_start_test)
+    target_include_directories(iii_drone_core_cable_aware_planning_start_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_cable_aware_planning_start_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_cable_aware_planning_start_test ${dependencies})
   endif()
   if(TARGET iii_drone_core_cable_aware_trajectory_planner_test)
     target_include_directories(iii_drone_core_cable_aware_trajectory_planner_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
