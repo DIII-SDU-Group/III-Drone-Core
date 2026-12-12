@@ -101,6 +101,7 @@ set(III_DRONE_LIBRARY_HEADERS
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/reference.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/reference_trajectory.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/kinematic_stop_trajectory.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/cable_clearance.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/cable_aware_trajectory_planner.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/straight_path_cable_guard.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/trajectory_generator_client.hpp"

@@ -11374,3 +11374,41 @@ TEST(ManeuverReferenceClientTransaction, AReferenceFaultDuringAnObjectStopEndsIn
     EXPECT_FALSE(fixture.client.object_stop_);
     EXPECT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestC));
 }
+
+// A cable-aware target is admitted at least the clearance plus the hold's
+// 1 mm numeric margin from every conductor; held against a refreshed stored
+// overview it can measure a hair inside that margin. The hold then keeps the
+// target without correction authority (radius 0) while the vehicle stays
+// outside the margin, instead of failing at once with a negative radius. A
+// measured position inside the margin still fails, and the reason carries
+// the distances.
+TEST(TerminalTrackingHoldClearance, ATargetInsideTheNumericMarginHoldsWithoutCorrection) {
+    RclcppContext context;
+    TerminalCompletionFixture fixture("terminal_hold_margin_clamp");
+    // Distance to the conductor grows with x: 2.0005 m at the target.
+    const auto clearance = [](const point_t & position) {
+        return 2.0005 + (static_cast<double>(position.x()) - 0.24);
+    };
+    auto hold = std::make_shared<iii_drone::control::maneuver::TerminalTrackingHold>(
+        Reference(point_t(0.24F, 0.0F, 0.0F), 0.0), fixture.awareness,
+        fixture.node.get_clock(), clearance, 2.0);
+    const auto store = [&](float x, uint64_t source_us) {
+        iii_drone::control::MeasuredOdometrySnapshot measured;
+        measured.receipt_stamp = fixture.node.now();
+        measured.state = iii_drone::control::State(
+            point_t(x, 0.0F, 0.0F), vector_t::Zero(), 0.0, vector_t::Zero(), measured.receipt_stamp);
+        measured.source_sample_timestamp_us = source_us;
+        fixture.awareness->measured_odometry_.Store(
+            std::optional<iii_drone::control::MeasuredOdometrySnapshot>(measured));
+    };
+    store(0.30F, 2000000);
+    (void)hold->GetReference();
+    EXPECT_EQ(hold->phase(), iii_drone::control::maneuver::TerminalTrackingHold::Phase::Tracking)
+        << hold->failureReason();
+
+    store(0.24F, 2050000);
+    (void)hold->GetReference();
+    EXPECT_NE(hold->phase(), iii_drone::control::maneuver::TerminalTrackingHold::Phase::Tracking);
+    EXPECT_NE(hold->failureReason().find("measured 2.0005 m, target 2.0005 m, required 2.0010 m"),
+        std::string::npos) << hold->failureReason();
+}

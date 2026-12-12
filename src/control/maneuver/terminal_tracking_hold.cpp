@@ -1,7 +1,10 @@
 #include <iii_drone_core/control/maneuver/terminal_tracking_hold.hpp>
 
+#include <iii_drone_core/control/cable_clearance.hpp>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <stdexcept>
 
@@ -101,17 +104,27 @@ Reference TerminalTrackingHold::GetReference() {
     }
     double radius_m = 0.4;
     if (minimum_cable_distance_) {
-        constexpr double numeric_margin_m = 1.0e-3;
+        // The commanded position keeps the planners' numeric margin (1 mm)
+        // outside the clearance. A cable-aware target is admitted only that
+        // far out (CableAwareFlyToPositionManeuverServer), so a target the
+        // vehicle holds exactly leaves a correction radius >= 0; the radius
+        // is clamped at 0 for rounding of a target on that boundary.
+        constexpr double numeric_margin_m = iii_drone::control::cable_clearance::kPlanningMarginM;
         const double nominal_clearance_m = minimum_cable_distance_(nominal_.position());
         const double measured_clearance_m = minimum_cable_distance_(measured->state.position());
         if (!std::isfinite(nominal_clearance_m) || !std::isfinite(measured_clearance_m) ||
             measured_clearance_m < required_clearance_m + numeric_margin_m) {
-            beginFailure("measured cable clearance is invalid or exhausted", now);
+            char reason[256];
+            std::snprintf(reason, sizeof(reason),
+                "measured cable clearance is invalid or exhausted: measured %.4f m, target %.4f m, "
+                "required %.4f m (clearance %.3f m + 1 mm)",
+                measured_clearance_m, nominal_clearance_m,
+                required_clearance_m + numeric_margin_m, required_clearance_m);
+            beginFailure(reason, now);
             return last_command_;
         }
-        radius_m = std::min(
-            radius_m, nominal_clearance_m - required_clearance_m - numeric_margin_m
-        );
+        radius_m = std::clamp(
+            nominal_clearance_m - required_clearance_m - numeric_margin_m, 0.0, radius_m);
     }
     Reference command;
     std::string reason;

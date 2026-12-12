@@ -11,6 +11,7 @@
 #include <iii_drone_core/control/cable_aware_trajectory_planner.hpp>
 #undef private
 
+#include <iii_drone_core/control/cable_clearance.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
 #include <iii_drone_core/utils/math.hpp>
 #include <iii_drone_core/utils/types.hpp>
@@ -327,8 +328,13 @@ TEST(CableAwareTrajectoryPlannerTest, AClearanceFailureNamesTheFirstUnsafeRefere
     trajectory, powerline,
     iii_drone::types::point_t(0.0F, 0.0F, 0.0F), iii_drone::types::point_t(0.0F, 0.0F, 4.5F),
     false, false);
-  EXPECT_NE(description.find("line 1"), std::string::npos) << description;
-  EXPECT_NE(description.find("clearance 1.00 m"), std::string::npos) << description;
+  EXPECT_NE(description.find("from line 1"), std::string::npos) << description;
+  EXPECT_NE(description.find("clearance 1.000 m"), std::string::npos) << description;
+  // Enough digits to see a millimetre shortfall, and where the line runs.
+  EXPECT_NE(description.find("is 0.50000 m from line 1 (required 0.99990 m"), std::string::npos)
+    << description;
+  EXPECT_NE(description.find("line 1 passes [0.0000, 0.0000, 5.0000] along [1.0000, 0.0000, 0]"),
+    std::string::npos) << description;
 
   const iii_drone::control::ReferenceTrajectory safe({
     iii_drone::control::Reference(iii_drone::types::point_t(0.0F, 0.0F, 0.0F), 0.0),
@@ -537,6 +543,192 @@ TEST(CableAwareTrajectoryPlannerTest, RecordedSimStagingFromTheTakeOffPointPlans
     }
     const auto measured = IndependentlyMeasure(planner.active_trajectory_, powerline, 2.0);
     EXPECT_LE(measured.worst_shortfall_m, 1.0e-6) << measured.where;
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+namespace {
+
+iii_drone::adapters::PowerlineAdapter MakeConductors(
+  const std::vector<iii_drone::types::point_t> & positions, double yaw)
+{
+  const rclcpp::Time stamp(0, 0, RCL_ROS_TIME);
+  const auto identity = iii_drone::math::eulToQuat(iii_drone::types::euler_angles_t(0.0F, 0.0F, 0.0F));
+  std::vector<iii_drone::adapters::SingleLineAdapter> lines;
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    lines.emplace_back(stamp, "world", static_cast<int>(i + 1), positions[i], positions[i], identity, true);
+  }
+  return iii_drone::adapters::PowerlineAdapter(
+    stamp, lines,
+    iii_drone::types::createPlane(
+      positions.front(),
+      iii_drone::types::vector_t(static_cast<float>(std::cos(yaw)), static_cast<float>(std::sin(yaw)), 0.0F)));
+}
+
+// Plans from start to goal and checks the outcome: a plan the planner
+// returns keeps the clearance by an independent exact measurement, and a
+// plan never fails its own validation.
+void ExpectPlanKeepsItsOwnClearance(
+  iii_drone::control::CableAwareTrajectoryPlanner & planner,
+  const iii_drone::adapters::PowerlineAdapter & powerline,
+  const iii_drone::types::point_t & start,
+  const iii_drone::types::point_t & goal,
+  double clearance_m,
+  const std::string & label,
+  int & planned)
+{
+  const iii_drone::control::State start_state(
+    start, iii_drone::types::vector_t::Zero(), 0.0, iii_drone::types::vector_t::Zero(),
+    rclcpp::Time(100, 0, RCL_ROS_TIME));
+  const iii_drone::control::Reference goal_reference(goal, 0.3);
+  try {
+    planner.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true);
+  } catch (const std::exception & error) {
+    const std::string what = error.what();
+    // Refusing an impossible request is fine; refusing its own plan is not.
+    EXPECT_EQ(what.find("generated trajectory violates cable clearance"), std::string::npos)
+      << label << ": " << what;
+    EXPECT_EQ(what.find("exact"), std::string::npos) << label << ": " << what;
+    return;
+  }
+  ++planned;
+  const auto measured = IndependentlyMeasure(planner.active_trajectory_, powerline, clearance_m);
+  EXPECT_LE(measured.worst_shortfall_m, iii_drone::control::cable_clearance::kValidationToleranceM)
+    << label << ": " << measured.where;
+}
+
+}  // namespace
+
+// Randomised paths that must pass conductors at the clearance: a start and
+// a goal on either side of one to four conductors, so the plan hugs the
+// clearance boundary. Before the exact edge measurement, about one plan in
+// hundred (deterministic seed) failed its own validation by millimetres.
+TEST(CableAwareTrajectoryPlannerTest, RandomisedDetoursAroundConductorsAlwaysPassTheirOwnValidation)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_randomised_test");
+    std::mt19937 random(20261212);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    int planned = 0;
+    constexpr int kCases = 120;
+    for (int c = 0; c < kCases; ++c) {
+      const double clearance_m = c % 3 == 0 ? 2.5 : 2.0;
+      iii_drone::control::CableAwareTrajectoryPlanner planner(
+        MakeStagingPlannerConfiguration(clearance_m), node.get());
+      const double yaw = 2.0 * M_PI * unit(random);
+      const Eigen::Vector3d along(std::cos(yaw), std::sin(yaw), 0.0);
+      const Eigen::Vector3d across(-std::sin(yaw), std::cos(yaw), 0.0);
+      const int count = 1 + static_cast<int>(unit(random) * 4.0);
+      std::vector<iii_drone::types::point_t> conductors;
+      for (int k = 0; k < count; ++k) {
+        const Eigen::Vector3d p = across * (-2.0 + 4.0 * unit(random)) +
+          Eigen::Vector3d(0.0, 0.0, 3.0 + 6.0 * unit(random)) + along * (unit(random) - 0.5);
+        conductors.emplace_back(p.cast<float>());
+      }
+      const auto powerline = MakeConductors(conductors, yaw);
+      const double side = unit(random) < 0.5 ? -1.0 : 1.0;
+      const Eigen::Vector3d start = across * (side * (6.0 + 3.0 * unit(random))) +
+        along * (4.0 * unit(random) - 2.0) + Eigen::Vector3d(0.0, 0.0, 1.0 + 8.0 * unit(random));
+      const Eigen::Vector3d goal = across * (-side * (6.0 + 3.0 * unit(random))) +
+        along * (4.0 * unit(random) - 2.0) + Eigen::Vector3d(0.0, 0.0, 1.0 + 8.0 * unit(random));
+      ExpectPlanKeepsItsOwnClearance(
+        planner, powerline, start.cast<float>(), goal.cast<float>(), clearance_m,
+        "case " + std::to_string(c), planned);
+    }
+    // Most cases have a path; the check is about the ones that do.
+    EXPECT_GT(planned, kCases / 2);
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+// Paths that start or end exactly at the clearance: a target (or start) on
+// the clearance itself, in single precision. The plan may come as close as
+// such a terminal, never closer, and still passes its own validation.
+TEST(CableAwareTrajectoryPlannerTest, TerminalsExactlyOnTheClearancePlanAndValidate)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_boundary_test");
+    std::mt19937 random(424242);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    int planned = 0;
+    int boundary_goals = 0;
+    for (int c = 0; c < 80; ++c) {
+      const double clearance_m = 2.0;
+      iii_drone::control::CableAwareTrajectoryPlanner planner(
+        MakeStagingPlannerConfiguration(clearance_m), node.get());
+      const double yaw = 2.0 * M_PI * unit(random);
+      const Eigen::Vector3d along(std::cos(yaw), std::sin(yaw), 0.0);
+      const Eigen::Vector3d across(-std::sin(yaw), std::cos(yaw), 0.0);
+      const Eigen::Vector3d conductor = Eigen::Vector3d(10.0 * unit(random) - 5.0, 10.0 * unit(random) - 5.0, 6.0);
+      const auto powerline = MakeConductors({conductor.cast<float>()}, yaw);
+      // A point exactly the clearance from the conductor, at a random angle
+      // around it; and one well outside.
+      const double angle = 2.0 * M_PI * unit(random);
+      const Eigen::Vector3d on_boundary = conductor + along * (6.0 * unit(random) - 3.0) +
+        clearance_m * (std::cos(angle) * across + std::sin(angle) * Eigen::Vector3d::UnitZ());
+      const Eigen::Vector3d outside = conductor + along * (6.0 * unit(random) - 3.0) +
+        (clearance_m + 3.0 + 4.0 * unit(random)) *
+          (std::cos(angle + 1.0) * across + std::sin(angle + 1.0) * Eigen::Vector3d::UnitZ());
+      const iii_drone::types::point_t boundary = on_boundary.cast<float>();
+      if (!planner.pointIsSafe(boundary, powerline)) {
+        continue;  // rounded inside: a target the planner refuses
+      }
+      ++boundary_goals;
+      ExpectPlanKeepsItsOwnClearance(planner, powerline, outside.cast<float>(), boundary,
+        clearance_m, "goal case " + std::to_string(c), planned);
+      ExpectPlanKeepsItsOwnClearance(planner, powerline, boundary, outside.cast<float>(),
+        clearance_m, "start case " + std::to_string(c), planned);
+    }
+    EXPECT_GT(boundary_goals, 20);
+    // A terminal on the clearance is plannable (the detours reach it).
+    EXPECT_GE(planned, (2 * boundary_goals * 9) / 10);
+  }
+  if (initialized_here) rclcpp::shutdown();
+}
+
+// W7 env3 2026-12-12 (N76): from the SIM's take-off point, inside the
+// clearance of the lowest conductor, every staging failed 0.2 s in with "A*
+// failed to find a cable-safe path", in one environment only. The search
+// started from the start's grid-cell point, which (up to 0.43 m from the
+// start, wherever the grid fell) can lie deeper inside the clearance than an
+// escape allows; then the search ended at its first expansion, and every
+// deterministic detour passed under another conductor. The search now
+// starts from the exact start. Starts all around the recorded take-off point
+// (the grid falls differently for each) plan.
+TEST(CableAwareTrajectoryPlannerTest, EscapesFromAnywhereAroundTheTakeOffPointPlan)
+{
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) iii_drone_test::IsolatedInit();
+  {
+    auto node = std::make_unique<rclcpp_lifecycle::LifecycleNode>("cable_aware_takeoff_escape_test");
+    const auto powerline = MakeRecordedSimOverview();
+    const iii_drone::control::Reference goal_reference(
+      iii_drone::types::point_t(4.875321622013821F, -4.387724253834537F, 1.6959560140367096F),
+      -0.45517035433843755);
+    int inside = 0;
+    int planned = 0;
+    for (int ix = -2; ix <= 2; ++ix) {
+      for (int iy = -2; iy <= 2; ++iy) {
+        for (int iz = -1; iz <= 1; ++iz) {
+          iii_drone::control::CableAwareTrajectoryPlanner planner(MakeStagingPlannerConfiguration(), node.get());
+          const iii_drone::types::point_t start(
+            0.0466F + 0.13F * static_cast<float>(ix), 0.0114F + 0.13F * static_cast<float>(iy),
+            2.4843F + 0.17F * static_cast<float>(iz));
+          if (planner.pointIsSafe(start, powerline)) continue;
+          ++inside;
+          ExpectPlanKeepsItsOwnClearance(
+            planner, powerline, start, goal_reference.position(), 2.0,
+            "start [" + std::to_string(start.x()) + ", " + std::to_string(start.y()) + ", " +
+              std::to_string(start.z()) + "]", planned);
+        }
+      }
+    }
+    EXPECT_GT(inside, 50);
+    EXPECT_EQ(planned, inside) << "a start inside the clearance gets a bounded exit path";
   }
   if (initialized_here) rclcpp::shutdown();
 }

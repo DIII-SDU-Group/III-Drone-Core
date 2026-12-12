@@ -78,7 +78,7 @@ namespace maneuver {
             const iii_drone::adapters::PowerlineAdapter & powerline,
             const iii_drone::adapters::SingleLineAdapter & line
         ) const;
-        iii_drone::types::vector_t cableDirection(
+        Eigen::Vector3d cableDirection(
             const iii_drone::adapters::PowerlineAdapter & powerline,
             const iii_drone::adapters::SingleLineAdapter & line
         ) const;

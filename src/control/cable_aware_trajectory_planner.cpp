@@ -1,4 +1,5 @@
 #include <iii_drone_core/control/cable_aware_trajectory_planner.hpp>
+#include <iii_drone_core/control/cable_clearance.hpp>
 
 #include <iii_drone_core/utils/math.hpp>
 
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <optional>
 #include <queue>
 #include <stdexcept>
@@ -152,6 +154,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
         }
         const auto waypoints = planAStarPath(start_state.position(), goal_reference.position(), powerline);
         active_trajectory_ = smoothPathLeastSquares(waypoints, start_state, goal_reference);
+        trajectory_kind_ = "LLS-smoothed";
         const bool start_requires_terminal_exception = !pointIsSafe(start_state.position(), powerline);
         const bool goal_requires_terminal_exception = false;
         // The smoothed polynomial is not speed-certified: it must stay within
@@ -181,6 +184,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
                 "CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(): LLS-smoothed trajectory violates cable clearance or terminal constraints; using piecewise-linear A* trajectory."
             );
             active_trajectory_ = buildPiecewiseLinearTrajectory(waypoints, start_state, goal_reference);
+            trajectory_kind_ = "piecewise-linear";
         }
         if (!trajectoryIsSafe(
                 active_trajectory_,
@@ -316,6 +320,7 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
             )) {
             throw std::runtime_error("CableAwareTrajectoryPlanner: direct path within one grid cell violates cable clearance.");
         }
+        path_description_ = "direct 2-waypoint path (start and target in one grid cell)";
         return {start, goal};
     }
 
@@ -328,6 +333,7 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
             start_requires_terminal_exception,
             goal_requires_terminal_exception
         )) {
+        path_description_ = "direct 2-waypoint path";
         return {start, goal};
     }
 
@@ -355,6 +361,16 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         return result;
     }();
 
+    // The search runs from the exact start, not its cell's grid point. A
+    // start inside the clearance (below a conductor after a take-off) may
+    // escape no deeper than it is; its cell's point, up to 0.43 m away, can
+    // be deeper, and checked as the start it ended the search at its first
+    // expansion: "A* failed to find a cable-safe path" 0.2 s in, depending
+    // only on where the grid fell (W7 env3 2026-12-12, N76).
+    auto nodePoint = [&](const GridIndex & index) {
+        return index == start_index ? start : toPoint(index);
+    };
+
     // Each cell is a neighbour of up to 26 others: check its point once.
     // A segment between two checked cells needs only its interior samples.
     std::unordered_map<GridIndex, bool, GridIndexHash> cell_safe;
@@ -368,16 +384,11 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         cell_safe.emplace(index, safe);
         return safe;
     };
-    auto segmentInteriorIsSafe = [&](const point_t & a, const point_t & b) {
-        const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
-        for (int i = 1; i < samples; ++i) {
-            if (!pointIsSafeForPlanning(
-                    a + (static_cast<double>(i) / samples) * (b - a),
-                    powerline, start, goal, start_requires_terminal_exception, goal_requires_terminal_exception)) {
-                return false;
-            }
-        }
-        return true;
+    // An edge is checked by its exact closest approach to every conductor
+    // (not by samples, which miss the closest point between two of them).
+    auto edgeIsSafe = [&](const point_t & a, const point_t & b) {
+        return segmentIsSafeForPlanning(
+            a, b, powerline, start, goal, start_requires_terminal_exception, goal_requires_terminal_exception);
     };
 
     // A* reaches the goal only through its grid cell. When that cell's point
@@ -431,10 +442,12 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
                 )) {
                 throw std::runtime_error("CableAwareTrajectoryPlanner: exact final segment violates cable clearance.");
             }
+            path_description_ = std::to_string(path.size()) + "-waypoint A* path (" +
+                std::to_string(expansions) + " expansions)";
             return path;
         }
 
-        const point_t current_point = toPoint(current);
+        const point_t current_point = nodePoint(current);
         if (!cellIsSafe(current, current_point)) {
             continue;
         }
@@ -444,9 +457,9 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
                 continue;
             }
 
-            const point_t next_point = toPoint(next);
+            const point_t next_point = nodePoint(next);
             // The samples of segmentIsSafeForPlanning, both ends cached.
-            if (!cellIsSafe(next, next_point) || !segmentInteriorIsSafe(current_point, next_point)) {
+            if (!cellIsSafe(next, next_point) || !edgeIsSafe(current_point, next_point)) {
                 continue;
             }
 
@@ -460,6 +473,7 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         }
     }
 
+    std::map<std::pair<double, bool>, std::string> detour_refusals;
     auto deterministicDetour = [&](double side_sign, bool use_top_detour) -> std::optional<std::vector<point_t>> {
         const double side_coordinate = side_sign < 0.0
             ? min_cross_corridor_coordinate - clearance() - margin
@@ -498,25 +512,19 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         }
 
         for (std::size_t i = 0; i < compact.size(); ++i) {
-            if (!pointIsSafeForPlanning(
-                    compact[i],
-                    powerline,
-                    start,
-                    goal,
-                    start_requires_terminal_exception,
-                    goal_requires_terminal_exception
-                )) {
-                return std::nullopt;
-            }
-            if (i > 0 && !segmentIsSafeForPlanning(
-                    compact[i - 1],
-                    compact[i],
-                    powerline,
-                    start,
-                    goal,
-                    start_requires_terminal_exception,
-                    goal_requires_terminal_exception
-                )) {
+            const point_t & from = i == 0 ? compact[0] : compact[i - 1];
+            for (const auto & line : powerline.single_line_adapters()) {
+                const LineClearance check = checkSegmentAgainstLine(
+                    from, compact[i], powerline, line, start, goal,
+                    start_requires_terminal_exception, goal_requires_terminal_exception,
+                    ClearanceRule::planning);
+                if (check.ok) continue;
+                char reason[200];
+                std::snprintf(reason, sizeof(reason),
+                    "leg %zu passes %.4f m from line %d at [%.4f, %.4f, %.4f] (required %.4f m)",
+                    i, check.distance_m, line.id(),
+                    check.point.x(), check.point.y(), check.point.z(), check.required_m);
+                detour_refusals[{side_sign, use_top_detour}] = reason;
                 return std::nullopt;
             }
         }
@@ -545,12 +553,45 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
                         detour->size()
                     );
                 }
+                path_description_ = std::to_string(detour->size()) + "-waypoint deterministic " +
+                    (side_sign < 0.0 ? "negative" : "positive") + "-side " +
+                    (use_top_detour ? "top " : "") + "detour";
                 return detour.value();
             }
         }
     }
 
-    throw std::runtime_error("CableAwareTrajectoryPlanner: A* failed to find a cable-safe path.");
+    // Enough to replay the geometry from the record: the terminals, their
+    // nearest conductors, the search and why each detour was refused.
+    const auto nearest = [&](const point_t & point) {
+        double best = std::numeric_limits<double>::infinity();
+        int best_id = -1;
+        for (const auto & line : powerline.single_line_adapters()) {
+            const double distance = distanceToCable(point, powerline, line);
+            if (distance < best) {
+                best = distance;
+                best_id = line.id();
+            }
+        }
+        char buffer[160];
+        std::snprintf(buffer, sizeof(buffer), "[%.4f, %.4f, %.4f] (%.4f m from line %d)",
+            point.x(), point.y(), point.z(), best, best_id);
+        return std::string(buffer);
+    };
+    char buffer[400];
+    std::snprintf(buffer, sizeof(buffer),
+        "CableAwareTrajectoryPlanner: A* failed to find a cable-safe path from %s to %s "
+        "(clearance %.3f m, start escape: %s, %d expansions of at most %d, grid %.2f m, goal cell %s)",
+        nearest(start).c_str(), nearest(goal).c_str(), clearance(),
+        start_requires_terminal_exception ? "yes" : "no", expansions, max_expansions, resolution,
+        goal_cell_reachable ? "clear" : "inside the clearance");
+    std::string message = buffer;
+    for (const auto & [side_sign, use_top_detour] : std::vector<std::pair<double, bool>>{
+             {-1.0, false}, {-1.0, true}, {1.0, false}, {1.0, true}}) {
+        message += std::string("; ") + (side_sign < 0.0 ? "negative" : "positive") + "-side " +
+            (use_top_detour ? "top " : "") + "detour: " + detour_refusals[{side_sign, use_top_detour}];
+    }
+    throw std::runtime_error(message);
 }
 
 ReferenceTrajectory CableAwareTrajectoryPlanner::smoothPathLeastSquares(
@@ -762,8 +803,12 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::buildPiecewiseLinearTrajectory(
                 ? std::clamp((distance_travelled + along) / path_length, 0.0, 1.0)
                 : 1.0;
             const double t = references.size() * dt;
+            // A step that ends on the waypoint takes it exactly: the float
+            // interpolation would round off the validated path.
             references.emplace_back(
-                waypoints[segment - 1] + along * direction,
+                along >= segment_length
+                    ? waypoints[segment]
+                    : point_t(waypoints[segment - 1] + along * direction),
                 yawLerp(start_state.yaw(), goal_reference.yaw(), global_alpha),
                 direction * speed,
                 0.0,
@@ -814,26 +859,11 @@ bool CableAwareTrajectoryPlanner::trajectoryIsSafe(
 ) const {
     const auto & references = trajectory.references();
     for (std::size_t i = 0; i < references.size(); ++i) {
-        const auto & reference = references[i];
-        if (!pointIsSafeForPlanning(
-                reference.position(),
-                powerline,
-                start,
-                goal,
-                start_requires_terminal_exception,
-                goal_requires_terminal_exception
-            )) {
-            return false;
-        }
-        if (i > 0 && !segmentIsSafeForPlanning(
-                references[i - 1].position(),
-                reference.position(),
-                powerline,
-                start,
-                goal,
-                start_requires_terminal_exception,
-                goal_requires_terminal_exception
-            )) {
+        const point_t & from = i == 0 ? references[0].position() : references[i - 1].position();
+        if (!segmentKeepsClearance(
+                from, references[i].position(), powerline, start, goal,
+                start_requires_terminal_exception, goal_requires_terminal_exception,
+                ClearanceRule::validation)) {
             return false;
         }
     }
@@ -849,48 +879,165 @@ std::string CableAwareTrajectoryPlanner::describeFirstUnsafeReference(
     bool goal_requires_terminal_exception
 ) const {
     const double clearance_m = clearance();
-    const double resolution = gridResolution(configuration_);
-    const auto describe = [&](std::size_t index, const point_t & point) -> std::string {
+    const auto & references = trajectory.references();
+    const double dt = getDouble(configuration_, "/control/dt", 0.2);
+    for (std::size_t i = 0; i < references.size(); ++i) {
+        const point_t & from = i == 0 ? references[0].position() : references[i - 1].position();
         for (const auto & line : powerline.single_line_adapters()) {
-            const double distance = distanceToCable(point, powerline, line);
-            if (distance >= clearance_m ||
-                (start_requires_terminal_exception && pointIsAllowedByTerminalException(point, start, powerline, line)) ||
-                (goal_requires_terminal_exception && pointIsAllowedByTerminalException(point, goal, powerline, line))) {
+            const LineClearance check = checkSegmentAgainstLine(
+                from, references[i].position(), powerline, line, start, goal,
+                start_requires_terminal_exception, goal_requires_terminal_exception,
+                ClearanceRule::validation);
+            if (check.ok) {
                 continue;
             }
-            char buffer[400];
+            const Eigen::Vector3d direction = lineDirection(powerline, line);
+            const Eigen::Vector3d start_d = start.cast<double>();
+            const double start_distance = cable_clearance::DistanceToLine(
+                start_d, line.position().cast<double>(), direction);
+            const bool escape = start_requires_terminal_exception &&
+                start_distance < clearance_m + gridResolution(configuration_);
+            // Five decimals: a shortfall of a few millimetres must be
+            // visible in the record (2026-12-12: "2.00 m ... (clearance 2.00 m)").
+            char buffer[900];
             std::snprintf(
                 buffer, sizeof(buffer),
-                "reference %zu of %zu at [%.2f, %.2f, %.2f] is %.2f m from line %d (clearance %.2f m); "
-                "start [%.2f, %.2f, %.2f] is %.2f m from it (escape allowed: %s)",
-                index, trajectory.references().size(),
-                point.x(), point.y(), point.z(), distance, line.id(), clearance_m,
-                start.x(), start.y(), start.z(), distanceToCable(start, powerline, line),
-                start_requires_terminal_exception ? "yes" : "no");
+                "%s %zu of %zu (t %.1f s) at [%.4f, %.4f, %.4f] is %.5f m from line %d "
+                "(required %.5f m: clearance %.3f m %s; short by %.2f mm); "
+                "line %d passes [%.4f, %.4f, %.4f] along [%.4f, %.4f, 0]; "
+                "start [%.4f, %.4f, %.4f] is %.5f m from it (start escape: %s); "
+                "%s trajectory of %zu references over a %s",
+                i == 0 ? "reference" : "segment to reference",
+                i, references.size(), static_cast<double>(i) * dt,
+                check.point.x(), check.point.y(), check.point.z(),
+                check.distance_m, line.id(), check.required_m, clearance_m,
+                check.required_m < clearance_m ? "less the 0.1 mm validation tolerance" : "",
+                1000.0 * (check.required_m - check.distance_m),
+                line.id(), line.position().x(), line.position().y(), line.position().z(),
+                direction.x(), direction.y(),
+                start_d.x(), start_d.y(), start_d.z(), start_distance, escape ? "yes" : "no",
+                trajectory_kind_.c_str(), references.size(), path_description_.c_str());
             return buffer;
-        }
-        return "";
-    };
-    const auto & references = trajectory.references();
-    for (std::size_t i = 0; i < references.size(); ++i) {
-        auto found = describe(i, references[i].position());
-        if (!found.empty()) {
-            return found;
-        }
-        if (i == 0) {
-            continue;
-        }
-        const point_t a = references[i - 1].position();
-        const point_t b = references[i].position();
-        const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
-        for (int k = 1; k < samples; ++k) {
-            found = describe(i, a + (static_cast<double>(k) / samples) * (b - a));
-            if (!found.empty()) {
-                return "between references: " + found;
-            }
         }
     }
     return "no unsafe reference found";
+}
+
+CableAwareTrajectoryPlanner::LineClearance CableAwareTrajectoryPlanner::checkSegmentAgainstLine(
+    const point_t & a,
+    const point_t & b,
+    const PowerlineAdapter & powerline,
+    const SingleLineAdapter & line,
+    const point_t & start,
+    const point_t & goal,
+    bool start_requires_terminal_exception,
+    bool goal_requires_terminal_exception,
+    ClearanceRule rule
+) const {
+    const double clearance_m = clearance();
+    const Eigen::Vector3d direction = lineDirection(powerline, line);
+    const Eigen::Vector3d line_point = line.position().cast<double>();
+    const Eigen::Vector3d ad = a.cast<double>();
+    const Eigen::Vector3d bd = b.cast<double>();
+
+    double required_m = clearance_m - cable_clearance::kValidationToleranceM;
+    if (rule == ClearanceRule::planning) {
+        // Planned geometry keeps the planning margin, except up to a
+        // terminal (start or target) that itself lies inside the margin:
+        // there it may come as close as that terminal, never closer than the
+        // clearance. (A point inside the clearance is the escape below.)
+        required_m = clearance_m + cable_clearance::kPlanningMarginM;
+        for (const point_t * endpoint : {&a, &b}) {
+            if (*endpoint != start && *endpoint != goal) continue;
+            const double endpoint_distance = cable_clearance::DistanceToLine(
+                endpoint->cast<double>(), line_point, direction);
+            if (endpoint_distance >= clearance_m) {
+                // 1 nm: the closest approach at an endpoint is computed
+                // differently from the endpoint's own distance.
+                required_m = std::min(required_m, endpoint_distance - 1.0e-9);
+            }
+        }
+    }
+
+    LineClearance result;
+    const cable_clearance::LineApproach approach =
+        cable_clearance::ClosestApproach(ad, bd, line_point, direction);
+    result.distance_m = approach.distance_m;
+    result.required_m = required_m;
+    result.point = approach.point;
+    result.ok = approach.distance_m >= required_m;
+    if (result.ok) {
+        return result;
+    }
+    const auto escapes = [&](const point_t & terminal) {
+        return segmentAllowedByTerminalException(ad, bd, approach.distance_m, terminal.cast<double>(),
+            line_point, direction, required_m,
+            rule == ClearanceRule::validation ? cable_clearance::kValidationToleranceM : 0.0);
+    };
+    result.ok = (start_requires_terminal_exception && escapes(start)) ||
+        (goal_requires_terminal_exception && escapes(goal));
+    return result;
+}
+
+bool CableAwareTrajectoryPlanner::segmentAllowedByTerminalException(
+    const Eigen::Vector3d & a,
+    const Eigen::Vector3d & b,
+    double closest_distance_m,
+    const Eigen::Vector3d & terminal,
+    const Eigen::Vector3d & line_point,
+    const Eigen::Vector3d & direction,
+    double required_m,
+    double tolerance_m
+) const {
+    const double resolution = gridResolution(configuration_);
+    const double clearance_m = clearance();
+    const double terminal_distance = cable_clearance::DistanceToLine(terminal, line_point, direction);
+    if (terminal_distance >= clearance_m + resolution) {
+        return false;
+    }
+    // Inside the clearance an escape may stay as deep as it started but
+    // never get closer to this conductor. (A fixed 3 m radius around the
+    // start refused a trajectory still settling from a take-off, 0.01 m
+    // inside the clearance but farther out than its start, and would have
+    // allowed one moving towards the conductor.)
+    if (closest_distance_m < terminal_distance - kEscapeDepthToleranceM - tolerance_m) {
+        return false;
+    }
+    // ... and stays near the terminal along the conductor. The along offset
+    // is linear along the segment: the ends of the part that is closer than
+    // required bound it.
+    const auto part = cable_clearance::PartCloserThan(a, b, line_point, direction, required_m);
+    if (!part) {
+        return true;
+    }
+    const double along_exception_radius = 2.0 * clearance_m + resolution + tolerance_m;
+    for (const double fraction : {part->first, part->second}) {
+        const Eigen::Vector3d point = a + fraction * (b - a);
+        if (std::abs((point - terminal).dot(direction)) > along_exception_radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CableAwareTrajectoryPlanner::segmentKeepsClearance(
+    const point_t & a,
+    const point_t & b,
+    const PowerlineAdapter & powerline,
+    const point_t & start,
+    const point_t & goal,
+    bool start_requires_terminal_exception,
+    bool goal_requires_terminal_exception,
+    ClearanceRule rule
+) const {
+    for (const auto & line : powerline.single_line_adapters()) {
+        if (!checkSegmentAgainstLine(
+                a, b, powerline, line, start, goal,
+                start_requires_terminal_exception, goal_requires_terminal_exception, rule).ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool CableAwareTrajectoryPlanner::segmentIsSafe(
@@ -898,15 +1045,7 @@ bool CableAwareTrajectoryPlanner::segmentIsSafe(
     const point_t & b,
     const PowerlineAdapter & powerline
 ) const {
-    const double resolution = gridResolution(configuration_);
-    const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
-    for (int i = 0; i <= samples; ++i) {
-        const double alpha = static_cast<double>(i) / samples;
-        if (!pointIsSafe(a + alpha * (b - a), powerline)) {
-            return false;
-        }
-    }
-    return true;
+    return segmentKeepsClearance(a, b, powerline, a, b, false, false, ClearanceRule::validation);
 }
 
 bool CableAwareTrajectoryPlanner::segmentIsSafeForPlanning(
@@ -918,22 +1057,10 @@ bool CableAwareTrajectoryPlanner::segmentIsSafeForPlanning(
     bool start_requires_terminal_exception,
     bool goal_requires_terminal_exception
 ) const {
-    const double resolution = gridResolution(configuration_);
-    const int samples = std::max(2, static_cast<int>(std::ceil((b - a).norm() / std::max(resolution * 0.5, 1.0e-3))));
-    for (int i = 0; i <= samples; ++i) {
-        const double alpha = static_cast<double>(i) / samples;
-        if (!pointIsSafeForPlanning(
-                a + alpha * (b - a),
-                powerline,
-                start,
-                goal,
-                start_requires_terminal_exception,
-                goal_requires_terminal_exception
-            )) {
-            return false;
-        }
-    }
-    return true;
+    return segmentKeepsClearance(
+        a, b, powerline, start, goal,
+        start_requires_terminal_exception, goal_requires_terminal_exception,
+        ClearanceRule::planning);
 }
 
 bool CableAwareTrajectoryPlanner::pointIsSafe(
@@ -957,21 +1084,10 @@ bool CableAwareTrajectoryPlanner::pointIsSafeForPlanning(
     bool start_requires_terminal_exception,
     bool goal_requires_terminal_exception
 ) const {
-    const double clearance_m = clearance();
-    for (const auto & line : powerline.single_line_adapters()) {
-        if (distanceToCable(point, powerline, line) >= clearance_m) {
-            continue;
-        }
-
-        const bool allowed_by_start = start_requires_terminal_exception
-            && pointIsAllowedByTerminalException(point, start, powerline, line);
-        const bool allowed_by_goal = goal_requires_terminal_exception
-            && pointIsAllowedByTerminalException(point, goal, powerline, line);
-        if (!allowed_by_start && !allowed_by_goal) {
-            return false;
-        }
-    }
-    return true;
+    return segmentKeepsClearance(
+        point, point, powerline, start, goal,
+        start_requires_terminal_exception, goal_requires_terminal_exception,
+        ClearanceRule::planning);
 }
 
 bool CableAwareTrajectoryPlanner::pointIsAllowedByTerminalException(
@@ -980,44 +1096,27 @@ bool CableAwareTrajectoryPlanner::pointIsAllowedByTerminalException(
     const PowerlineAdapter & powerline,
     const SingleLineAdapter & line
 ) const {
-    const double resolution = gridResolution(configuration_);
-    const double clearance_m = clearance();
-    const double terminal_distance_to_line = distanceToCable(terminal, powerline, line);
-    if (terminal_distance_to_line >= clearance_m + resolution) {
-        return false;
-    }
-
-    const vector_t direction = cableDirection(powerline, line);
-    const vector_t delta = point - terminal;
-    const double along_error = std::abs(delta.dot(direction));
-    const double along_exception_radius = 2.0 * clearance_m + resolution;
-    if (along_error > along_exception_radius) {
-        return false;
-    }
-    // Inside the clearance an escape may stay as deep as it started but
-    // never get closer to this conductor. (A fixed 3 m radius around the
-    // start refused a trajectory still settling from a take-off, 0.01 m
-    // inside the clearance but farther out than its start, and would have
-    // allowed one moving towards the conductor.)
-    return distanceToCable(point, powerline, line) >= terminal_distance_to_line - kEscapeDepthToleranceM;
+    const Eigen::Vector3d p = point.cast<double>();
+    const Eigen::Vector3d line_point = line.position().cast<double>();
+    const Eigen::Vector3d direction = lineDirection(powerline, line);
+    return segmentAllowedByTerminalException(
+        p, p, cable_clearance::DistanceToLine(p, line_point, direction), terminal.cast<double>(),
+        line_point, direction, clearance(), 0.0);
 }
 
-vector_t CableAwareTrajectoryPlanner::cableDirection(
+Eigen::Vector3d CableAwareTrajectoryPlanner::lineDirection(
     const PowerlineAdapter & powerline,
     const SingleLineAdapter & line
 ) const {
-    vector_t direction = powerline.projection_plane().normal;
-    direction.z() = 0.0;
-
-    if (direction.norm() > 1.0e-6) {
-        return direction.normalized();
+    if (const auto direction = cable_clearance::HorizontalUnitDirection(powerline.projection_plane().normal)) {
+        return *direction;
     }
-
-    direction = iii_drone::math::quatToMat(line.quaternion()).col(0);
-    if (direction.norm() < 1.0e-6) {
-        return vector_t(1.0, 0.0, 0.0);
+    const vector_t line_x = iii_drone::math::quatToMat(line.quaternion()).col(0);
+    const double norm = line_x.cast<double>().norm();
+    if (!(norm > 1.0e-6)) {
+        return Eigen::Vector3d::UnitX();
     }
-    return direction.normalized();
+    return line_x.cast<double>() / norm;
 }
 
 double CableAwareTrajectoryPlanner::clearance() const {
@@ -1030,9 +1129,8 @@ double CableAwareTrajectoryPlanner::distanceToCable(
     const PowerlineAdapter & powerline,
     const SingleLineAdapter & line
 ) const {
-    const vector_t direction = cableDirection(powerline, line);
-    const vector_t delta = point - line.position();
-    return (delta - delta.dot(direction) * direction).norm();
+    return cable_clearance::DistanceToLine(
+        point.cast<double>(), line.position().cast<double>(), lineDirection(powerline, line));
 }
 
 ReferenceTrajectory CableAwareTrajectoryPlanner::sampleActiveTrajectory(double elapsed_s) const {

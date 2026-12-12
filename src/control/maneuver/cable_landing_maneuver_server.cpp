@@ -3,6 +3,8 @@
 /*****************************************************************************/
 
 #include <cstdio>
+
+#include <iii_drone_core/control/cable_clearance.hpp>
 #include <iii_drone_core/control/maneuver/cable_landing_maneuver_server.hpp>
 
 #include <algorithm>
@@ -205,15 +207,29 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
         return false;
     }
 
-    if (current_target_translation(2) < configuration_->GetParameter("/control/maneuver_controller/cable_landing_min_z_distance").as_double()) {
-        RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Target translation is less than cable_landing_min_z_distance.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target translation is less than cable_landing_min_z_distance");
+    // The target translation is single precision and is set from the
+    // float32 cable distance of the approach (HoverByObject at
+    // /behavior/target_cable_distance): a distance equal to a limit may
+    // round a few ulps past it, so the limits allow that rounding.
+    const double min_z_distance = configuration_->GetParameter("/control/maneuver_controller/cable_landing_min_z_distance").as_double();
+    if (!iii_drone::control::cable_clearance::AtLeastLimit(current_target_translation(2), min_z_distance)) {
+        RCLCPP_WARN(node()->get_logger(),
+            "CableLandingManeuverServer::CanExecuteManeuver(): Target translation z %.4f m is less than cable_landing_min_z_distance %.4f m.",
+            static_cast<double>(current_target_translation(2)), min_z_distance);
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "target translation z %.4f m is less than cable_landing_min_z_distance %.4f m",
+            static_cast<double>(current_target_translation(2)), min_z_distance);
         return false;
     }
 
-    if (current_target_translation(2) > configuration_->GetParameter("/control/maneuver_controller/cable_landing_max_z_distance").as_double()) {
-        RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Target translation is greater than cable_landing_max_z_distance.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target translation is greater than cable_landing_max_z_distance");
+    const double max_z_distance = configuration_->GetParameter("/control/maneuver_controller/cable_landing_max_z_distance").as_double();
+    if (!iii_drone::control::cable_clearance::AtMostLimit(current_target_translation(2), max_z_distance)) {
+        RCLCPP_WARN(node()->get_logger(),
+            "CableLandingManeuverServer::CanExecuteManeuver(): Target translation z %.4f m is greater than cable_landing_max_z_distance %.4f m.",
+            static_cast<double>(current_target_translation(2)), max_z_distance);
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "target translation z %.4f m is greater than cable_landing_max_z_distance %.4f m",
+            static_cast<double>(current_target_translation(2)), max_z_distance);
         return false;
     }
 

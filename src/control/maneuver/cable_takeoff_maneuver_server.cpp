@@ -4,6 +4,8 @@
 
 #include <iii_drone_core/control/maneuver/cable_takeoff_maneuver_server.hpp>
 
+#include <iii_drone_core/control/cable_clearance.hpp>
+
 #include <cmath>
 
 using namespace iii_drone::control::maneuver;
@@ -179,7 +181,12 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
         );
     }
 
-    if(cable_takeoff_maneuver_params.target_cable_distance < configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance").as_double()) {
+    // target_cable_distance is a float32 field: a request equal to a limit
+    // may round a few ulps past it (1.2 is 1.20000005), so the limits allow
+    // that rounding.
+    if (!iii_drone::control::cable_clearance::AtLeastLimit(
+            cable_takeoff_maneuver_params.target_cable_distance,
+            configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance").as_double())) {
         RCLCPP_DEBUG(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): target_cable_distance %.3f is below minimum %.3f.",
@@ -192,7 +199,9 @@ bool CableTakeoffManeuverServer::CanExecuteManeuver(
         return false;
     }
 
-    if (cable_takeoff_maneuver_params.target_cable_distance > configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance").as_double()) {
+    if (!iii_drone::control::cable_clearance::AtMostLimit(
+            cable_takeoff_maneuver_params.target_cable_distance,
+            configuration_->GetParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance").as_double())) {
         RCLCPP_DEBUG(
             node()->get_logger(),
             "CableTakeoffManeuverServer::CanExecuteManeuver(): target_cable_distance %.3f is above maximum %.3f.",

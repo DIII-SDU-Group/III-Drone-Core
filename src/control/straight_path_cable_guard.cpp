@@ -6,6 +6,7 @@
 
 #include <Eigen/Dense>
 
+#include <iii_drone_core/control/cable_clearance.hpp>
 #include <iii_drone_core/utils/math.hpp>
 
 namespace iii_drone::control {
@@ -74,14 +75,16 @@ std::optional<StraightPathCableViolation> FindStraightPathCableViolation(
             continue;
         }
         const Vector3 direction = toDouble(line.direction).normalized();
-        // The distance to the line along the leg is |b + u a| for u in [0, 1].
-        const Vector3 a = perpendicular(toDouble(end) - toDouble(start), direction);
-        const Vector3 b = perpendicular(toDouble(start) - toDouble(line.point), direction);
-        const double aa = a.dot(a);
-        const double u = aa > 1.0e-12 ? std::clamp(-a.dot(b) / aa, 0.0, 1.0) : 0.0;
-        const double path_distance = (b + u * a).norm();
-        const double start_distance = b.norm();
-        const double end_distance = (b + a).norm();
+        // The exact closest approach of the leg (as the cable-aware planner
+        // measures its own edges).
+        const auto approach = cable_clearance::ClosestApproach(
+            toDouble(start), toDouble(end), toDouble(line.point), direction);
+        const double path_distance = approach.distance_m;
+        const double u = approach.fraction;
+        const double start_distance =
+            cable_clearance::DistanceToLine(toDouble(start), toDouble(line.point), direction);
+        const double end_distance =
+            cable_clearance::DistanceToLine(toDouble(end), toDouble(line.point), direction);
         const double allowed = std::min({minimum_distance_m, start_distance, end_distance});
         const double margin = path_distance - allowed;
         if (margin >= -kGuardToleranceM) continue;
@@ -100,9 +103,9 @@ std::string DescribeStraightPathCableViolation(
 ) {
     char buffer[512];
     std::snprintf(buffer, sizeof(buffer),
-        "the straight path passes %.2f m from stored conductor %d (%.0f%% along it), "
-        "closer than %.2f m (the %.2f m straight-path guard, or the nearer end: start %.2f m, "
-        "target %.2f m); fly it with cable_aware_fly_to_position, which plans around the conductors",
+        "the straight path passes %.3f m from stored conductor %d (%.0f%% along it), "
+        "closer than %.3f m (the %.2f m straight-path guard, or the nearer end: start %.3f m, "
+        "target %.3f m); fly it with cable_aware_fly_to_position, which plans around the conductors",
         violation.path_distance_m, violation.conductor_id, 100.0 * violation.along_fraction,
         violation.allowed_distance_m, minimum_distance_m,
         violation.start_distance_m, violation.end_distance_m);

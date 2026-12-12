@@ -1,5 +1,7 @@
 #include <iii_drone_core/control/maneuver/cable_aware_fly_to_position_maneuver_server.hpp>
 
+#include <iii_drone_core/control/cable_clearance.hpp>
+
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -625,41 +627,57 @@ bool CableAwareFlyToPositionManeuverServer::targetSatisfiesCableClearance(
         }
     }
 
-    if (minimum_distance_m < clearance_m) {
+    // The target is where the terminal hold holds the vehicle. The hold
+    // fails once the measured position is not at least the clearance plus
+    // cable_clearance::kPlanningMarginM (1 mm) from every conductor, and the
+    // vehicle counts as arrived anywhere within the arrival tolerance of the
+    // target. So the whole arrival ball must lie outside the clearance: a
+    // target closer than that is refused here, at once, instead of failing
+    // the hold on ordinary arrival error (N76 SIM 2026-12-12: a target
+    // 2.023 m from conductor 4 at a 2.0 m clearance; the vehicle arrived
+    // 0.055 m off it, 1.989 m from the conductor, and the hold failed 14 s in).
+    const double arrival_tolerance_m = configuration_->GetParameter(
+        "/control/maneuver_controller/reached_position_euclidean_distance_threshold").as_double();
+    const double required_m = clearance_m + std::max(0.0, arrival_tolerance_m) +
+        iii_drone::control::cable_clearance::kPlanningMarginM;
+    if (minimum_distance_m < required_m) {
         RCLCPP_WARN(
             node()->get_logger(),
-            "CableAwareFlyToPositionManeuverServer::targetSatisfiesCableClearance(): Rejecting target [%.3f, %.3f, %.3f]; nearest stored conductor id=%d distance=%.3f m is below required clearance %.3f m",
+            "CableAwareFlyToPositionManeuverServer::targetSatisfiesCableClearance(): Rejecting target [%.4f, %.4f, %.4f]; nearest stored conductor id=%d distance=%.4f m is below the required %.4f m (cable clearance %.3f m + arrival tolerance %.3f m + 1 mm terminal-hold margin)",
             target_position_in_world_frame.x(),
             target_position_in_world_frame.y(),
             target_position_in_world_frame.z(),
             closest_line_id,
             minimum_distance_m,
-            clearance_m
+            required_m,
+            clearance_m,
+            arrival_tolerance_m
         );
         iii_drone::control::maneuver::NoteGoalRejectionReason(
-            "the target is %.2f m from conductor %d, inside the %.2f m cable clearance",
-            minimum_distance_m, closest_line_id, clearance_m);
+            "the target is %.4f m from conductor %d; a cable-aware target must be at least %.4f m from every conductor "
+            "(the %.3f m cable clearance + the %.3f m arrival tolerance + 1 mm terminal-hold margin)",
+            minimum_distance_m, closest_line_id, required_m, clearance_m, arrival_tolerance_m);
         return false;
     }
 
     return true;
 }
 
-vector_t CableAwareFlyToPositionManeuverServer::cableDirection(
+Eigen::Vector3d CableAwareFlyToPositionManeuverServer::cableDirection(
     const PowerlineAdapter & powerline,
     const SingleLineAdapter & line
 ) const {
-    vector_t direction = powerline.projection_plane().normal;
-    direction.z() = 0.0;
-    if (direction.norm() > 1.0e-6) {
-        return direction.normalized();
+    // As the planner (CableAwareTrajectoryPlanner::lineDirection): the
+    // projection plane's normal, horizontal, in double precision.
+    if (const auto direction = iii_drone::control::cable_clearance::HorizontalUnitDirection(
+            powerline.projection_plane().normal)) {
+        return *direction;
     }
-
-    direction = iii_drone::math::quatToMat(line.quaternion()).col(0);
-    if (direction.norm() < 1.0e-6) {
-        return vector_t(1.0, 0.0, 0.0);
+    const Eigen::Vector3d line_x = iii_drone::math::quatToMat(line.quaternion()).col(0).cast<double>();
+    if (!(line_x.norm() > 1.0e-6)) {
+        return Eigen::Vector3d::UnitX();
     }
-    return direction.normalized();
+    return line_x.normalized();
 }
 
 double CableAwareFlyToPositionManeuverServer::distanceToCable(
@@ -667,7 +685,6 @@ double CableAwareFlyToPositionManeuverServer::distanceToCable(
     const PowerlineAdapter & powerline,
     const SingleLineAdapter & line
 ) const {
-    const vector_t direction = cableDirection(powerline, line);
-    const vector_t delta = point - line.position();
-    return (delta - delta.dot(direction) * direction).norm();
+    return iii_drone::control::cable_clearance::DistanceToLine(
+        point.cast<double>(), line.position().cast<double>(), cableDirection(powerline, line));
 }

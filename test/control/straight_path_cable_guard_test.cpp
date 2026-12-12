@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
+#include <iii_drone_core/control/cable_clearance.hpp>
 #include <iii_drone_core/control/straight_path_cable_guard.hpp>
 
 using iii_drone::control::ConductorLine;
@@ -112,4 +115,53 @@ TEST(StraightPathCableGuard, DistanceIgnoresTheAlongConductorOffset) {
     EXPECT_NEAR(DistanceToConductor(below, lines[3]), 2.0, 1.0e-4);
     const point_t further_along = below + 10.0F * lines[3].direction;
     EXPECT_NEAR(DistanceToConductor(further_along, lines[3]), 2.0, 1.0e-4);
+}
+
+// The shared clearance geometry: the exact closest approach of a segment
+// (where samples 0.25 m apart reported up to 4 mm more at a 2 m clearance)
+// and the part of it inside a threshold.
+TEST(CableClearanceGeometry, ClosestApproachIsExactBetweenSamples) {
+    namespace cc = iii_drone::control::cable_clearance;
+    const Eigen::Vector3d line_point(0.0, 0.0, 0.0);
+    const Eigen::Vector3d direction(1.0, 0.0, 0.0);
+    // A segment passing 2.0 m above the line, closest at its 40 % point.
+    const Eigen::Vector3d a(0.0, -2.0, 2.0);
+    const Eigen::Vector3d b(0.0, 3.0, 2.0);
+    const auto approach = cc::ClosestApproach(a, b, line_point, direction);
+    EXPECT_NEAR(approach.distance_m, 2.0, 1.0e-12);
+    EXPECT_NEAR(approach.fraction, 0.4, 1.0e-12);
+    // Samples 0.25 m apart straddle the closest point when offset by half.
+    const Eigen::Vector3d shifted_a(0.0, -2.125, 2.0);
+    double sampled = std::numeric_limits<double>::infinity();
+    for (int i = 0; i <= 20; ++i) {
+        const Eigen::Vector3d p = shifted_a + 0.25 * i * Eigen::Vector3d::UnitY();
+        sampled = std::min(sampled, cc::DistanceToLine(p, line_point, direction));
+    }
+    EXPECT_GT(sampled, 2.003);
+    EXPECT_NEAR(cc::ClosestApproach(shifted_a, shifted_a + 5.0 * Eigen::Vector3d::UnitY(),
+        line_point, direction).distance_m, 2.0, 1.0e-12);
+
+    const auto part = cc::PartCloserThan(a, b, line_point, direction, 2.5);
+    ASSERT_TRUE(part);
+    // |y| < 1.5 at z 2: y from -1.5 to 1.5 is fractions 0.1 to 0.7.
+    EXPECT_NEAR(part->first, 0.1, 1.0e-12);
+    EXPECT_NEAR(part->second, 0.7, 1.0e-12);
+    EXPECT_FALSE(cc::PartCloserThan(a, b, line_point, direction, 2.0));
+    // Along the line the distance does not change.
+    EXPECT_NEAR(cc::ClosestApproach(Eigen::Vector3d(-5.0, 0.0, 2.0), Eigen::Vector3d(5.0, 0.0, 2.0),
+        line_point, direction).distance_m, 2.0, 1.0e-12);
+}
+
+// A float32 value equal to a configured double limit is at the limit (a
+// cable take-off distance of 1.2 m with a 1.2 m maximum was refused).
+TEST(CableClearanceGeometry, SinglePrecisionValuesAtALimitAreAtTheLimit) {
+    namespace cc = iii_drone::control::cable_clearance;
+    const float requested = 1.2F;
+    ASSERT_GT(static_cast<double>(requested), 1.2);
+    EXPECT_TRUE(cc::AtMostLimit(requested, 1.2));
+    const float low = 0.3F;
+    ASSERT_LT(static_cast<double>(low), 0.3 + 1.0e-7);
+    EXPECT_TRUE(cc::AtLeastLimit(static_cast<float>(0.3), 0.3));
+    EXPECT_FALSE(cc::AtMostLimit(1.2001, 1.2));
+    EXPECT_FALSE(cc::AtLeastLimit(0.4999, 0.5));
 }
