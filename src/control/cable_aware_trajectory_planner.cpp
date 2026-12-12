@@ -313,6 +313,7 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
 ) {
     if (NeedsPlan(goal_reference, reset)) {
         const double cpu_started = threadCpuSeconds();
+        const auto plan_started = std::chrono::steady_clock::now();
         // One plan reads its parameters once (clearance, grid, time limit)
         // and the conductors' direction once, for the search and the
         // validation of its trajectory alike.
@@ -321,12 +322,14 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
         const PlanningParameterScope planning_scope(planning_parameters);
         summary_ = CableAwarePlanSummary{};
         summary_.planned = true;
+        // iii-parameter-snapshot: /control/trajectory_generator/cable_aware_* this plan's own values, recorded in its summary; the next plan reads them again
         summary_.clearance_m = planning_parameters.clearance_m;
+        // iii-parameter-snapshot: /control/trajectory_generator/cable_aware_* this plan's limit, recorded in its summary
         summary_.time_limit_s = std::max(0.0, planning_parameters.time_limit_s);
         const auto finishSummary = [&](bool succeeded) {
             summary_.succeeded = succeeded;
             summary_.wall_s = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - planning_parameters.started).count();
+                std::chrono::steady_clock::now() - plan_started).count();
             summary_.cpu_s = std::max(0.0, threadCpuSeconds() - cpu_started);
         };
         try {
@@ -452,7 +455,9 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
     const double resolution = gridResolution(configuration_);
     const double margin = getDouble(configuration_, "/control/trajectory_generator/cable_aware_grid_margin_m", 3.0);
     const int max_expansions = getInt(configuration_, "/control/trajectory_generator/cable_aware_max_astar_expansions", 50000);
+    // iii-parameter-snapshot: /control/trajectory_generator/cable_aware_max_astar_expansions this search's limit, recorded in its summary
     summary_.max_expansions = max_expansions;
+    // iii-parameter-snapshot: /control/trajectory_generator/cable_aware_grid_resolution_m this search's grid, recorded in its summary
     summary_.grid_resolution_m = resolution;
 
     point_t bounds_min = minPoint(start, goal);
