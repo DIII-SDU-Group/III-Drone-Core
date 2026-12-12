@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <deque>
+#include <optional>
 #include <string>
 
 namespace iii_drone {
@@ -83,6 +84,104 @@ private:
     double window_s_;
     std::size_t min_detections_;
     std::deque<Clock::time_point> samples_;
+};
+
+/**
+ * @brief When pl_dir_computer logs the camera direction's availability.
+ *
+ * Losing the camera direction is an expected condition, not a fault: at
+ * cable contact the conductor fills the camera image and the Hough transform
+ * finds no thin line (soak S001, 2026-12-12), and on approach or departure
+ * the cable can leave the view. The fused direction keeps being predicted
+ * from the attitude, and the one consumer that needs the camera
+ * (Mission's GetGripperAlignmentYaw) holds and logs its own WARN when it
+ * acts on the loss. So the node logs these lines at INFO, one per state
+ * change, and at most one loss line per min_interval: a loss that begins
+ * within min_interval of the last loss line is reported once it has lasted
+ * to the end of that interval, and a recovery line is logged only for a loss
+ * that was reported. Losses that ended unreported are counted and named in
+ * the next loss line.
+ */
+class CameraDirectionAvailabilityLog {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    enum class Line {
+        None,             ///< Log nothing (DEBUG at most).
+        NotYetAvailable,  ///< First assessment after a start: unavailable.
+        Available,        ///< First assessment after a start: available.
+        Unavailable,      ///< The direction is lost (or still lost after a suppressed loss).
+        AvailableAgain    ///< A reported loss ended.
+    };
+
+    explicit CameraDirectionAvailabilityLog(
+        Clock::duration min_interval = std::chrono::seconds(10)
+    ) : min_interval_(min_interval) {}
+
+    Line Observe(bool available, Clock::time_point now) {
+        if (!available_) {
+            available_ = available;
+            if (available) {
+                return Line::Available;
+            }
+            unavailable_since_ = now;
+            loss_reported_ = true;
+            last_loss_line_ = now;
+            return Line::NotYetAvailable;
+        }
+        if (available) {
+            if (*available_) {
+                return Line::None;
+            }
+            available_ = true;
+            unavailable_for_s_ = std::chrono::duration<double>(now - unavailable_since_).count();
+            if (loss_reported_) {
+                loss_reported_ = false;
+                return Line::AvailableAgain;
+            }
+            ++unreported_losses_;
+            return Line::None;
+        }
+        if (*available_) {
+            available_ = false;
+            unavailable_since_ = now;
+        }
+        unavailable_for_s_ = std::chrono::duration<double>(now - unavailable_since_).count();
+        if (loss_reported_ || (last_loss_line_ && now - *last_loss_line_ < min_interval_)) {
+            return Line::None;
+        }
+        loss_reported_ = true;
+        last_loss_line_ = now;
+        reported_unreported_losses_ = unreported_losses_;
+        unreported_losses_ = 0;
+        return Line::Unavailable;
+    }
+
+    /** How long the direction has been (Unavailable) or was (AvailableAgain) unavailable. */
+    double UnavailableForS() const { return unavailable_for_s_; }
+
+    /** Short losses that ended unreported before the loss just reported. */
+    std::size_t UnreportedLosses() const { return reported_unreported_losses_; }
+
+    /** A start: the next observation is the first assessment again. */
+    void Reset() {
+        available_.reset();
+        loss_reported_ = false;
+        last_loss_line_.reset();
+        unavailable_for_s_ = 0.0;
+        unreported_losses_ = 0;
+        reported_unreported_losses_ = 0;
+    }
+
+private:
+    Clock::duration min_interval_;
+    std::optional<bool> available_;
+    Clock::time_point unavailable_since_{};
+    bool loss_reported_ = false;
+    std::optional<Clock::time_point> last_loss_line_;
+    double unavailable_for_s_ = 0.0;
+    std::size_t unreported_losses_ = 0;
+    std::size_t reported_unreported_losses_ = 0;
 };
 
 }  // namespace perception

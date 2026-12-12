@@ -196,3 +196,65 @@ TEST(CameraDirectionEvidenceTest, AvailabilityComesFromTheDetectionsInTheWindow)
   evidence.Reset();
   EXPECT_FALSE(evidence.Assess(t0 + std::chrono::milliseconds(900)).available);
 }
+
+// Soak S001 (2026-12-12): at cable contact the conductor fills the camera
+// image, Hough finds no line for about 4 s and the camera direction is
+// unavailable. That is expected and nothing needs the camera direction then,
+// so pl_dir_computer logs it at INFO: one line when it is lost, one when it
+// returns, and at most one loss line per interval when it flaps.
+TEST(CameraDirectionAvailabilityLogTest, OneLinePerStateChangeAndRateLimitedLosses)
+{
+  using Log = iii_drone::perception::CameraDirectionAvailabilityLog;
+  using Line = Log::Line;
+  using std::chrono::milliseconds;
+  using std::chrono::seconds;
+  Log log(seconds(10));
+  const auto t0 = Log::Clock::now();
+
+  // First assessment after a start: available, then steady (nothing).
+  EXPECT_EQ(log.Observe(true, t0), Line::Available);
+  EXPECT_EQ(log.Observe(true, t0 + seconds(1)), Line::None);
+
+  // The S001 contact: lost for 2 s, then back. One line each way.
+  EXPECT_EQ(log.Observe(false, t0 + seconds(20)), Line::Unavailable);
+  EXPECT_EQ(log.UnreportedLosses(), 0U);
+  EXPECT_EQ(log.Observe(false, t0 + seconds(21)), Line::None);
+  EXPECT_EQ(log.Observe(true, t0 + seconds(22)), Line::AvailableAgain);
+  EXPECT_NEAR(log.UnavailableForS(), 2.0, 1e-6);
+  EXPECT_EQ(log.Observe(true, t0 + seconds(23)), Line::None);
+
+  // Flapping within 10 s of the last loss line: the losses are not logged,
+  // and neither are their recoveries.
+  EXPECT_EQ(log.Observe(false, t0 + seconds(24)), Line::None);
+  EXPECT_EQ(log.Observe(true, t0 + seconds(25)), Line::None);
+  EXPECT_EQ(log.Observe(false, t0 + seconds(26)), Line::None);
+  EXPECT_EQ(log.Observe(true, t0 + seconds(27)), Line::None);
+
+  // A loss that begins inside the interval and lasts past it is reported
+  // when the interval ends, with its duration and the unreported losses.
+  EXPECT_EQ(log.Observe(false, t0 + seconds(28)), Line::None);
+  EXPECT_EQ(log.Observe(false, t0 + seconds(29)), Line::None);
+  EXPECT_EQ(log.Observe(false, t0 + seconds(30)), Line::Unavailable);
+  EXPECT_NEAR(log.UnavailableForS(), 2.0, 1e-6);
+  EXPECT_EQ(log.UnreportedLosses(), 2U);
+  EXPECT_EQ(log.Observe(true, t0 + seconds(31)), Line::AvailableAgain);
+  EXPECT_NEAR(log.UnavailableForS(), 3.0, 1e-6);
+
+  // At most one loss line per interval over a long flapping run.
+  int loss_lines = 0;
+  int recovery_lines = 0;
+  for (int i = 0; i < 60; ++i) {
+    const auto line = log.Observe(i % 2 == 0, t0 + seconds(40) + milliseconds(1000 * i));
+    loss_lines += line == Line::Unavailable;
+    recovery_lines += line == Line::AvailableAgain;
+  }
+  EXPECT_LE(loss_lines, 6);
+  EXPECT_EQ(loss_lines, recovery_lines);
+
+  // A start: the next assessment is the first again.
+  log.Reset();
+  EXPECT_EQ(log.Observe(false, t0 + seconds(200)), Line::NotYetAvailable);
+  EXPECT_EQ(log.Observe(false, t0 + seconds(201)), Line::None);
+  EXPECT_EQ(log.Observe(true, t0 + seconds(202)), Line::AvailableAgain);
+}
+

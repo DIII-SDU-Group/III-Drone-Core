@@ -218,7 +218,8 @@ namespace pl_dir_computer_node {
          */
         CameraDirectionEvidence camera_evidence_;
         std::mutex camera_evidence_mutex_;
-        std::optional<bool> camera_direction_available_;
+        // When to log the availability (INFO, per state change, rate-limited); under camera_evidence_mutex_.
+        CameraDirectionAvailabilityLog camera_direction_log_;
         rclcpp_lifecycle::LifecyclePublisher<iii_drone_interfaces::msg::StringStamped>::SharedPtr camera_direction_status_pub_;
         void publishCameraDirectionStatus();
 
