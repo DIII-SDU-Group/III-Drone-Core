@@ -37,6 +37,7 @@
 #include <iii_drone_core/control/maneuver/maneuver_types.hpp>
 
 #include <iii_drone_core/control/maneuver/hover_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/stored_powerline_overview_reader.hpp>
 
 #include <iii_drone_core/control/trajectory_generator_client.hpp>
 
@@ -304,6 +305,18 @@ namespace maneuver {
          * @return bool Whether the maneuver parameters are valid.
          */
         bool validateManeuverParameters(const fly_to_position_maneuver_params_t & maneuver_params) const;
+
+        /**
+         * @brief The straight-path conductor guard (straight_path_min_cable_distance_m):
+         * refuses a goal whose straight leg from the expected start crosses a
+         * stored conductor (docs/maneuver-action-lifecycle-contract.md).
+         */
+        bool straightPathClearOfStoredConductors(
+            const fly_to_position_maneuver_params_t & maneuver_params,
+            const iii_drone::adapters::CombinedDroneAwarenessAdapter & drone_awareness
+        ) const;
+
+        std::shared_ptr<StoredPowerlineOverviewReader> stored_powerline_overview_;
 
     };
 

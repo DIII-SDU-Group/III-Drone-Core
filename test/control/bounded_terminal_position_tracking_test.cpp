@@ -265,6 +265,65 @@ TEST(BoundedTerminalPositionTrackingTest, ShrinkingClearanceOrInvalidSampleRetai
     EXPECT_EQ(output.position(), last_accepted.position());
 }
 
+// Soak-2 S008 (2026-12-12, flight 2026-12-12_08-40-45Z): FlyToPosition's
+// reference reached the low_entry_side target while the vehicle hung on a
+// conductor 7.705 m short of it. The correction saturated at the 0.4 m
+// authority of a hold without a clearance function (radius 0.4 m), and its
+// single-precision offset norm (0.40000000596 m) exceeded the double radius
+// plus 1e-9 m: the hold failed as "terminal cable clearance shrank" instead of
+// reporting the exhausted authority. The geometry below is the flight's.
+TEST(BoundedTerminalPositionTrackingTest, SaturatedCorrectionAtTheAuthorityRadiusIsNotAClearanceShrink) {
+    const point_t nominal(4.860939F, -4.326929F, 1.593522F);
+    const point_t stuck(-1.31F, 0.24F, 2.20F);
+    TerminalPositionTrackingController controller(Reference(nominal, -0.441));
+    Reference output;
+    std::string reason;
+    constexpr double radius = 0.4;  // TerminalTrackingHold without a clearance function
+    constexpr double dt = 0.05;
+    bool saturated_seen = false;
+    bool failed = false;
+    double failed_at = 0.0;
+    for (int tick = 0; tick < 600 && !failed; ++tick) {
+        const auto stamp = rosTime(100.0 + tick * dt);
+        const State state(stuck, vector_t::Zero(), 0.0, vector_t::Zero(), stamp);
+        if (!controller.Update(state, stamp, 3, stamp, radius, output, reason)) {
+            failed = true;
+            failed_at = tick * dt;
+            break;
+        }
+        if (controller.emittedOffsetNorm() >= radius - 1.0e-5) saturated_seen = true;
+    }
+    ASSERT_TRUE(saturated_seen) << "the correction never reached its authority";
+    ASSERT_TRUE(failed) << "a vehicle held 7.7 m short must exhaust the correction authority";
+    EXPECT_EQ(reason.find("clearance shrank"), std::string::npos) << reason;
+    EXPECT_NE(reason.find("exhausted its correction authority"), std::string::npos) << reason;
+    EXPECT_NE(reason.find("7.70"), std::string::npos) << reason;
+    // The rest-to-rest ramp to 0.4 m takes about 9 s; exhaustion follows 3 s later.
+    EXPECT_GT(failed_at, 9.0);
+    EXPECT_LT(failed_at, 16.0);
+    EXPECT_LE(controller.emittedOffsetNorm(), radius + 1.0e-6);
+}
+
+// A genuinely smaller safe radius still fails the hold at once.
+TEST(BoundedTerminalPositionTrackingTest, ClearanceShrinkBelowASaturatedCorrectionStillFails) {
+    TerminalPositionTrackingController controller(Reference(point_t(1.5F, 0.0F, 0.0F), 0.0));
+    Reference output;
+    std::string reason;
+    constexpr double dt = 0.05;
+    int tick = 0;
+    for (; tick < 300; ++tick) {
+        const auto stamp = rosTime(1.0 + tick * dt);
+        const State state(point_t::Zero(), vector_t::Zero(), 0.0, vector_t::Zero(), stamp);
+        ASSERT_TRUE(controller.Update(state, stamp, 2, stamp, 0.4, output, reason)) << reason;
+        if (controller.emittedOffsetNorm() >= 0.4 - 1.0e-5) break;
+    }
+    ASSERT_GE(controller.emittedOffsetNorm(), 0.4 - 1.0e-5);
+    const auto stamp = rosTime(1.0 + (tick + 1) * dt);
+    const State state(point_t::Zero(), vector_t::Zero(), 0.0, vector_t::Zero(), stamp);
+    EXPECT_FALSE(controller.Update(state, stamp, 2, stamp, 0.39, output, reason));
+    EXPECT_NE(reason.find("clearance shrank"), std::string::npos) << reason;
+}
+
 TEST(BoundedTerminalPositionTrackingTest, RejectsBiasedVelocityOffsetThroughGuardAndAdapter) {
     constexpr double dt = 0.05;
     constexpr double bias = 0.24;

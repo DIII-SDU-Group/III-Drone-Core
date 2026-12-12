@@ -56,6 +56,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_evaluate_done_poll_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/reached_position_euclidean_distance_threshold", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_position_blend_radius", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/straight_path_min_cable_distance_m", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/reached_yaw_error_threshold", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/minimum_target_altitude", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/controlled_cancel_max_deceleration_m_s2", double_t);
@@ -190,6 +191,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.CreateConfiguration("fly_to_position_maneuver_server", {
         ConfigurationEntry("/control/maneuver_controller/reached_position_euclidean_distance_threshold", double_t),
         ConfigurationEntry("/control/maneuver_controller/fly_to_position_blend_radius", double_t),
+        ConfigurationEntry("/control/maneuver_controller/straight_path_min_cable_distance_m", double_t),
         ConfigurationEntry("/control/maneuver_controller/reached_yaw_error_threshold", double_t),
         ConfigurationEntry("/control/maneuver_controller/minimum_target_altitude", double_t),
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_max_deceleration_m_s2", double_t),
@@ -214,6 +216,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_yaw_rate_threshold_rad_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/controlled_cancel_settle_time_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/fly_to_position_blend_radius", double_t),
+        ConfigurationEntry("/control/maneuver_controller/straight_path_min_cable_distance_m", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_velocity_m_s", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", double_t),
         ConfigurationEntry("/control/trajectory_interpolator/interpolation_max_jerk_m_s3", double_t),

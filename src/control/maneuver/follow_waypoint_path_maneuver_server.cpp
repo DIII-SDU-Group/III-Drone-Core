@@ -15,6 +15,7 @@
 #include <iii_drone_core/adapters/target_adapter.hpp>
 #include <iii_drone_core/control/flight_speed_limits.hpp>
 #include <iii_drone_core/control/maneuver/fly_to_position_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 #include <iii_drone_core/control/maneuver/hover_maneuver_server.hpp>
 #include <iii_drone_core/utils/math.hpp>
 
@@ -90,7 +91,8 @@ FollowWaypointPathManeuverServer::FollowWaypointPathManeuverServer(
         evaluate_done_poll_ms
     ),
     configuration_(configuration),
-    runtime_profile_(ProcessRuntimeProfile()) {
+    runtime_profile_(ProcessRuntimeProfile()),
+    stored_powerline_overview_(std::make_shared<StoredPowerlineOverviewReader>(node)) {
     createServer<FollowWaypointPath>();
 }
 
@@ -151,9 +153,43 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
             return false;
         }
     }
-    return validateManeuverParameters(
-        follow_waypoint_path_maneuver_params_t(maneuver.maneuver_params())
-    );
+    const auto params = follow_waypoint_path_maneuver_params_t(maneuver.maneuver_params());
+    if (!validateManeuverParameters(params)) {
+        return false;
+    }
+    // The entry leg runs from the expected start (wherever the vehicle is, or
+    // its predecessor's end) to the first waypoint: refuse it when it crosses
+    // a stored conductor, as FlyToPosition does. Read at use.
+    const double guard_m = configuration_->GetParameter(
+        "/control/maneuver_controller/straight_path_min_cable_distance_m").as_double();
+    if (!(guard_m > 0.0)) {
+        return true;
+    }
+    std::vector<WaypointPathWaypoint> waypoints;
+    try {
+        waypoints = transformWaypoints(params);
+    } catch (const std::exception & error) {
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the waypoints cannot be transformed into the world frame for the conductor guard: %s",
+            error.what());
+        return false;
+    }
+    if (waypoints.empty()) {
+        return true;
+    }
+    std::string skipped_reason;
+    const auto rejection = stored_powerline_overview_->CheckStraightLeg(
+        awareness.state().position(), waypoints.front().position, guard_m, skipped_reason);
+    if (!rejection) {
+        if (!skipped_reason.empty()) {
+            RCLCPP_DEBUG(node()->get_logger(),
+                "FollowWaypointPath: entry-leg conductor guard skipped: %s", skipped_reason.c_str());
+        }
+        return true;
+    }
+    iii_drone::control::maneuver::NoteGoalRejectionReason(
+        "entry leg to the first waypoint %s", rejection->c_str());
+    return false;
 }
 
 CombinedDroneAwarenessAdapter FollowWaypointPathManeuverServer::ExpectedAwarenessAfterExecution(

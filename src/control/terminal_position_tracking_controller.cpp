@@ -19,6 +19,14 @@ bool nonnegativeFinite(double value) {
     return std::isfinite(value) && value >= 0.0;
 }
 
+// The offsets are single-precision vectors (vector_t is Eigen::Vector3f). A
+// correction capped exactly at the authority radius has a float norm a few
+// ulps above that radius (0.4 m rounds to 0.40000000596 m): comparing it with
+// the double radius plus 1e-9 m failed a hold that was only saturated, as
+// "terminal cable clearance shrank" (soak-2 S008, 2026-12-12). This tolerance
+// is far above float rounding and far below any real clearance change.
+constexpr double kOffsetNumericToleranceM = 1.0e-6;
+
 double secondsBetween(const rclcpp::Time & later, const rclcpp::Time & earlier) {
     return (later - earlier).seconds();
 }
@@ -201,9 +209,13 @@ bool TerminalPositionTrackingController::Update(
                     emission_stamp, previous_emission_stamp_, age_s,
                     limits_.maximum_sample_interval_s), output, failure_reason);
         }
-        if (safe_offset_radius_m + 1.0e-9 < emitted_offset_.norm() ||
-            (segment_.active && safe_offset_radius_m + 1.0e-9 < segment_.target.norm())) {
-            return fail("terminal cable clearance shrank below the active correction path", output, failure_reason);
+        if (safe_offset_radius_m + kOffsetNumericToleranceM < emitted_offset_.norm() ||
+            (segment_.active && safe_offset_radius_m + kOffsetNumericToleranceM < segment_.target.norm())) {
+            return fail("terminal cable clearance shrank below the active correction path"
+                " (safe radius " + std::to_string(safe_offset_radius_m) +
+                " m, emitted offset " + std::to_string(emitted_offset_.norm()) +
+                " m, segment target " + std::to_string(segment_.active ? segment_.target.norm() : 0.0) +
+                " m)", output, failure_reason);
         }
         // The reference service and stream publisher can sample the same
         // ROS-clock tick. Validate the current measurement and geometry above,
@@ -253,7 +265,9 @@ bool TerminalPositionTrackingController::Update(
                 authority_saturated_ = true;
                 authority_saturation_start_stamp_ = emission_stamp;
             } else if (secondsBetween(emission_stamp, authority_saturation_start_stamp_) >= limits_.authority_exhaustion_time_s) {
-                return fail("terminal tracking exhausted cable-safe correction authority", output, failure_reason);
+                return fail("terminal tracking exhausted its correction authority (" +
+                    std::to_string(available_offset_m) + " m) with the vehicle " +
+                    std::to_string(error.norm()) + " m from the target", output, failure_reason);
             }
         } else {
             authority_saturated_ = false;

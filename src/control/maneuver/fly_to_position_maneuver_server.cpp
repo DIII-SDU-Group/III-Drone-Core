@@ -4,6 +4,8 @@
 
 #include <iii_drone_core/control/maneuver/fly_to_position_maneuver_server.hpp>
 
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
+
 #include <cmath>
 #include <utility>
 
@@ -62,6 +64,8 @@ FlyToPositionManeuverServer::FlyToPositionManeuverServer(
 ),  configuration_(parameters),
     trajectory_generator_client_(trajectory_generator_client) {
 
+    stored_powerline_overview_ = std::make_shared<StoredPowerlineOverviewReader>(node);
+
     createServer<iii_drone_interfaces::action::FlyToPosition>();
 
 }
@@ -114,8 +118,43 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
         return false;
     }
 
-    return true;
+    return straightPathClearOfStoredConductors(fly_to_position_maneuver_params, drone_awareness);
 
+}
+
+bool FlyToPositionManeuverServer::straightPathClearOfStoredConductors(
+    const fly_to_position_maneuver_params_t & maneuver_params,
+    const CombinedDroneAwarenessAdapter & drone_awareness
+) const {
+    // Read at use: an operator change applies to the next goal.
+    const double guard_m = configuration_->GetParameter(
+        "/control/maneuver_controller/straight_path_min_cable_distance_m").as_double();
+    if (!(guard_m > 0.0)) {
+        return true;
+    }
+    point_t target_position_in_world_frame;
+    try {
+        target_position_in_world_frame = maneuver_params.transform_target_position(
+            configuration_->GetParameter("/tf/world_frame_id").as_string(),
+            awareness_handler()->tf_buffer());
+    } catch (const tf2::TransformException & error) {
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target cannot be transformed into the world frame for the conductor guard: %s",
+            error.what());
+        return false;
+    }
+    std::string skipped_reason;
+    const auto rejection = stored_powerline_overview_->CheckStraightLeg(
+        drone_awareness.state().position(), target_position_in_world_frame, guard_m, skipped_reason);
+    if (!rejection) {
+        if (!skipped_reason.empty()) {
+            RCLCPP_DEBUG(node()->get_logger(),
+                "FlyToPosition: straight-path conductor guard skipped: %s", skipped_reason.c_str());
+        }
+        return true;
+    }
+    iii_drone::control::maneuver::NoteGoalRejectionReason("%s", rejection->c_str());
+    return false;
 }
 
 iii_drone::adapters::CombinedDroneAwarenessAdapter FlyToPositionManeuverServer::ExpectedAwarenessAfterExecution(const Maneuver &maneuver) {

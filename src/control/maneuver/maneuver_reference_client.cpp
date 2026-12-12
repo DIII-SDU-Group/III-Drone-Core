@@ -2501,6 +2501,20 @@ bool ManeuverReferenceClient::holdCommittedFailureStop(
     // stops it on this held rest. A failure callback here would halt the tree
     // before its failure branch and exit the mission.
     terminal_degraded_hold_ = true;
+    if (!deferred_terminal_stop_request_.empty() &&
+        deferred_terminal_stop_request_ == active_request_identity_) {
+        // The action's node already asked to stop (its result overtook this
+        // sample): complete that stop now, on this applied rest.
+        committed_failure_stop_reported_request_ = active_request_identity_;
+        deferred_terminal_stop_request_.clear();
+        RCLCPP_INFO(  // log: once-per-request (the deferred stop completes once)
+            logger_,
+            "ManeuverReferenceClient: Core ended request %s (stream %s) in its committed rest; "
+            "completing the deferred stop on that applied rest.",
+            active_request_identity_.c_str(), active_stream_id_.c_str());
+        StopManeuver();
+        return true;
+    }
     if (committed_failure_stop_reported_request_ != active_request_identity_) {
         committed_failure_stop_reported_request_ = active_request_identity_;
         RCLCPP_WARN(  // log: edge committed_failure_stop_reported_request_
@@ -2563,7 +2577,18 @@ void ManeuverReferenceClient::StopManeuver() {
 
     if (const auto terminal_state = currentTerminalStreamState()) {
         if (*terminal_state == iii_drone_interfaces::msg::ManeuverReferenceStream::STATE_ACTIVE) {
-            RCLCPP_WARN(logger_, "Deferring terminal stop until Core finishes its bounded command segment");
+            // Expected: Core owns the terminal hold's command and ends it in a
+            // committed rest; a failed or cancelled action's result can
+            // arrive before the stream sample that reports that rest.
+            if (deferred_terminal_stop_request_ != active_request_identity_) {
+                deferred_terminal_stop_request_ = active_request_identity_;
+                RCLCPP_INFO(  // log: edge deferred_terminal_stop_request_
+                    logger_,
+                    "ManeuverReferenceClient: stop of request %s (stream %s) deferred: Core's terminal hold "
+                    "still owns the command (last applied sample ACTIVE); applying it until Core reports "
+                    "its committed rest, then stopping on that rest.",
+                    active_request_identity_.c_str(), active_stream_id_.c_str());
+            }
             return;
         }
         if (*terminal_state ==

@@ -714,6 +714,12 @@ namespace maneuver {
         void endObjectStopInCommittedFailureStopLocked(const iii_drone::control::Reference & rest);
         // The request whose committed failure stop was last reported (edge log).
         std::string committed_failure_stop_reported_request_;
+        // StopManeuver() deferred for this request while Core's terminal hold
+        // still owned the command (its last applied sample was ACTIVE): an
+        // action result can overtake the stream sample that reports the
+        // hold's committed rest. The stop completes on that sample
+        // (holdCommittedFailureStop), as if it had arrived first.
+        std::string deferred_terminal_stop_request_;
 
         struct ReferenceLossStopStart {
             iii_drone::control::Reference reference;

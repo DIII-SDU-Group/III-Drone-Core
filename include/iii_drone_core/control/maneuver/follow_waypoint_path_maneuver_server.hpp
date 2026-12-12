@@ -10,6 +10,7 @@
 #include <iii_drone_interfaces/action/follow_waypoint_path.hpp>
 
 #include <iii_drone_core/control/maneuver/maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/stored_powerline_overview_reader.hpp>
 #include <iii_drone_core/control/maneuver/terminal_tracking_hold.hpp>
 #include <iii_drone_core/control/estimated_position_stop_proof.hpp>
 #include <iii_drone_core/control/waypoint_path_planner.hpp>
@@ -99,6 +100,10 @@ private:
     iii_drone::configuration::Configuration::SharedPtr configuration_;
     // The process's runtime profile, for its PX4 speed caps.
     std::string runtime_profile_;
+    // The straight-path conductor guard on the entry leg (from wherever the
+    // vehicle is to the first waypoint); the waypoint legs themselves come
+    // from the mission's clearance-aware waypoint provider.
+    std::shared_ptr<StoredPowerlineOverviewReader> stored_powerline_overview_;
     WaypointPathPlanner planner_;
 
     mutable std::mutex plan_mutex_;

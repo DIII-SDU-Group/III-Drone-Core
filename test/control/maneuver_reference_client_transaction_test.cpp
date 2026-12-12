@@ -11237,6 +11237,46 @@ TEST(ManeuverReferenceClientTransaction, ADegradedTerminalDuringAManeuverHoldsIt
     EXPECT_NEAR(stopped.position()(0), kRestX, 1.0e-5);
 }
 
+// Soak-2 S007 (2026-12-12, flight 2026-12-12_08-40-45Z): FlyToPosition's
+// terminal hold failed and Core failed the action at its committed rest. The
+// Custom Operation's stop (on the failure result) reached the client before
+// the stream sample reporting that rest, so the last applied sample was still
+// ACTIVE: the client deferred the stop ("Deferring terminal stop ...", WARN)
+// and dropped it, leaving the degraded rest held in maneuver mode, unlike the
+// other arrival order. The deferral is expected (INFO); the stop now
+// completes when the committed-rest sample is applied.
+TEST(ManeuverReferenceClientTransaction, AStopThatOvertakesTheCommittedRestSampleCompletesOnIt) {
+    RclcppContext context;
+    ClientFixture fixture("deferred_terminal_stop");
+    startRestingManeuver(fixture, "fly_to_position:race");
+    fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_position:race", 101,
+        Stream::STATE_ACTIVE, finiteReference(kRestX, 0.0), kRequestA));
+    int failures = 0;
+    (void)fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    ASSERT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::MANEUVER);
+
+    // The failure result first: the stop is deferred, Core's command kept.
+    fixture.client.StopManeuver();
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::MANEUVER);
+    EXPECT_EQ(fixture.client.deferred_terminal_stop_request_, kRequestA);
+
+    // Then the committed-rest sample: the deferred stop completes on it.
+    fixture.client.receiveReferenceStream(terminalStream(fixture.node, "fly_to_position:race", 102,
+        Stream::STATE_TERMINAL_DEGRADED, finiteReference(kRestX, 0.0), kRequestA));
+    const Reference held = fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    EXPECT_EQ(failures, 0) << "the action reported its own failure; no emergency";
+    EXPECT_NEAR(held.position()(0), kRestX, 1.0e-5);
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+    EXPECT_TRUE(fixture.client.terminal_degraded_hold_);
+    EXPECT_TRUE(fixture.client.deferred_terminal_stop_request_.empty());
+
+    // As in the other order: the rest stays held and the next request is taken.
+    const Reference later = fixture.client.GetReference(0.02, [&failures] { ++failures; });
+    EXPECT_EQ(failures, 0);
+    EXPECT_NEAR(later.position()(0), kRestX, 1.0e-5);
+    EXPECT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestB));
+}
+
 // The same degraded rest while a successor waits to start (the predecessor's
 // hold degraded during the handoff; Core then fails the successor's start).
 TEST(ManeuverReferenceClientTransaction, ADegradedPredecessorTerminalDuringAStartHoldsItsRest) {
