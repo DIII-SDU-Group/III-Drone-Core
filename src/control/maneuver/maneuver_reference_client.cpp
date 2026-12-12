@@ -1826,8 +1826,9 @@ ManeuverReferenceClient::FreshRunStart ManeuverReferenceClient::BeginFreshRun(in
     auto request = std::make_shared<iii_drone_interfaces::srv::ReleaseConsumerControl::Request>();
     request->producer_epoch = scope.epoch;
     request->last_request_counter = scope.last_counter;
-    request->reason = iii_drone_interfaces::srv::ReleaseConsumerControl::Request::REASON_OTHER;
-    request->px4_nav_state = 0;
+    request->reason = iii_drone_interfaces::srv::ReleaseConsumerControl::Request::REASON_FRESH_RUN;
+    request->px4_nav_state =
+        iii_drone_interfaces::srv::ReleaseConsumerControl::Request::NAV_STATE_UNKNOWN;
     auto pending = release_consumer_control_client_->async_send_request(request);
     if (pending.wait_for(std::chrono::milliseconds(std::max(1, timeout_ms))) !=
         std::future_status::ready) {

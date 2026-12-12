@@ -344,9 +344,15 @@ const CombinedDroneAwarenessHandler::SharedPtr &ManeuverServer::awareness_handle
     return awareness_handler_;
 }
 
-void ManeuverServer::ReleaseConsumerScope(const ManeuverRequestScope & scope) {
+void ManeuverServer::ReleaseConsumerScope(const ManeuverRequestScope & scope, const char * kind) {
     std::lock_guard<std::mutex> lock(released_consumer_mutex_);
     released_consumer_scope_ = scope;
+    released_consumer_kind_ = kind != nullptr ? kind : "Consumer release";
+}
+
+const char * ManeuverServer::releasedConsumerKind() const {
+    std::lock_guard<std::mutex> lock(released_consumer_mutex_);
+    return released_consumer_kind_;
 }
 
 bool ManeuverServer::consumerReleased(const std::string & request_identity) const {
@@ -861,8 +867,9 @@ void ManeuverServer::asyncExecute(
         if (released) {
             RCLCPP_INFO(
                 node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: Consumer released (Mission Exit) before execution, %s goal",
-                action_name_.c_str(), maneuver.canceling() ? "canceling" : "aborting"
+                "ManeuverServer::asyncExecute(): %s: Consumer released (%s) before execution, %s goal",
+                action_name_.c_str(), releasedConsumerKind(),
+                maneuver.canceling() ? "canceling" : "aborting"
             );
             if (maneuver.canceling()) cancel_maneuver(); else abort_maneuver();
             return;
@@ -1327,9 +1334,10 @@ void ManeuverServer::asyncExecute(
         if (terminal_reason == "CONSUMER_RELEASED") {
             RCLCPP_INFO(
                 node_->get_logger(),
-                "%s ended after %.1f s: consumer released (Mission Exit)",
+                "%s ended after %.1f s: consumer released (%s)",
                 action_name_.c_str(),
-                elapsed_s()
+                elapsed_s(),
+                releasedConsumerKind()
             );
         } else if (terminal_reason == "MANEUVER_HAS_FAILED" && operatorNativeControl()) {
             RCLCPP_INFO(
