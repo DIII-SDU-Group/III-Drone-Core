@@ -395,3 +395,23 @@ TEST(FollowWaypointPathCancellationServer, StopProofBoundRunsInTheNodesClock) {
     ASSERT_EQ(rcl_disable_ros_time_override(clock), RCL_RET_OK);
 }
 
+
+TEST(FollowWaypointPathRestsTest, PlanningLineNamesEveryMidRouteRest) {
+    // N82: a 0.3 s dip of the approach reference to zero speed was a planned
+    // Stop at the corridor boundary; the planning line names it, so the
+    // flight record tells a planned rest from a stall.
+    using iii_drone::control::WaypointPathWaypoint;
+    using iii_drone::control::WaypointTransition;
+    using iii_drone::control::maneuver::DescribeWaypointPathRests;
+    const WaypointPathWaypoint boundary_stop{point_t(3.8, -2.5, 2.3), 0.0, WaypointTransition::Stop, 1.0, 0.0};
+    const WaypointPathWaypoint boundary_blend{point_t(3.8, -2.5, 2.3), 0.0, WaypointTransition::Blend, 1.0, 0.0};
+    const WaypointPathWaypoint end{point_t(1.5, -2.0, 2.3), 0.0, WaypointTransition::Stop, 1.0, 0.0};
+    EXPECT_EQ(DescribeWaypointPathRests({boundary_stop, end}, false),
+              "rests at waypoint(s) 0 of 2 (Stop transitions requested by the goal)");
+    EXPECT_EQ(DescribeWaypointPathRests({boundary_blend, end}, false),
+              "no rest before the end (every corner blended)");
+    // A repeating path has no end: a Stop at its last waypoint is a rest too.
+    EXPECT_EQ(DescribeWaypointPathRests({boundary_blend, end}, true),
+              "rests at waypoint(s) 1 of 2 (Stop transitions requested by the goal)");
+    EXPECT_EQ(DescribeWaypointPathRests({}, false), "no rest before the end (every corner blended)");
+}
