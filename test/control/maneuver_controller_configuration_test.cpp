@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <string>
@@ -7,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <iii_drone_core/control/maneuver/maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver_controller_node/cable_push_configuration.hpp>
 #include <iii_drone_core/control/maneuver_controller_node/fly_to_object_configuration.hpp>
 #include <iii_drone_core/control/maneuver_controller_node/trajectory_generator_client_configuration.hpp>
 #include "../ros_test_isolation.hpp"
@@ -176,3 +178,46 @@ TEST(ManeuverControllerConfigurationTest, FlyToObjectViewHasNoObjectYawLimits) {
 }
 
 }  // namespace
+
+// W7 SIM re-run (N67, 2026-12-12): Core sized the cable push ramps from the
+// mission executor's reference continuity envelope, but the cable landing's
+// configuration did not hold those parameters: every landing was refused at
+// its start ("Parameter /mission/reference_continuity_... not found"). Both
+// cable push maneuvers' configurations hold every parameter the ramp reads,
+// and the ramp comes out of them as from the envelope's own values.
+TEST(ManeuverControllerConfigurationTest, CablePushViewsHoldTheReferenceContinuityRampParameters) {
+    using iii_drone::control::maneuver::ReferenceContinuityRamp;
+    namespace detail = iii_drone::control::maneuver_controller_node::detail;
+    RclcppContext context;
+    const std::array<std::pair<const char *, double>, 4> values{{
+        {ReferenceContinuityRamp::kToleranceParameter, 0.6},
+        {ReferenceContinuityRamp::kCancelJerkParameter, 0.9},
+        {ReferenceContinuityRamp::kInterpolationJerkParameter, 1.4},
+        {ReferenceContinuityRamp::kPeriodParameter, 0.2},
+    }};
+    std::vector<rclcpp::Parameter> overrides;
+    for (const auto & [name, value] : values) {
+        overrides.emplace_back(name, value);
+    }
+    rclcpp::NodeOptions options;
+    options.parameter_overrides(overrides);
+    rclcpp_lifecycle::LifecycleNode node("cable_push_ramp_configuration_test", "/", options);
+    detail::LifecycleConfigurator configurator(&node, "maneuver_controller");
+    for (const auto & [view, entries] : std::vector<std::pair<std::string, std::vector<
+             iii_drone::configuration::configuration_entry_t>>>{
+             {"cable_landing_maneuver_server", detail::CableLandingConfigurationEntries()},
+             {"hover_on_cable_maneuver_server", detail::HoverOnCableConfigurationEntries()}}) {
+        SCOPED_TRACE(view);
+        for (const char * name : ReferenceContinuityRamp::kParameters) {
+            EXPECT_EQ(std::count_if(entries.begin(), entries.end(),
+                [name](const auto & entry) { return entry.full_name == name; }), 1) << name;
+        }
+        for (const auto & entry : entries) {
+            configurator.DeclareParameter(entry.full_name, entry.parameter_type);
+        }
+        configurator.CreateConfiguration(view, entries);
+        const auto configuration = configurator.GetConfiguration(view);
+        EXPECT_NEAR(ReferenceContinuityRamp::MaxAccelerationJerk(*configuration),
+            ReferenceContinuityRamp::MaxAccelerationJerk(0.6, 1.4, 0.2), 1e-12);
+    }
+}

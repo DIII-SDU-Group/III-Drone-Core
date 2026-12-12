@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -178,14 +179,29 @@ struct ReferenceContinuityRamp {
      * jerk) and its setpoint period (/control/dt). Any configuration with
      * GetParameter(full_name) returning an rclcpp::Parameter.
      */
+    static constexpr const char * kToleranceParameter =
+        "/mission/reference_continuity_acceleration_tolerance_m_s2";
+    static constexpr const char * kCancelJerkParameter =
+        "/control/maneuver_controller/controlled_cancel_max_jerk_m_s3";
+    static constexpr const char * kInterpolationJerkParameter =
+        "/control/trajectory_interpolator/interpolation_max_jerk_m_s3";
+    static constexpr const char * kPeriodParameter = "/control/dt";
+    /**
+     * The parameters MaxAccelerationJerk(configuration) reads (all doubles):
+     * every Configuration it is given must hold them (the maneuver
+     * controller's cable landing and HoverOnCable configurations add them
+     * from this list).
+     */
+    static constexpr std::array<const char *, 4> kParameters = {
+        kToleranceParameter, kCancelJerkParameter, kInterpolationJerkParameter, kPeriodParameter};
+
     template <typename ConfigurationT>
     static double MaxAccelerationJerk(const ConfigurationT & configuration) {
-        const double tolerance = configuration.GetParameter(
-            "/mission/reference_continuity_acceleration_tolerance_m_s2").as_double();
+        const double tolerance = configuration.GetParameter(kToleranceParameter).as_double();
         const double jerk = std::max(
-            configuration.GetParameter("/control/maneuver_controller/controlled_cancel_max_jerk_m_s3").as_double(),
-            configuration.GetParameter("/control/trajectory_interpolator/interpolation_max_jerk_m_s3").as_double());
-        const double period = configuration.GetParameter("/control/dt").as_double();
+            configuration.GetParameter(kCancelJerkParameter).as_double(),
+            configuration.GetParameter(kInterpolationJerkParameter).as_double());
+        const double period = configuration.GetParameter(kPeriodParameter).as_double();
         return MaxAccelerationJerk(tolerance, jerk, period);
     }
 };

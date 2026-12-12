@@ -6,6 +6,8 @@
 #include "iii_drone_core/control/maneuver_controller_node/fly_to_object_configuration.hpp"
 #include "iii_drone_core/control/maneuver_controller_node/trajectory_generator_client_configuration.hpp"
 #include <iii_drone_core/control/maneuver/maneuver_profile_policy.hpp>
+#include "iii_drone_core/control/maneuver_controller_node/cable_push_configuration.hpp"
+#include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
 #include <iii_drone_core/utils/runtime_profile.hpp>
 
@@ -132,6 +134,12 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_up_velocity_m_s", double_t);
     configurator.DeclareParameter("/control/trajectory_interpolator/interpolation_max_down_velocity_m_s", double_t);
+    // The mission executor's reference continuity envelope and setpoint
+    // period: the cable push ramps are sized to stay inside it
+    // (ReferenceContinuityRamp).
+    for (const char * name : iii_drone::control::maneuver::ReferenceContinuityRamp::kParameters) {
+        configurator.DeclareParameter(name, double_t);
+    }
     configurator.DeclareParameter("/tf/cable_gripper_frame_id", string_t);
     configurator.DeclareParameter("/tf/drone_frame_id", string_t);
     configurator.DeclareParameter("/tf/world_frame_id", string_t);
@@ -175,16 +183,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/minimum_target_altitude", double_t),
         ConfigurationEntry("/control/maneuver_controller/object_min_standoff_m", double_t),
     });
-    configurator.CreateConfiguration("hover_on_cable_maneuver_server", {
-        ConfigurationEntry("/tf/cable_gripper_frame_id", string_t),
-        ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_z_velocity", double_t),
-        ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_yaw_rate", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_takeoff_request_acceleration", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_jerk", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_start_timeout_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_thrust_over_hover", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_max_thrust", double_t),
-    });
+    configurator.CreateConfiguration("hover_on_cable_maneuver_server",
+        iii_drone::control::maneuver_controller_node::detail::HoverOnCableConfigurationEntries());
     configurator.CreateConfiguration("fly_to_position_maneuver_server", {
         ConfigurationEntry("/control/maneuver_controller/reached_position_euclidean_distance_threshold", double_t),
         ConfigurationEntry("/control/maneuver_controller/fly_to_position_blend_radius", double_t),
@@ -222,74 +222,8 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     });
     iii_drone::control::maneuver_controller_node::detail::ConfigureFlyToObjectManeuverServer(
         configurator);
-    configurator.CreateConfiguration("cable_landing_maneuver_server", {
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_min_z_distance", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_max_z_distance", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_max_initial_distance_error", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_max_initial_yaw_error", double_t),
-        ConfigurationEntry("/tf/cable_gripper_frame_id", string_t),
-        ConfigurationEntry("/tf/drone_frame_id", string_t),
-        ConfigurationEntry("/tf/world_frame_id", string_t),
-        ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_z_velocity", double_t),
-        ConfigurationEntry("/control/maneuver_controller/hover_on_cable_default_yaw_rate", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_zone_radius", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_margin_max_xy_position_error", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_margin_max_xy_velocity", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_margin_max_yaw_error", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_margin_max_yaw_rate", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_margin_max_negative_vertical_distance", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_margin_cone_slope", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_safety_margin_cone_tolerance", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_v_gate_apex_z", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_v_gate_reference_z", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_v_gate_half_width_at_reference_z", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_v_gate_center_y", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_v_gate_violation_grace_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_gripper_capture_z", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_reached_position_euclidean_distance_threshold", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_ascent_velocity", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_max_along_velocity", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_max_cross_velocity", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_max_yaw_rate", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_max_dt_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_along_kp", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_along_ki", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_along_kd", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_along_integral_limit", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_cross_kp", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_cross_ki", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_cross_kd", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_cross_integral_limit", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_yaw_kp", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_yaw_ki", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_yaw_kd", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_line_pid_yaw_integral_limit", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_target_lock_max_orthogonal_distance", double_t),
-        ConfigurationEntry("/control/maneuver_controller/maneuver_execution_period_ms", int_t),
-        ConfigurationEntry("/control/maneuver_controller/use_gripper_status_condition", bool_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_takeoff_request_acceleration", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_jerk", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_thrust_over_hover", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_max_thrust", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_stages", int_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_latch_push_timeout_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_min_thrust_fraction", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_stage_duration_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_final_hold_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_max_sink_m", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_max_sink_velocity_m_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_hold_check_max_reentries", int_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_latch_use_closed_window", bool_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_latch_confirm_min_frames", int_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_latch_confirm_min_duration_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_latch_min_push_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_stall_min_commanded_ascent", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_stall_velocity_fraction", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_landing_stall_hold_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_rise_guard_contact_allowance_m", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_rise_guard_max_rise_velocity_m_s", double_t),
-        ConfigurationEntry("/control/maneuver_controller/cable_push_rise_guard_max_rise_m", double_t),
-    });
+    configurator.CreateConfiguration("cable_landing_maneuver_server",
+        iii_drone::control::maneuver_controller_node::detail::CableLandingConfigurationEntries());
     configurator.CreateConfiguration("cable_takeoff_maneuver_server", {
         ConfigurationEntry("/control/maneuver_controller/cable_takeoff_min_target_cable_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_takeoff_max_target_cable_distance", double_t),

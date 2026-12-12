@@ -351,6 +351,7 @@ custom_cpp_target(trajectory_generator
 custom_cpp_target(maneuver_controller
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver_controller_node/maneuver_controller_node.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver_controller_node/trajectory_generator_client_configuration.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/maneuver_controller_node/cable_push_configuration.hpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver_controller_node/maneuver_controller_node.cpp"
 )
 
