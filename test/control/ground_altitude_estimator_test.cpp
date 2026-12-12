@@ -18,6 +18,8 @@ using iii_drone::control::GroundAltitudeOutcome;
 using iii_drone::types::point_t;
 using namespace std::chrono_literals;
 
+// Positions are single precision (point_t): compare to 1e-5 m.
+
 namespace {
 
 class Rest {
@@ -73,7 +75,7 @@ TEST(GroundAltitudeEstimator, StartsAtTheOriginAndSaysSo) {
 TEST(GroundAltitudeEstimator, LearnsTheFirstRestWhateverItsHeight) {
     Rest rest;
     EXPECT_EQ(rest.rest(0.8), GroundAltitudeOutcome::Learned);
-    EXPECT_NEAR(rest.estimator().estimate(), 0.8, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 0.8, 1e-5);
     EXPECT_TRUE(rest.estimator().learned());
 }
 
@@ -81,9 +83,9 @@ TEST(GroundAltitudeEstimator, TheMeanOfTheLastWindowOfSamples) {
     Rest rest;
     rest.rest(0.0, 10);
     rest.rest(0.2, 5);
-    EXPECT_NEAR(rest.estimator().estimate(), 0.1, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 0.1, 1e-5);
     rest.rest(0.2, 5);
-    EXPECT_NEAR(rest.estimator().estimate(), 0.2, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 0.2, 1e-5);
 }
 
 // The S011 sequence: boot rest at -0.015 m, flights, PX4 Land onto conductor 4
@@ -93,8 +95,8 @@ TEST(GroundAltitudeEstimator, ARestOnAConductorAfterAFlightIsNotGround) {
     rest.rest(-0.015, 40);
     rest.fly(11.2);
     EXPECT_EQ(rest.rest(2.29, 60, 3.15, 18.6), GroundAltitudeOutcome::HeldElevated);
-    EXPECT_NEAR(rest.estimator().estimate(), -0.015, 1e-9);
-    EXPECT_NEAR(rest.estimator().held_rise_m(), 2.305, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), -0.015, 1e-5);
+    EXPECT_NEAR(rest.estimator().held_rise_m(), 2.305, 1e-5);
     // The staging target of S011 (z 1.617 m) is 1.63 m above that ground:
     // admitted against minimum_target_altitude 0.5 m.
     EXPECT_GE(1.617 - rest.estimator().estimate(), 0.5);
@@ -113,7 +115,7 @@ TEST(GroundAltitudeEstimator, ALandingWithinTheRiseLimitIsLearned) {
     rest.fly();
     // Sloped terrain: 0.6 m higher than the take-off point.
     EXPECT_EQ(rest.rest(0.6, 10), GroundAltitudeOutcome::Learned);
-    EXPECT_NEAR(rest.estimator().estimate(), 0.6, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 0.6, 1e-5);
 }
 
 TEST(GroundAltitudeEstimator, ALowerRestIsAlwaysGround) {
@@ -122,7 +124,7 @@ TEST(GroundAltitudeEstimator, ALowerRestIsAlwaysGround) {
     rest.rest(1.5);
     rest.fly();
     EXPECT_EQ(rest.rest(0.0, 10), GroundAltitudeOutcome::Learned);
-    EXPECT_NEAR(rest.estimator().estimate(), 0.0, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 0.0, 1e-5);
 }
 
 TEST(GroundAltitudeEstimator, CarriedByHandItLearnsEveryRest) {
@@ -130,7 +132,7 @@ TEST(GroundAltitudeEstimator, CarriedByHandItLearnsEveryRest) {
     Rest rest;
     rest.rest(0.0);
     EXPECT_EQ(rest.rest(3.0, 10), GroundAltitudeOutcome::Learned);
-    EXPECT_NEAR(rest.estimator().estimate(), 3.0, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 3.0, 1e-5);
 }
 
 TEST(GroundAltitudeEstimator, PutDownFromAHeldRestItLearnsAgain) {
@@ -140,7 +142,7 @@ TEST(GroundAltitudeEstimator, PutDownFromAHeldRestItLearnsAgain) {
     EXPECT_EQ(rest.rest(2.3, 10), GroundAltitudeOutcome::HeldElevated);
     // Lifted off the structure and set down on the ground, still disarmed.
     EXPECT_EQ(rest.rest(0.05, 10), GroundAltitudeOutcome::Learned);
-    EXPECT_NEAR(rest.estimator().estimate(), 0.05, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 0.05, 1e-5);
     EXPECT_EQ(rest.describe().find("not learned"), std::string::npos) << rest.describe();
 }
 
@@ -153,7 +155,7 @@ TEST(GroundAltitudeEstimator, NeverLearnsOnTheCable) {
     EXPECT_EQ(rest.observe(0, 0, 9.0, false, true, true, true), GroundAltitudeOutcome::HeldOnCable);
     EXPECT_EQ(rest.observe(0, 0, 9.0, false, false, true, false), GroundAltitudeOutcome::HeldOnCable);
     EXPECT_EQ(rest.observe(0, 0, 9.0, false, false, false, true), GroundAltitudeOutcome::HeldOnCable);
-    EXPECT_NEAR(rest.estimator().estimate(), 0.0, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 0.0, 1e-5);
     EXPECT_NE(rest.describe().find("on the cable"), std::string::npos) << rest.describe();
 }
 
@@ -171,7 +173,7 @@ TEST(GroundAltitudeEstimator, ARiseLimitOfZeroLearnsEveryRestOffTheCable) {
     rest.rest(0.0);
     rest.fly();
     EXPECT_EQ(rest.rest(2.3, 10), GroundAltitudeOutcome::Learned);
-    EXPECT_NEAR(rest.estimator().estimate(), 2.3, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 2.3, 1e-5);
 }
 
 TEST(GroundAltitudeEstimator, TheRiseLimitIsReadAtEachSample) {
@@ -181,7 +183,7 @@ TEST(GroundAltitudeEstimator, TheRiseLimitIsReadAtEachSample) {
     EXPECT_EQ(rest.rest(2.3, 5), GroundAltitudeOutcome::HeldElevated);
     rest.config().max_rise_m = 3.0;
     EXPECT_EQ(rest.rest(2.3, 10), GroundAltitudeOutcome::Learned);
-    EXPECT_NEAR(rest.estimator().estimate(), 2.3, 1e-9);
+    EXPECT_NEAR(rest.estimator().estimate(), 2.3, 1e-5);
 }
 
 TEST(GroundAltitudeEstimator, OutcomeEdgesAreReportedOncePerRest) {
