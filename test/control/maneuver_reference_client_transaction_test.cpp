@@ -10386,7 +10386,7 @@ TEST(CableLandingLatchFailure, AFailedHoldCheckHoldsPositionAtOnce) {
         point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
     std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
     landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kHoldCheck;
-    landing.hold_check_ramp_.Reset(-2.1, std::chrono::steady_clock::now());
+    landing.hold_check_ramp_.Reset(-2.1, std::chrono::steady_clock::now(), 1.9);
     landing.failLatchPhase(state, "cable hold check failed (test)");
     EXPECT_FALSE(landing.latch_failure_ramping_);
     const auto reference = landing.latchPhaseReference(state, iii_drone::control::Reference(), std::chrono::steady_clock::now());
@@ -10416,13 +10416,23 @@ TEST(CableLandingLatchFailure, TheRampDownBoundIsSimulationTime) {
         ASSERT_TRUE(landing.latch_failure_ramping_);
     }
     iii_drone::control::maneuver::Maneuver maneuver;
+    // The bound is the ramp's own duration at the landing's continuity ramp
+    // rate plus a margin: 2.69 m/s^2 at 1.0 m/s^3 (the default parameters
+    // without a landing start), 3.69 s.
+    double bound_s = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        bound_s = landing.latch_failure_ramp_timeout_s_;
+    }
+    EXPECT_NEAR(bound_s, 2.69 / landing.landing_params_.continuity_ramp_jerk_m_s3 + 1.0, 1e-6);
+    const auto sim_ns = [](double seconds) { return static_cast<int64_t>(50'000'000'000LL + seconds * 1e9); };
     // Wall time passes, the simulation stands still: the ramp is not over.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_FALSE(landing.hasFailed(maneuver));
-    ASSERT_EQ(rcl_set_ros_time_override(clock_handle, 51'900'000'000LL), RCL_RET_OK);
-    EXPECT_FALSE(landing.hasFailed(maneuver)) << "1.9 s of simulation is inside the 2 s bound";
-    ASSERT_EQ(rcl_set_ros_time_override(clock_handle, 52'100'000'000LL), RCL_RET_OK);
-    EXPECT_TRUE(landing.hasFailed(maneuver)) << "2.1 s of simulation ends the ramp-down";
+    ASSERT_EQ(rcl_set_ros_time_override(clock_handle, sim_ns(bound_s - 0.1)), RCL_RET_OK);
+    EXPECT_FALSE(landing.hasFailed(maneuver)) << "inside the bound in simulation time";
+    ASSERT_EQ(rcl_set_ros_time_override(clock_handle, sim_ns(bound_s + 0.1)), RCL_RET_OK);
+    EXPECT_TRUE(landing.hasFailed(maneuver)) << "past the bound in simulation time the ramp-down ends";
     std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
     EXPECT_FALSE(landing.latch_failure_ramping_);
 }
@@ -10449,7 +10459,7 @@ void enterHoldCheck(iii_drone::control::maneuver::CableLandingManeuverServer & l
     landing.hold_check_reentries_.Reset(landing.landing_params_.hold_check_max_reentries);
     landing.landing_hover_thrust_ = 0.5;
     landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kHoldCheck;
-    landing.hold_check_ramp_.Reset(-1.0, now);
+    landing.hold_check_ramp_.Reset(-1.0, now, landing.landing_params_.continuity_ramp_jerk_m_s3);
 }
 
 }  // namespace
@@ -10525,6 +10535,148 @@ TEST(CableLandingLatchFailure, AnOpenFrameDuringTheHoldCheckFailsTheLanding) {
     landing.latchPhaseReference(state, iii_drone::control::Reference(), now + std::chrono::milliseconds(50));
     EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kFailed);
     EXPECT_NE(landing.latch_phase_failure_.find("no longer reports CLOSED"), std::string::npos);
+}
+
+namespace {
+
+/** PX4 realizes the commanded acceleration a around hover thrust 0.5, as the hold check reads it. */
+void px4Follows(CableLandingLockHarness & harness, double acceleration, std::chrono::steady_clock::time_point now) {
+    using Handler = iii_drone::control::CombinedDroneAwarenessHandler;
+    const double a = std::isfinite(acceleration) ? acceleration : 0.0;
+    harness.fixture.awareness->px4_thrust_setpoint_.Store(Handler::Px4ThrustSetpoint{0.5 * (1.0 + a / 9.80665), a, now});
+    harness.fixture.awareness->px4_land_state_.Store(Handler::Px4LandState{false, false, false, now});
+}
+
+}  // namespace
+
+// W7 6.4 (w7-wk8, 2026-12-11): a fault-free cable landing, the gripper CLOSED,
+// the 2 s minimum push done; the hold check ramped the push down at 4 m/s^3
+// and the mission executor, which reads every fourth or fifth reference at
+// its 0.2 s setpoint period, saw 0.992 m/s^2 in 0.200 s against its 0.95 m/s^2
+// envelope: a bounded reference-loss stop and REFERENCE_LOSS_ABORT, three
+// attempts instead of one. The landing's own references from the push into
+// the hold check, read as the executor reads them (every phase, the latest
+// reference or one or two older), now stay inside the envelope, and the hold
+// check settles at hover and passes.
+TEST(CableLandingLatchFailure, ThePushRampsIntoTheHoldCheckInsideTheEnvelopeAtTheExecutorsSampling) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    using iii_drone::control::maneuver::ManeuverReferenceSafetyConfig;
+    using iii_drone::control::maneuver::ManeuverReferenceSafetyDecision;
+    using iii_drone::control::maneuver::ManeuverReferenceSafetyGuard;
+    RclcppContext context;
+    CableLandingLockHarness harness("hold_check_ramp_sampling");
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    const auto start = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        landing.landing_params_ = landing.readLandingParams();
+    }
+    // The parameters of the test configuration are the profiles' defaults.
+    EXPECT_NEAR(landing.landing_params_.continuity_ramp_jerk_m_s3, 1.9167, 1e-3);
+    EXPECT_LE(landing.landing_params_.push_limits.jerk_m_s3, landing.landing_params_.continuity_ramp_jerk_m_s3);
+
+    constexpr auto kProducerPeriod = std::chrono::milliseconds(50);
+    for (const std::vector<int> & behind : std::vector<std::vector<int>>{{}, {1, 0}, {0, 1}, {2, 0}}) {
+        for (int phase_ms = 0; phase_ms < 50; phase_ms += 10) {
+            std::vector<iii_drone::control::Reference> produced;
+            bool settled = false;
+            bool passed = false;
+            {
+                std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+                landing.hold_check_reentries_.Reset(landing.landing_params_.hold_check_max_reentries);
+                landing.landing_hover_thrust_ = 0.5;
+                landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kPush;
+                landing.latch_push_acceleration_ = 2.947;
+                boardAndPx4(harness, true, start);
+                px4Follows(harness, 2.947, start);
+                produced.push_back(landing.startHoldCheck(state, start, 2.947,
+                    "the minimum push after the first CLOSED frame is done (test)"));
+                ASSERT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kHoldCheck);
+                for (int tick = 1; tick <= 300 && !passed; ++tick) {
+                    const auto now = start + tick * kProducerPeriod;
+                    boardAndPx4(harness, true, now);
+                    px4Follows(harness, produced.back().acceleration()(2), now);
+                    produced.push_back(landing.latchPhaseReference(state, iii_drone::control::Reference(), now));
+                    ASSERT_NE(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kFailed)
+                        << landing.latch_phase_failure_;
+                    settled = settled || !landing.hold_check_settling_;
+                    passed = landing.latch_phase_ == CableLandingManeuverServer::LatchPhase::kPassed;
+                }
+            }
+            EXPECT_TRUE(settled) << "the push never ramped down to hover";
+            EXPECT_TRUE(passed) << "the hold check never passed";
+
+            // The executor's ticks: every 0.2 s from the phase, reading the
+            // latest reference or one `behind` older.
+            ManeuverReferenceSafetyGuard guard{ManeuverReferenceSafetyConfig{}};
+            const auto received0 = ManeuverReferenceSafetyGuard::Clock::time_point{};
+            int consumer_tick = 0;
+            for (int t_ms = phase_ms; t_ms < static_cast<int>(produced.size()) * 50; t_ms += 200, ++consumer_tick) {
+                int index = t_ms / 50 - (behind.empty() ? 0 : behind[consumer_tick % behind.size()]);
+                index = std::clamp(index, 0, static_cast<int>(produced.size()) - 1);
+                const auto evaluation = guard.observeReference(
+                    produced[index], received0 + std::chrono::milliseconds(t_ms));
+                ASSERT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::ACCEPT)
+                    << "phase " << phase_ms << " ms, executor tick " << consumer_tick << " (reference " << index
+                    << ", a=" << produced[index].acceleration()(2) << "): " << evaluation.reason << " "
+                    << evaluation.acceleration_error_m_s2 << "/" << evaluation.acceleration_limit_m_s2;
+            }
+        }
+    }
+}
+
+// The hold check holds and watches the sink and the board: once the board has
+// confirmed the latch, the conductor out of the sensor's view (it sits in the
+// gripper) and Core's on-cable view lapsing between two board frames do not
+// fail the landing; before the latch they still do.
+TEST(CableLandingLatchFailure, AfterAConfirmedLatchTheConductorOutOfViewDoesNotFailTheLanding) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("latched_conductor_out_of_view");
+    auto & landing = *harness.landing;
+    auto maneuver = harness.acceptGoal(kRequestA);
+    harness.armGripper();
+    landing.startExecution(maneuver);
+    // In flight, armed, offboard, the target unseen and no locked pose; not on
+    // the cable by Core's view.
+    *harness.fixture.awareness->combined_drone_awareness_adapter_ = harness.unseenTargetAwareness();
+    harness.fixture.awareness->target_adapter_->Store(landing.target_adapter_.Load());
+    landing.line_pid_has_last_cable_pose_ = false;
+    const auto now = std::chrono::steady_clock::now();
+
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kPush;
+        iii_drone::control::maneuver::CableLatchPush::Config push;
+        landing.latch_push_sequence_.Start(now, push);
+    }
+    EXPECT_TRUE(landing.hasFailed(maneuver)) << "pushing without a latch: the unseen target still fails it";
+
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        (void)landing.latch_push_sequence_.Update(now, true, true, false, false);
+        ASSERT_TRUE(landing.latch_push_sequence_.latched());
+    }
+    EXPECT_FALSE(landing.hasFailed(maneuver)) << "pushing after the latch";
+
+    for (const auto phase : {CableLandingManeuverServer::LatchPhase::kHoldCheck,
+                             CableLandingManeuverServer::LatchPhase::kPassed}) {
+        {
+            std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+            landing.latch_phase_ = phase;
+        }
+        EXPECT_FALSE(landing.hasFailed(maneuver)) << "phase " << static_cast<int>(phase);
+    }
+
+    // The aircraft's own state still ends it.
+    auto disarmed = harness.unseenTargetAwareness();
+    disarmed.armed() = false;
+    *harness.fixture.awareness->combined_drone_awareness_adapter_ = disarmed;
+    EXPECT_TRUE(landing.hasFailed(maneuver));
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
 }
 
 // G: Core's view that the vehicle flies on its own thrust (FlyToObject back

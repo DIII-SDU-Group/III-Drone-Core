@@ -48,6 +48,7 @@
 #include <iii_drone_core/control/maneuver/cable_hold_check.hpp>
 #include <iii_drone_core/control/maneuver/cable_push_profile.hpp>
 #include <iii_drone_core/control/maneuver/cable_landing_latch_sequence.hpp>
+#include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
 
 #include <iii_drone_core/adapters/state_adapter.hpp>
 #include <iii_drone_core/adapters/reference_trajectory_adapter.hpp>
@@ -272,6 +273,18 @@ namespace maneuver {
                 *axis_yaw_rad = yaw;
             }
             return std::isfinite(yaw) && std::isfinite(tolerance_rad) && std::abs(yaw) <= tolerance_rad;
+        }
+
+        /**
+         * @brief Whether the latch phase alone decides the landing: in the
+         * hold check (or passed), or pushing after the board confirmed the
+         * latch. Then the target's visibility and the approach's geometric
+         * safety margins no longer fail it (the conductor sits in the gripper,
+         * out of the sensor's view); the board state and the sink do, through
+         * the pre-failure CLOSED re-check.
+         */
+        inline bool LatchPhaseDecidesTheLanding(bool in_hold_check_or_passed, bool pushing_with_confirmed_latch) {
+            return in_hold_check_or_passed || pushing_with_confirmed_latch;
         }
 
     }  // namespace detail
@@ -508,6 +521,14 @@ namespace maneuver {
             int hold_check_max_reentries = 2;
             /** The latch rule at the landing's start (the push's confirmation grace). */
             LatchCriteria latch_criteria;
+            /**
+             * The fastest acceleration ramp the mission executor's reference
+             * continuity envelope admits at its setpoint period
+             * (ReferenceContinuityRamp): the ramps down from the push (to the
+             * hold check, after a failure) use it, and the push ramps up at
+             * no more than it (cable_push_jerk is capped by it).
+             */
+            double continuity_ramp_jerk_m_s3 = 1.0;
         };
         LandingParams readLandingParams() const;
         /** The parameters of the current landing (a copy). */
@@ -561,6 +582,9 @@ namespace maneuver {
         CableHoldCheck::AccelerationRamp hold_check_ramp_;
         bool hold_check_settling_ = false;
         std::chrono::steady_clock::time_point hold_check_settling_since_{};
+        // How long the ramp down to hover may take before the hold check
+        // gives up (from the push acceleration and the ramp rate).
+        double hold_check_settling_timeout_s_ = 3.0;
         std::string latch_phase_failure_;
         bool latch_phase_failure_logged_ = false;
         bool latch_phase_success_logged_ = false;
@@ -572,6 +596,9 @@ namespace maneuver {
         CableHoldCheck::AccelerationRamp latch_failure_ramp_;
         bool latch_failure_ramping_ = false;
         std::chrono::steady_clock::time_point latch_failure_ramp_started_{};
+        // How long hasFailed waits for that ramp (from the push acceleration
+        // and the ramp rate), in case no reference is computed any more.
+        double latch_failure_ramp_timeout_s_ = 2.0;
         // The hover thrust measured in free flight before this landing.
         std::optional<double> landing_hover_thrust_;
         mutable std::mutex landing_params_mutex_;

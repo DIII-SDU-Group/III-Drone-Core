@@ -22,8 +22,17 @@ constexpr double kGravity = 9.80665;
 
 /** With the CLOSED window, a CLOSED run still building gets this long after the push timeout. */
 constexpr double kPushConfirmationGraceS = 3.0;
-/** The push must ramp down to hover within this long before the hold check starts. */
-constexpr double kSettleRampTimeoutS = 3.0;
+/**
+ * The push must ramp down to hover within the ramp's own duration plus this
+ * margin (at least kMinSettleRampTimeoutS) before the hold check starts.
+ * The hover target is not known before the ramp (it follows PX4's thrust
+ * setpoint); kSettleTargetAllowanceM_s2 covers its distance from zero.
+ */
+constexpr double kMinSettleRampTimeoutS = 3.0;
+constexpr double kSettleRampMarginS = 1.5;
+constexpr double kSettleTargetAllowanceM_s2 = 1.0;
+/** hasFailed waits for the ramp after a failure this long past its duration. */
+constexpr double kFailureRampMarginS = 1.0;
 
 double SecondsSince(std::chrono::steady_clock::time_point then, std::chrono::steady_clock::time_point now) {
     return std::chrono::duration<double>(now - then).count();
@@ -73,6 +82,11 @@ CableLandingManeuverServer::LandingParams CableLandingManeuverServer::readLandin
     params.hold_check.max_sink_velocity_m_s = landing_parameter("cable_hold_check_max_sink_velocity_m_s").as_double();
     params.hold_check_max_reentries = static_cast<int>(landing_parameter("cable_hold_check_max_reentries").as_int());
     params.latch_criteria = LatchCriteriaFrom(*configuration_).Sanitized();
+    // The executor compares only every fourth or fifth reference: every
+    // acceleration ramp of the landing stays within what its envelope admits
+    // at that sampling (W7 6.4, 2026-12-11).
+    params.continuity_ramp_jerk_m_s3 = ReferenceContinuityRamp::MaxAccelerationJerk(*configuration_);
+    params.push_limits.jerk_m_s3 = std::min(params.push_limits.jerk_m_s3, params.continuity_ramp_jerk_m_s3);
     return params;
 
 }
@@ -210,11 +224,11 @@ void CableLandingManeuverServer::startLatchPush(
     RCLCPP_INFO(
         node()->get_logger(),
         "CableLandingManeuverServer: contact (%s) at z=%.3f: pushing up at %.2f m/s^2 (%.2f x hover thrust %s, "
-        "cap %.2f); on a latch (%s) for at least %.1f s after the first CLOSED frame, at most %.1f s without one; "
-        "%s.",
+        "cap %.2f, ramped at %.2f m/s^3); on a latch (%s) for at least %.1f s after the first CLOSED frame, at most "
+        "%.1f s without one; %s.",
         cause, state.position()(2), target, ratio,
         landing_hover_thrust_ ? std::to_string(*landing_hover_thrust_).c_str() : "not measured",
-        max_thrust,
+        max_thrust, limits.jerk_m_s3,
         params.latch_criteria.use_window ? "the CLOSED window" : "the first CLOSED frame",
         params.latch_min_push_s, params.latch_push_timeout_s,
         cda_handler->gripper_evidence().DescribeStatus(now).c_str()
@@ -305,15 +319,20 @@ Reference CableLandingManeuverServer::startHoldCheck(
     }
     latch_phase_ = LatchPhase::kHoldCheck;
     // The push is ramped down to hover first (the reference continuity
-    // envelope admits no step); the check starts when it is there.
-    hold_check_ramp_.Reset(from_acceleration, now);
+    // envelope admits no step); the check starts when it is there. It holds
+    // on the board state and the sink alone: the references are
+    // acceleration-only, nothing here needs the conductor in view.
+    hold_check_ramp_.Reset(from_acceleration, now, params.continuity_ramp_jerk_m_s3);
     hold_check_settling_ = true;
     hold_check_settling_since_ = now;
+    hold_check_settling_timeout_s_ = std::max(kMinSettleRampTimeoutS,
+        hold_check_ramp_.DurationS(std::isfinite(from_acceleration) ? std::abs(from_acceleration) : 0.0,
+            -kSettleTargetAllowanceM_s2) + kSettleRampMarginS);
     RCLCPP_INFO(
         node()->get_logger(),
-        "CableLandingManeuverServer: %s; verifying that the conductor carries the aircraft (ramped down to hover, "
-        "then a staged thrust reduction from hover thrust %.3f, sink limits %.2f m and %.2f m/s).",
-        cause.c_str(), hold_check_.hover_thrust(), params.hold_check.max_sink_m,
+        "CableLandingManeuverServer: %s; verifying that the conductor carries the aircraft (ramped down to hover at "
+        "%.2f m/s^3, then a staged thrust reduction from hover thrust %.3f, sink limits %.2f m and %.2f m/s).",
+        cause.c_str(), hold_check_ramp_.jerk(), hold_check_.hover_thrust(), params.hold_check.max_sink_m,
         params.hold_check.max_sink_velocity_m_s
     );
     return holdCheckReference(state, now);
@@ -414,11 +433,11 @@ Reference CableLandingManeuverServer::holdCheckReference(
     const double acceleration = hold_check_ramp_.Step(target, now);
 
     if (hold_check_settling_ && !hold_check_ramp_.Reached(target) &&
-        SecondsSince(hold_check_settling_since_, now) > kSettleRampTimeoutS) {
+        SecondsSince(hold_check_settling_since_, now) > hold_check_settling_timeout_s_) {
         char text[192];
         std::snprintf(text, sizeof(text),
             "the push did not ramp down to hover thrust within %.1f s (setpoint %.2f m/s^2, target %.2f m/s^2)",
-            kSettleRampTimeoutS, acceleration, target);
+            hold_check_settling_timeout_s_, acceleration, target);
         return recheckOrFail(state, now, acceleration, text);
     }
     if (hold_check_settling_ && hold_check_ramp_.Reached(target)) {
@@ -452,7 +471,10 @@ void CableLandingManeuverServer::failLatchPhase(const State & state, const std::
     const double pushing = latchPhaseAcceleration();
     latch_failure_ramping_ = std::isfinite(pushing) && pushing > 0.05;
     latch_failure_ramp_started_ = vehicle_now();
-    latch_failure_ramp_.Reset(latch_failure_ramping_ ? pushing : std::nan(""), latch_failure_ramp_started_);
+    latch_failure_ramp_.Reset(latch_failure_ramping_ ? pushing : std::nan(""), latch_failure_ramp_started_,
+        landingParams().continuity_ramp_jerk_m_s3);
+    latch_failure_ramp_timeout_s_ =
+        latch_failure_ramp_.DurationS(latch_failure_ramping_ ? pushing : 0.0, 0.0) + kFailureRampMarginS;
     latch_phase_ = LatchPhase::kFailed;
     latch_phase_failure_ = reason;
     hold_check_.Fail(reason);

@@ -393,6 +393,7 @@ using iii_drone::control::Reference;
 using iii_drone::control::maneuver::ManeuverReferenceSafetyConfig;
 using iii_drone::control::maneuver::ManeuverReferenceSafetyDecision;
 using iii_drone::control::maneuver::ManeuverReferenceSafetyGuard;
+using iii_drone::control::maneuver::ReferenceContinuityRamp;
 
 /** The latch phases' reference: horizontal velocity zero, vertical acceleration a. */
 Reference PushReference(double acceleration) {
@@ -421,7 +422,7 @@ TEST(CableHoldCheck, TheRampFromThePushStaysInsideTheContinuityEnvelope) {
         CableHoldCheck::AccelerationRamp ramp;
         ASSERT_EQ(guard.observeReference(PushReference(2.94), start).decision,
             ManeuverReferenceSafetyDecision::ACCEPT);
-        ramp.Reset(2.94, At(0.0));
+        ramp.Reset(2.94, At(0.0), ReferenceContinuityRamp::MaxAccelerationJerk(0.75, 1.0, 0.2));
         // Settle at hover (about -0.17 from PX4's drifted estimate), then the
         // four stages down to 0.8 x hover thrust (about -2.1 m/s^2).
         const std::vector<double> targets = {-0.17, -0.66, -1.15, -1.64, -2.13};
@@ -443,15 +444,129 @@ TEST(CableHoldCheck, TheRampFromThePushStaysInsideTheContinuityEnvelope) {
 
 TEST(CableHoldCheck, TheRampReachesHoverQuicklyAndPassesNanThrough) {
     CableHoldCheck::AccelerationRamp ramp;
-    ramp.Reset(2.94, At(0.0));
+    const double jerk = ReferenceContinuityRamp::MaxAccelerationJerk(0.75, 1.0, 0.2);
+    ramp.Reset(2.94, At(0.0), jerk);
+    EXPECT_DOUBLE_EQ(ramp.jerk(), jerk);
     double t = 0.0;
     while (!ramp.Reached(-0.17) && t < 5.0) {
         t += 0.02;
         ramp.Step(-0.17, At(t));
     }
-    EXPECT_LT(t, 1.0);
+    // 3.11 m/s^2 at 1.92 m/s^3: about 1.6 s, well inside the hold check's
+    // settle bound (the ramp's duration plus 1.5 s).
+    EXPECT_LT(t, 1.7);
+    EXPECT_NEAR(t, ramp.DurationS(2.94, -0.17), 0.05);
     EXPECT_TRUE(std::isnan(ramp.Step(std::nan(""), At(t + 0.02))));
     // Without a previous setpoint the ramp starts at the target.
     CableHoldCheck::AccelerationRamp fresh;
     EXPECT_DOUBLE_EQ(fresh.Step(-0.5, At(0.0)), -0.5);
+}
+
+namespace {
+
+/**
+ * The mission executor's view of a producer's acceleration ramp: the producer
+ * (Core, 20 Hz) ramps from `from` to `to` at `jerk`; the executor ticks every
+ * `consumer_period_s` and reads the latest reference, except that at the ticks
+ * marked in `behind` it reads one `behind[k]` references older (it arrived just
+ * after the tick, or was delayed). Returns the first evaluation the guard does
+ * not accept (decision ACCEPT when all were).
+ */
+iii_drone::control::maneuver::ManeuverReferenceSafetyEvaluation SampledRamp(
+    const ManeuverReferenceSafetyConfig & config, double jerk, double from, double to,
+    double consumer_period_s, double phase_s, const std::vector<int> & behind) {
+    constexpr double kProducerPeriodS = 0.05;
+    CableHoldCheck::AccelerationRamp ramp;
+    ramp.Reset(from, At(0.0), jerk);
+    std::vector<double> produced{from};
+    const double duration = std::abs(to - from) / jerk + 1.0;
+    for (double t = kProducerPeriodS; t <= duration + 1.0; t += kProducerPeriodS) {
+        produced.push_back(ramp.Step(to, At(t)));
+    }
+    ManeuverReferenceSafetyGuard guard{config};
+    const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+    iii_drone::control::maneuver::ManeuverReferenceSafetyEvaluation evaluation;
+    evaluation.decision = ManeuverReferenceSafetyDecision::ACCEPT;
+    int tick = 0;
+    for (double t = phase_s; t <= duration; t += consumer_period_s, ++tick) {
+        int index = static_cast<int>(std::floor(t / kProducerPeriodS + 1e-9));
+        index -= behind.empty() ? 0 : behind[tick % behind.size()];
+        index = std::clamp(index, 0, static_cast<int>(produced.size()) - 1);
+        const auto received = start + std::chrono::duration_cast<ManeuverReferenceSafetyGuard::Clock::duration>(
+            std::chrono::duration<double>(t));
+        evaluation = guard.observeReference(PushReference(produced[index]), received);
+        if (evaluation.decision != ManeuverReferenceSafetyDecision::ACCEPT) return evaluation;
+    }
+    return evaluation;
+}
+
+}  // namespace
+
+// W7 6.4 (w7-wk8, 2026-12-11, flight 2026-12-11_23-30-47Z): after the 2 s
+// minimum push with the gripper CLOSED, the hold check ramped the push
+// (2.947 m/s^2) down at 4 m/s^3. The executor ticks at 5 Hz (/control/dt
+// 0.2 s); at 634.728 s it read reference 179 (the coincident 180 arrived just
+// after its tick), at 634.932 s reference 184: produced 0.248 s apart, 0.200 s
+// apart by its clock, 2.947 -> 1.955 m/s^2. 0.992 against 0.75 + 1.0 x 0.2:
+// the bounded reference-loss stop, REFERENCE_LOSS_ABORT, a retry. Twice in a
+// row, with the gripper CLOSED and the conductor carrying the aircraft.
+TEST(ReferenceContinuityRamp, TheW7RampAtFourMetresPerSecondCubedViolatedTheEnvelopeAtTheExecutorsSampling) {
+    const auto evaluation = SampledRamp(ManeuverReferenceSafetyConfig{}, 4.0, 2.947, -0.26, 0.2, 0.0, {1, 0});
+    ASSERT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
+    EXPECT_NEAR(evaluation.reference_age_s, 0.2, 1e-6);
+    EXPECT_NEAR(evaluation.acceleration_limit_m_s2, 0.95, 1e-6);
+    EXPECT_GT(evaluation.acceleration_error_m_s2, 0.95);
+    // Seeing every reference, the same ramp was accepted (why the 12-10 test passed).
+    EXPECT_EQ(SampledRamp(ManeuverReferenceSafetyConfig{}, 4.0, 2.947, -0.26, 0.05, 0.0, {}).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+}
+
+TEST(ReferenceContinuityRamp, TheDefaultsGiveAboutTwoMetresPerSecondCubed) {
+    EXPECT_NEAR(ReferenceContinuityRamp::MaxAccelerationJerk(0.75, 1.0, 0.2), 1.9167, 1e-3);
+    // The real profile's 1.5 m/s^3 interpolation jerk.
+    EXPECT_NEAR(ReferenceContinuityRamp::MaxAccelerationJerk(0.75, 1.5, 0.2), 2.25, 1e-9);
+    // Bounded: a ramp always ends, and never outruns what a sampled step admits.
+    EXPECT_DOUBLE_EQ(ReferenceContinuityRamp::MaxAccelerationJerk(0.0, 0.0, 0.2),
+        ReferenceContinuityRamp::kMinJerkM_s3);
+    EXPECT_DOUBLE_EQ(ReferenceContinuityRamp::MaxAccelerationJerk(5.0, 10.0, 0.01),
+        ReferenceContinuityRamp::kMaxJerkM_s3);
+    EXPECT_DOUBLE_EQ(ReferenceContinuityRamp::MaxAccelerationJerk(NAN, NAN, NAN),
+        ReferenceContinuityRamp::kMinJerkM_s3);
+}
+
+// The rate holds the envelope however the executor's ticks fall against the
+// producer's (every phase), whether it reads the latest reference or one or
+// two older ones (up to kSamplingSlackS), for the envelopes the profiles use
+// and tighter or looser ones, and for the push ramping up as well as down.
+TEST(ReferenceContinuityRamp, TheRateHoldsTheEnvelopeAtEveryPhaseAndSlack) {
+    struct Envelope {
+        double tolerance;
+        double jerk;
+        double period;
+    };
+    const std::vector<Envelope> envelopes = {
+        {0.75, 1.0, 0.2}, {0.75, 1.5, 0.2}, {0.3, 0.5, 0.2}, {0.75, 1.0, 0.1}, {1.5, 2.0, 0.5}, {0.75, 1.0, 0.05},
+    };
+    const std::vector<std::vector<int>> patterns = {{}, {1, 0}, {0, 1}, {2, 0}, {0, 2}, {2, 1, 0}, {1}};
+    for (const auto & envelope : envelopes) {
+        ManeuverReferenceSafetyConfig config;
+        config.acceleration_tolerance_m_s2 = envelope.tolerance;
+        config.max_jerk_m_s3 = envelope.jerk;
+        const double jerk = ReferenceContinuityRamp::MaxAccelerationJerk(
+            envelope.tolerance, envelope.jerk, envelope.period);
+        for (int phase_ms = 0; phase_ms < 50; phase_ms += 2) {
+            for (const auto & behind : patterns) {
+                for (const auto & [from, to] : std::vector<std::pair<double, double>>{{2.947, -0.26}, {3.5, 0.0},
+                         {0.2, 3.0}}) {
+                    const auto evaluation = SampledRamp(config, jerk, from, to, envelope.period,
+                        phase_ms / 1000.0, behind);
+                    ASSERT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::ACCEPT)
+                        << "tolerance " << envelope.tolerance << " jerk " << envelope.jerk << " period "
+                        << envelope.period << " phase " << phase_ms << " ms, ramp " << from << " -> " << to
+                        << ": " << evaluation.reason << " " << evaluation.acceleration_error_m_s2 << "/"
+                        << evaluation.acceleration_limit_m_s2 << " after " << evaluation.reference_age_s << " s";
+                }
+            }
+        }
+    }
 }

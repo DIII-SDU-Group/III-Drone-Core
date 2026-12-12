@@ -3,6 +3,9 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/maneuver/hover_on_cable_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
+
+#include <algorithm>
 
 using namespace iii_drone::control::maneuver;
 using namespace iii_drone::control;
@@ -464,8 +467,11 @@ void HoverOnCableManeuverServer::startExecution(Maneuver &maneuver) {
         CablePushProfile::Limits limits;
         limits.takeoff_request_acceleration_m_s2 = configuration_->GetParameter(
             "/control/maneuver_controller/cable_push_takeoff_request_acceleration").as_double();
-        limits.jerk_m_s3 = configuration_->GetParameter(
-            "/control/maneuver_controller/cable_push_jerk").as_double();
+        // Never faster than the mission executor's reference continuity
+        // envelope admits at its setpoint period (ReferenceContinuityRamp).
+        limits.jerk_m_s3 = std::min(
+            configuration_->GetParameter("/control/maneuver_controller/cable_push_jerk").as_double(),
+            ReferenceContinuityRamp::MaxAccelerationJerk(*configuration_));
         limits.start_timeout = std::chrono::duration<double>(configuration_->GetParameter(
             "/control/maneuver_controller/cable_push_start_timeout_s").as_double());
         std::lock_guard<std::mutex> lock(push_mutex_);

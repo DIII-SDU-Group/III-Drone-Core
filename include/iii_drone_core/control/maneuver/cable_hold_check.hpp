@@ -236,8 +236,8 @@ namespace maneuver {
 
         /**
          * @brief Rate-limits the acceleration setpoint the latch phases
-         * command (z up), so that consecutive references stay inside the
-         * mission executor's reference continuity envelope
+         * command (z up), so that the references the mission executor
+         * compares stay inside its reference continuity envelope
          * (ManeuverReferenceSafetyGuard: reference_continuity_acceleration_
          * tolerance_m_s2, 0.75 by default, plus its jerk bound times the gap).
          *
@@ -246,18 +246,37 @@ namespace maneuver {
          * envelope: the executor began its bounded reference-loss stop and
          * every SIM cable landing aborted right after "latch confirmed"
          * (2026-12-10, integration of the cable latch confirmation).
+         *
+         * The rate is the caller's (ReferenceContinuityRamp::
+         * MaxAccelerationJerk from the envelope and the executor's setpoint
+         * period): the executor reads only every fourth or fifth reference,
+         * so a rate sized for a consumer that sees every reference (4 m/s^3)
+         * still violated the envelope when the two references it compared
+         * were produced a period further apart than its own ticks (W7 6.4,
+         * 2026-12-11: 0.992 m/s^2 in 0.200 s against 0.95 m/s^2).
          */
         class AccelerationRamp {
         public:
-            /** Ramp rate (m/s^3); 0.75 m/s^2 takes about 0.19 s. */
-            static constexpr double kJerkM_s3 = 4.0;
             /** At most this change between two references, whatever the gap. */
             static constexpr double kMaxStepM_s2 = 0.4;
 
-            /** Starts at the acceleration last commanded (NaN: no ramp). */
-            void Reset(double from, Clock::time_point at) {
+            /**
+             * Starts at the acceleration last commanded (NaN: no ramp), ramping
+             * at jerk_m_s3 (m/s^3, positive).
+             */
+            void Reset(double from, Clock::time_point at, double jerk_m_s3) {
                 value_ = from;
                 at_ = at;
+                jerk_m_s3_ = std::isfinite(jerk_m_s3) && jerk_m_s3 > 0.0 ? jerk_m_s3 : kFallbackJerkM_s3;
+            }
+
+            /** The ramp rate (m/s^3). */
+            double jerk() const { return jerk_m_s3_; }
+
+            /** The time (s) a ramp from `from` to `to` takes at this rate. */
+            double DurationS(double from, double to) const {
+                if (!std::isfinite(from) || !std::isfinite(to)) return 0.0;
+                return std::abs(to - from) / jerk_m_s3_;
             }
 
             /** The next setpoint toward target (NaN target: NaN). */
@@ -269,7 +288,7 @@ namespace maneuver {
                     return value_;
                 }
                 const double dt = std::max(0.0, std::chrono::duration<double>(now - *at_).count());
-                const double limit = std::min(kJerkM_s3 * dt, kMaxStepM_s2);
+                const double limit = std::min(jerk_m_s3_ * dt, kMaxStepM_s2);
                 value_ += std::clamp(target - value_, -limit, limit);
                 at_ = now;
                 return value_;
@@ -283,8 +302,12 @@ namespace maneuver {
             double value() const { return value_; }
 
         private:
+            /** A rate that keeps the default envelope with any slack below 0.75 s. */
+            static constexpr double kFallbackJerkM_s3 = 1.0;
+
             double value_ = std::nan("");
             std::optional<Clock::time_point> at_;
+            double jerk_m_s3_ = kFallbackJerkM_s3;
         };
 
     private:

@@ -1178,9 +1178,11 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
         std::lock_guard<std::mutex> lock(latch_phase_mutex_);
         if (latch_phase_ == LatchPhase::kFailed && latch_failure_ramping_) {
             // The push is still ramping down to hover (failureReference): at
-            // most 2 s (about 0.7 s from the largest push), in case no
-            // reference is computed any more.
-            if (vehicle_now() - latch_failure_ramp_started_ < std::chrono::seconds(2)) {
+            // most the ramp's duration plus a margin (about 2.8 s from the
+            // largest push at the default envelope), in case no reference is
+            // computed any more.
+            if (vehicle_now() - latch_failure_ramp_started_ <
+                    std::chrono::duration<double>(latch_failure_ramp_timeout_s_)) {
                 return false;
             }
             latch_failure_ramping_ = false;
@@ -1299,6 +1301,24 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
             "CableLandingManeuverServer::hasFailed(): Target adapter does not match."
         );
         return true;
+    }
+
+    // Once the board has confirmed the latch, the push, the hold check and
+    // the pre-failure CLOSED re-check decide the landing on the board state
+    // and the sink alone (latchPhaseReference): the conductor sits in the
+    // gripper, out of the sensor's view, and Core's on-cable view may lapse
+    // between two board frames. Neither the target's visibility nor the
+    // approach's geometric margins may fail the landing then; every failure
+    // goes through the re-check (cable landing rework, D and E).
+    bool latch_confirmed_in_latch_phase = false;
+    {
+        std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        latch_confirmed_in_latch_phase = detail::LatchPhaseDecidesTheLanding(
+            latch_phase_ == LatchPhase::kHoldCheck || latch_phase_ == LatchPhase::kPassed,
+            latch_phase_ == LatchPhase::kPush && latch_push_sequence_.latched());
+    }
+    if (latch_confirmed_in_latch_phase) {
+        return false;
     }
 
     if (!cda_handler->target_position_known() && !line_pid_has_last_cable_pose_) {

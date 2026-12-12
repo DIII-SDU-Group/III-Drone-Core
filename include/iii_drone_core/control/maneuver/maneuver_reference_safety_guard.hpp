@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <string>
@@ -118,6 +120,74 @@ private:
     std::optional<Reference> last_finite_reference_;
     std::optional<TimePoint> last_finite_reference_received_at_;
     bool fault_latched_ = false;
+};
+
+/**
+ * @brief How fast a producer may ramp a reference's acceleration so that the
+ * consumer's continuity envelope accepts every pair of references it
+ * compares.
+ *
+ * The consumer (the PX4 mode's setpoint loop, one tick per /control/dt, 0.2 s)
+ * reads only the latest of the producer's references (20 Hz) at each tick
+ * and judges the change against the gap between its own ticks: tolerance +
+ * jerk x gap. The two references it compares can have been produced up to
+ * a producer period (more when one is delayed) further apart than its ticks,
+ * so a ramp at rate R changes by R x (gap + slack) between them.
+ *
+ * W7 6.4 (w7-wk8, 2026-12-11): the hold check ramped the latch push down at
+ * 4 m/s^3. The consumer compared references produced 0.248 s apart, 0.200 s
+ * apart by its own clock: 0.992 m/s^2 against its 0.95 m/s^2 limit. It began
+ * its bounded reference-loss stop and the landing aborted with the gripper
+ * CLOSED. The ramp had been sized for a consumer that sees every reference.
+ *
+ * The rate returned spends half of the tolerance on a sampling slack of
+ * kSamplingSlackS: R x (period + slack) = tolerance / 2 + jerk x period. For
+ * the defaults (0.75 m/s^2, 1.0 m/s^3, 0.2 s) it is 1.92 m/s^3, which still
+ * holds with up to 0.29 s of slack.
+ */
+struct ReferenceContinuityRamp {
+    /** The consumer may compare references this much further apart than its ticks. */
+    static constexpr double kSamplingSlackS = 0.1;
+    /** The share of the acceleration tolerance a ramp may use up. */
+    static constexpr double kToleranceShare = 0.5;
+    /** Bounds of the result: a ramp always ends; never faster than a step-free ramp needs. */
+    static constexpr double kMinJerkM_s3 = 0.2;
+    static constexpr double kMaxJerkM_s3 = 4.0;
+
+    static double MaxAccelerationJerk(
+        double acceleration_tolerance_m_s2,
+        double envelope_jerk_m_s3,
+        double consumer_period_s
+    ) {
+        const double tolerance =
+            std::isfinite(acceleration_tolerance_m_s2) && acceleration_tolerance_m_s2 > 0.0
+                ? acceleration_tolerance_m_s2 : 0.0;
+        const double jerk =
+            std::isfinite(envelope_jerk_m_s3) && envelope_jerk_m_s3 > 0.0 ? envelope_jerk_m_s3 : 0.0;
+        const double period =
+            std::isfinite(consumer_period_s) && consumer_period_s > 0.0 ? consumer_period_s : 0.0;
+        const double rate =
+            (kToleranceShare * tolerance + jerk * period) / (period + kSamplingSlackS);
+        return std::clamp(rate, kMinJerkM_s3, kMaxJerkM_s3);
+    }
+
+    /**
+     * @brief MaxAccelerationJerk from the parameters the mission executor's
+     * envelope reads now (ManeuverReferenceClient::referenceSafetyConfig: the
+     * jerk bound is the larger of the controlled-cancel and the interpolation
+     * jerk) and its setpoint period (/control/dt). Any configuration with
+     * GetParameter(full_name) returning an rclcpp::Parameter.
+     */
+    template <typename ConfigurationT>
+    static double MaxAccelerationJerk(const ConfigurationT & configuration) {
+        const double tolerance = configuration.GetParameter(
+            "/mission/reference_continuity_acceleration_tolerance_m_s2").as_double();
+        const double jerk = std::max(
+            configuration.GetParameter("/control/maneuver_controller/controlled_cancel_max_jerk_m_s3").as_double(),
+            configuration.GetParameter("/control/trajectory_interpolator/interpolation_max_jerk_m_s3").as_double());
+        const double period = configuration.GetParameter("/control/dt").as_double();
+        return MaxAccelerationJerk(tolerance, jerk, period);
+    }
 };
 
 }  // namespace iii_drone::control::maneuver
