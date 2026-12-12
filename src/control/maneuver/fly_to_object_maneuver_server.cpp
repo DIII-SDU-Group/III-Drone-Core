@@ -58,6 +58,8 @@ FlyToObjectManeuverServer::FlyToObjectManeuverServer(
 ),  configuration_(parameters),
     trajectory_generator_client_(trajectory_generator_client) {
 
+    EnableTransitFollowingErrorGuard(configuration_);
+
     createServer<FlyToObject>();
 
 }
@@ -346,6 +348,30 @@ bool FlyToObjectManeuverServer::rebaseExecution(
     maneuver_start_time_ = node()->now();
     reason = "replanned fly-to-object from stopped state";
     return true;
+}
+
+std::optional<ManeuverServer::TransitFollowingErrorPhase>
+FlyToObjectManeuverServer::transitFollowingErrorPhase() const {
+    // Called on the reference thread right after computeReference.
+    if (has_failed_) return std::nullopt;
+    const auto session = object_tracking_session_;
+    if (session && (session->failed() || session->transitionStopping())) return std::nullopt;
+    return TransitFollowingErrorPhase{"object approach", filtered_target_position_};
+}
+
+std::string FlyToObjectManeuverServer::transitFollowingErrorAction() const {
+    return "the object session fails; its bounded command stop ends the maneuver in a failure hold "
+        "at the stop's rest";
+}
+
+void FlyToObjectManeuverServer::onTransitFollowingErrorTrip(const std::string & reason) {
+    // The object session's bounded command stop and failure hold end the
+    // action (hasFailed), as for any other object approach failure.
+    if (const auto session = object_tracking_session_) {
+        session->Fail(reason);
+        return;
+    }
+    ManeuverServer::onTransitFollowingErrorTrip(reason);
 }
 
 Reference FlyToObjectManeuverServer::computeReference(const State & state) {

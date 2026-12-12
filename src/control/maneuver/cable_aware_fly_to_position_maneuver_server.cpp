@@ -69,6 +69,8 @@ CableAwareFlyToPositionManeuverServer::CableAwareFlyToPositionManeuverServer(
         powerline_overview_client_cb_group_
     );
 
+    EnableTransitFollowingErrorGuard(configuration_);
+
     createServer<iii_drone_interfaces::action::CableAwareFlyToPosition>();
 }
 
@@ -229,6 +231,17 @@ bool CableAwareFlyToPositionManeuverServer::rebaseExecution(
     return true;
 }
 
+std::optional<ManeuverServer::TransitFollowingErrorPhase>
+CableAwareFlyToPositionManeuverServer::transitFollowingErrorPhase() const {
+    {
+        std::lock_guard<std::mutex> lock(terminal_hold_mutex_);
+        if (terminal_hold_) return std::nullopt;
+    }
+    // The planning hold (before the A* path arrives) is not a transit.
+    if (has_failed_ || first_iteration_ || waiting_for_initial_plan_) return std::nullopt;
+    return TransitFollowingErrorPhase{"cable-aware path", target_reference_.Load().position()};
+}
+
 Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & state) {
     try {
         {
@@ -308,7 +321,10 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
             std::isfinite(ref.yaw_rate()) && std::abs(ref.yaw_rate()) <= 1.0e-5 &&
             std::isfinite(ref.yaw_acceleration()) &&
             std::abs(ref.yaw_acceleration()) <= 1.0e-5;
-        if (terminal_reference && execution_powerline_) {
+        // A vehicle still farther than the transit following-error limit
+        // from the endpoint keeps the nominal endpoint (the guard watches).
+        if (terminal_reference && execution_powerline_ &&
+            !transitFollowingErrorDefersTerminalStart(state, ref)) {
             const auto powerline = *execution_powerline_;
             auto clearance = [this, powerline](const point_t & point) {
                 double minimum = std::numeric_limits<double>::infinity();

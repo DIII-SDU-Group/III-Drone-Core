@@ -1838,6 +1838,37 @@ TEST(ManeuverReferenceClientTransaction, FirstReferenceFailureCannotHoverSuccess
     expectFailedReadCannotHoverSuccessor(true);
 }
 
+TEST(ManeuverReferenceClientTransaction, FailedTransitStopHoldsTheMeasuredPositionNotTheReference) {
+    // The transit following-error guard fails a maneuver whose vehicle is held
+    // behind a reference that runs on (soak-2 S006). The client's stop on the
+    // failed result hovers where the vehicle is, not on the moving reference.
+    RclcppContext context;
+    ClientFixture fixture("reference_transit_following_error_hold");
+    ASSERT_TRUE(fixture.client.BeginManeuverGoalHandoff(kRequestA));
+    ASSERT_TRUE(fixture.client.ConfirmManeuverGoalHandoff(kRequestA));
+    fixture.client.receiveReferenceStream(
+        stream(fixture.node, "fly_to_position:g1", 100, finiteReference(0.0, 0.45), kRequestA));
+    fixture.client.GetReference(0.02, [] {});
+    ASSERT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::MANEUVER);
+
+    // The vehicle is held 2.6 m behind (NED north -2.6 m is world x -2.6 m).
+    px4_msgs::msg::VehicleOdometry odometry;
+    odometry.pose_frame = iii_drone::adapters::px4::POSE_FRAME_LOCAL_NED;
+    odometry.velocity_frame = iii_drone::adapters::px4::VELOCITY_FRAME_LOCAL_NED;
+    odometry.q[0] = 1.0F;
+    odometry.position[0] = -2.6F;
+    odometry.position[2] = -2.0F;
+    fixture.history->Store(VehicleOdometryAdapter(odometry));
+
+    EXPECT_TRUE(fixture.client.CancelManeuverGoalHandoff(kRequestA));
+    EXPECT_EQ(fixture.client.reference_mode_.Load(), ManeuverReferenceClient::HOVER);
+    const Reference held = fixture.client.GetReference(0.02, [] {});
+    EXPECT_NEAR(held.position().x(), -2.6, 1e-5);
+    EXPECT_NEAR(held.position().y(), 0.0, 1e-5);
+    EXPECT_NEAR(held.position().z(), 2.0, 1e-5);
+    EXPECT_FALSE(held.velocity().allFinite() && held.velocity().norm() > 1e-6);
+}
+
 TEST(ManeuverReferenceClientTransaction, FailedReadWithoutSuccessorStillHovers) {
     RclcppContext context;
     ClientFixture fixture("reference_failed_start_without_successor", 1);

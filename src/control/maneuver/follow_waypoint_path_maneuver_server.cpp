@@ -93,6 +93,8 @@ FollowWaypointPathManeuverServer::FollowWaypointPathManeuverServer(
     configuration_(configuration),
     runtime_profile_(ProcessRuntimeProfile()),
     stored_powerline_overview_(std::make_shared<StoredPowerlineOverviewReader>(node)) {
+    EnableTransitFollowingErrorGuard(configuration_);
+
     createServer<FollowWaypointPath>();
 }
 
@@ -377,6 +379,17 @@ bool FollowWaypointPathManeuverServer::rebaseExecution(
     }
 }
 
+std::optional<ManeuverServer::TransitFollowingErrorPhase>
+FollowWaypointPathManeuverServer::transitFollowingErrorPhase() const {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    if (has_failed_ || terminal_hold_ || plan_.prefix.empty()) return std::nullopt;
+    std::optional<iii_drone::types::point_t> target;
+    if (!active_repeat_ && !plan_.prefix.references.empty()) {
+        target = plan_.prefix.references.back().position();
+    }
+    return TransitFollowingErrorPhase{"waypoint path", target};
+}
+
 Reference FollowWaypointPathManeuverServer::computeReference(const State & state) {
     std::lock_guard<std::mutex> lock(plan_mutex_);
     if (has_failed_ || plan_.prefix.empty()) {
@@ -394,7 +407,10 @@ Reference FollowWaypointPathManeuverServer::computeReference(const State & state
             nominal.acceleration().norm() <= 1.0e-5 &&
             std::isfinite(nominal.yaw_rate()) && std::abs(nominal.yaw_rate()) <= 1.0e-5 &&
             std::isfinite(nominal.yaw_acceleration()) &&
-            std::abs(nominal.yaw_acceleration()) <= 1.0e-5) {
+            std::abs(nominal.yaw_acceleration()) <= 1.0e-5 &&
+            // A vehicle still farther than the transit following-error limit
+            // from the endpoint keeps the nominal endpoint (the guard watches).
+            !transitFollowingErrorDefersTerminalStart(state, nominal)) {
             try {
                 terminal_hold_ = createTerminalHold(
                     nominal, current_maneuver().Load().requestIdentity(), false);

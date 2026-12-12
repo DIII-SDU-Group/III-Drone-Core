@@ -77,6 +77,7 @@ private:
     bool controlledCancellationFailure() const override;
     bool rebaseExecution(const State & stopped_state, std::string & reason) override;
     Reference computeReference(const State & state) override;
+    std::optional<TransitFollowingErrorPhase> transitFollowingErrorPhase() const override;
     bool hasSucceeded(Maneuver & maneuver) override;
     bool hasFailed(Maneuver & maneuver) override;
     std::shared_ptr<void> getFeedback(Maneuver & maneuver) override;

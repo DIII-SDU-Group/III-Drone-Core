@@ -44,6 +44,8 @@ HoverByObjectManeuverServer::HoverByObjectManeuverServer(
         throw std::invalid_argument("HoverByObjectManeuverServer requires a configuration");
     }
 
+    EnableTransitFollowingErrorGuard(configuration_);
+
     createServer<HoverByObject>();
 
 }
@@ -657,6 +659,37 @@ bool HoverByObjectManeuverServer::controlledCancellationFailure() const {
         tracking = object_tracking_session_;
     }
     return tracking && tracking->cancellationProofFailed();
+}
+
+std::optional<ManeuverServer::TransitFollowingErrorPhase>
+HoverByObjectManeuverServer::transitFollowingErrorPhase() const {
+    std::lock_guard<std::mutex> lock(object_tracking_mutex_);
+    if (object_failure_hold_) return std::nullopt;
+    if (object_tracking_session_ &&
+        (object_tracking_session_->failed() || object_tracking_session_->transitionStopping())) {
+        return std::nullopt;
+    }
+    return TransitFollowingErrorPhase{"object hover", std::nullopt};
+}
+
+std::string HoverByObjectManeuverServer::transitFollowingErrorAction() const {
+    return "the object session fails; its bounded command stop ends the maneuver in a failure hold "
+        "at the stop's rest";
+}
+
+void HoverByObjectManeuverServer::onTransitFollowingErrorTrip(const std::string & reason) {
+    std::shared_ptr<ObjectTrackingSession> tracking;
+    {
+        std::lock_guard<std::mutex> lock(object_tracking_mutex_);
+        tracking = object_tracking_session_;
+    }
+    // The object session's bounded command stop and failure hold end the
+    // action (hasFailed), as for any other object hover failure.
+    if (tracking) {
+        tracking->Fail(reason);
+        return;
+    }
+    ManeuverServer::onTransitFollowingErrorTrip(reason);
 }
 
 iii_drone::control::Reference HoverByObjectManeuverServer::computeReference(const iii_drone::control::State & state) {
