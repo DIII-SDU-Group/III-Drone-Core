@@ -348,7 +348,7 @@ TEST(ManeuverReferenceSafetyGuard, ARejectionNamesTheProducersGapBetweenTheTwoRe
     const rclcpp::Time produced(1797031953, 100000000, RCL_ROS_TIME);
     // The cable push: vertical acceleration only (CableLanding's push reference).
     const auto push = [](double acceleration, const rclcpp::Time & stamp) {
-        return Reference({NAN, NAN, NAN}, NAN, {0.0, 0.0, NAN}, 0.0, {NAN, NAN, acceleration}, NAN, stamp);
+        return Reference({NAN, NAN, NAN}, NAN, {0.0, 0.0, NAN}, 0.0, {NAN, NAN, static_cast<float>(acceleration)}, NAN, stamp);
     };
     const auto pushing = push(2.947, produced);
     const auto later = push(1.955, produced + rclcpp::Duration::from_seconds(0.248));
