@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -3431,7 +3432,9 @@ struct AcceptedPositionGoal {
         goal.frame_id = "world";
         goal.target_position.x = 1.0;
         goal.target_position.z = 1.5;
-        const auto future = client->async_send_goal(goal);
+        handle.reset();
+        client_handle.reset();
+        auto future = client->async_send_goal(goal);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline &&
                (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready ||
@@ -3439,7 +3442,39 @@ struct AcceptedPositionGoal {
             executor.spin_some();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
+        if (future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+            client_handle = future.get();
+        }
         return handle;
+    }
+
+    // The client cancels its goal (a behavior-tree halt); true once the
+    // server accepted it: the goal handle is CANCELING, or a worker polling
+    // it has already ended it.
+    bool cancel() {
+        if (!client_handle || !handle) return false;
+        (void)client->async_cancel_goal(client_handle);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline &&
+               !handle->is_canceling() && handle->is_active()) {
+            executor.spin_some();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return handle->is_canceling() || !handle->is_active();
+    }
+
+    // The result code the client receives for the last accepted goal.
+    std::optional<rclcpp_action::ResultCode> resultCode() {
+        if (!client_handle) return std::nullopt;
+        auto future = client->async_get_result(client_handle);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline &&
+               future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            executor.spin_some();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return std::nullopt;
+        return future.get().code;
     }
 
     rclcpp::Node::SharedPtr server_node;
@@ -3448,6 +3483,7 @@ struct AcceptedPositionGoal {
     rclcpp_action::Client<Action>::SharedPtr client;
     rclcpp::executors::SingleThreadedExecutor executor;
     std::shared_ptr<GoalHandle> handle;
+    rclcpp_action::ClientGoalHandle<Action>::SharedPtr client_handle;
 };
 
 // Keep the real FlyToPosition success hook and action worker, while making the
@@ -9379,6 +9415,11 @@ TEST(ManeuverServerLockRace, AQueuedGoalClearedWhileWaitingForTheTokenFreesItsSe
     next_worker.thread.join();
     EXPECT_TRUE(next_finished);
     EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_ERROR, "Could not acquire lock"), 0U);
+    // Both ends are consumer releases: expected, one INFO line each, no WARN.
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "consumer released (Mission Exit) while request " + std::string(kRequestA) +
+        " waited for the scheduler to start it; aborting it"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
 }
 
 // The same server's outgoing execution still holds its lock (it has
@@ -9422,6 +9463,7 @@ TEST(ManeuverServerLockRace, ANewGoalWaitsForTheServersOutgoingExecution) {
 // release) ends without touching the outgoing execution's maneuver.
 TEST(ManeuverServerLockRace, AGoalThatEndsWhileWaitingLeavesTheOutgoingExecutionAlone) {
     RclcppContext context;
+    ScopedLogCapture logs;
     ServerLockRaceFixture race("ending_goal_while_waiting");
     AcceptedPositionGoal goal("ending_goal_while_waiting_goal");
 
@@ -9445,6 +9487,233 @@ TEST(ManeuverServerLockRace, AGoalThatEndsWhileWaitingLeavesTheOutgoingExecution
     EXPECT_FALSE(next->is_active());
     EXPECT_TRUE(race.ftp->current_maneuver_.Load() == outgoing_maneuver)
         << "the outgoing execution's maneuver is not reset by the ended goal";
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "consumer released (Mission Exit) while request " + std::string(kRequestB) +
+        " waited for the server's previous execution to end; aborting it"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
+}
+
+namespace {
+
+// The scheduler's view of a request after a pre-execution end.
+iii_drone::control::maneuver::Maneuver schedulerCurrent(ServerLockRaceFixture & race) {
+    return race.fixture.scheduler.current_maneuver_.Load();
+}
+
+// The server is free for its next goal: its lock is not held by an ended
+// worker and no token request of an ended goal is left behind.
+void expectServerFree(ServerLockRaceFixture & race) {
+    std::unique_lock<std::mutex> probe(race.ftp->mutex_, std::try_to_lock);
+    EXPECT_TRUE(probe.owns_lock()) << "an ended goal's worker must not keep the server's lock";
+    EXPECT_FALSE(race.fixture.scheduler.reference_callback_token_.has_requested_token(
+        race.ftp->action_name()));
+}
+
+// The next goal of the same server reaches its token and executes; a
+// consumer release then ends it.
+void expectNextGoalExecutes(ServerLockRaceFixture & race, AcceptedPositionGoal & goal) {
+    const auto next = goal.accept(kRequestC);
+    ASSERT_TRUE(next);
+    race.makeCurrent(next, kRequestC);
+    Worker worker(*race.ftp, next);
+    ASSERT_TRUE(race.waitForTokenRequest(std::chrono::seconds(2)))
+        << "the next goal reaches the token";
+    race.fixture.scheduler.reference_callback_token_.Give(race.ftp->action_name());
+    EXPECT_FALSE(worker.finishedWithin(std::chrono::milliseconds(50)));
+    EXPECT_TRUE(next->is_active());
+    EXPECT_TRUE(next->is_executing());
+    const auto end = releaseConsumer(race.fixture.scheduler, scopeOf(kRequestC));
+    EXPECT_TRUE(end->accepted);
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    if (!finished) race.ftp->running_.Store(false);
+    worker.thread.join();
+    EXPECT_TRUE(finished);
+}
+
+}  // namespace
+
+// SIM soak S004 (soak-1, cycle 39, flight 2026-12-12_04-31-51Z): Inspection
+// Demo's waypoint path was accepted while the scheduler quiesced the yaw
+// alignment's terminal hold before starting it. 0.45 s later a battery-low
+// recharge decision halted the tree, whose action node canceled the goal. Its
+// worker, still waiting for the start, ended it canceled: correct, but logged
+// as two WARN lines ("aborting goal", "Finalizing goal as canceled"). Forced
+// here step by step: the cancel ends the goal CANCELED for its client, marks
+// the scheduler's current request terminated, frees the server and the next
+// goal executes; one INFO line names the cause, nothing WARNs.
+TEST(ManeuverServerPreExecutionCancel, AClientCancelWhileTheGoalWaitsForItsStartEndsItCanceledAtInfo) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    ServerLockRaceFixture race("pre_execution_cancel_waiting");
+    AcceptedPositionGoal goal("pre_execution_cancel_waiting_goal");
+
+    const auto path = goal.accept(kRequestB);
+    ASSERT_TRUE(path);
+    // Current but not started: the scheduler prepares its start.
+    race.fixture.scheduler.current_maneuver_ =
+        iii_drone::control::maneuver::Maneuver::FromGoalHandle<AcceptedPositionGoal::Action>(path);
+    Worker worker(*race.ftp, path);
+    EXPECT_FALSE(worker.finishedWithin(std::chrono::milliseconds(100))) << "it waits for its start";
+    EXPECT_FALSE(path->is_executing());
+
+    ASSERT_TRUE(goal.cancel());  // the behavior tree halts the action node
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    EXPECT_TRUE(finished);
+    if (!finished) race.ftp->running_.Store(false);
+    worker.thread.join();
+
+    EXPECT_FALSE(path->is_active());
+    const auto code = goal.resultCode();
+    ASSERT_TRUE(code.has_value());
+    EXPECT_EQ(*code, rclcpp_action::ResultCode::CANCELED);
+    const auto current = schedulerCurrent(race);
+    EXPECT_EQ(current.requestIdentity(), kRequestB);
+    EXPECT_TRUE(current.terminated());
+    EXPECT_FALSE(current.success());
+    EXPECT_FALSE(current.started()) << "a cancel is not authority to mark the request started";
+    expectServerFree(race);
+    EXPECT_EQ(race.ftp->current_maneuver_.Load().maneuver_type(),
+        iii_drone::control::maneuver::MANEUVER_TYPE_NONE);
+
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "request " + std::string(kRequestB) +
+        " was canceled by its client before it started; ending it canceled"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
+
+    expectNextGoalExecutes(race, goal);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
+}
+
+// The order of S004's log: the cancel arrived, then the scheduler started the
+// request from the retained hold (Maneuver::Start does not execute a canceling
+// goal), then the worker saw it. The goal ends canceled and the scheduler's
+// started request is terminated for its hold hand-over.
+TEST(ManeuverServerPreExecutionCancel, ACancelBeforeTheSchedulerStartsTheGoalEndsItCanceledAtInfo) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    ServerLockRaceFixture race("pre_execution_cancel_then_start");
+    AcceptedPositionGoal goal("pre_execution_cancel_then_start_goal");
+
+    const auto path = goal.accept(kRequestB);
+    ASSERT_TRUE(path);
+    race.fixture.scheduler.current_maneuver_ =
+        iii_drone::control::maneuver::Maneuver::FromGoalHandle<AcceptedPositionGoal::Action>(path);
+    ASSERT_TRUE(goal.cancel());
+    race.fixture.scheduler.current_maneuver_->Start();
+    EXPECT_FALSE(path->is_executing()) << "Start does not execute a canceling goal";
+
+    Worker worker(*race.ftp, path);
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    EXPECT_TRUE(finished);
+    if (!finished) race.ftp->running_.Store(false);
+    worker.thread.join();
+
+    EXPECT_FALSE(path->is_active());
+    const auto code = goal.resultCode();
+    ASSERT_TRUE(code.has_value());
+    EXPECT_EQ(*code, rclcpp_action::ResultCode::CANCELED);
+    const auto current = schedulerCurrent(race);
+    EXPECT_EQ(current.requestIdentity(), kRequestB);
+    EXPECT_TRUE(current.started());
+    EXPECT_TRUE(current.terminated());
+    EXPECT_FALSE(current.success());
+    expectServerFree(race);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "was canceled by its client before it started; ending it canceled"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
+
+    expectNextGoalExecutes(race, goal);
+}
+
+// A canceled goal the scheduler already dropped (a queue clear raced the
+// halt) is still the client's cancel: CANCELED, one INFO line, no
+// "removed from the scheduler" WARN.
+TEST(ManeuverServerPreExecutionCancel, ACanceledGoalTheSchedulerDroppedIsStillTheClientsCancel) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    ServerLockRaceFixture race("pre_execution_cancel_dropped");
+    AcceptedPositionGoal goal("pre_execution_cancel_dropped_goal");
+
+    const auto path = goal.accept(kRequestB);
+    ASSERT_TRUE(path);
+    ASSERT_TRUE(goal.cancel());  // neither queued nor current
+    Worker worker(*race.ftp, path);
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    EXPECT_TRUE(finished);
+    if (!finished) race.ftp->running_.Store(false);
+    worker.thread.join();
+
+    const auto code = goal.resultCode();
+    ASSERT_TRUE(code.has_value());
+    EXPECT_EQ(*code, rclcpp_action::ResultCode::CANCELED);
+    expectServerFree(race);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "was canceled by its client before it started; ending it canceled"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
+}
+
+// A goal the scheduler dropped without a cancel or a consumer release is not
+// an expected end: one WARN line names it (the ROS transition is DEBUG), and
+// the client receives ABORTED.
+TEST(ManeuverServerPreExecutionCancel, AGoalTheSchedulerDroppedWithoutACauseEndsAbortedWithOneWarn) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    ServerLockRaceFixture race("pre_execution_dropped");
+    AcceptedPositionGoal goal("pre_execution_dropped_goal");
+
+    const auto path = goal.accept(kRequestB);
+    ASSERT_TRUE(path);
+    Worker worker(*race.ftp, path);
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    EXPECT_TRUE(finished);
+    if (!finished) race.ftp->running_.Store(false);
+    worker.thread.join();
+
+    const auto code = goal.resultCode();
+    ASSERT_TRUE(code.has_value());
+    EXPECT_EQ(*code, rclcpp_action::ResultCode::ABORTED);
+    expectServerFree(race);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN,
+        "request " + std::string(kRequestB) + " was removed from the scheduler before it started; aborting it"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 1U);
+}
+
+// A goal canceled after the scheduler executed it, while its worker waits for
+// the server's outgoing execution, keeps waiting (the scheduler still runs
+// it). A consumer release then ends it while it waits for its token: the
+// client receives CANCELED, one INFO line names the release, and neither the
+// server's lock nor a token request is left behind.
+TEST(ManeuverServerPreExecutionCancel, ACanceledGoalWaitingForItsServerEndsCleanlyOnARelease) {
+    RclcppContext context;
+    ScopedLogCapture logs;
+    ServerLockRaceFixture race("pre_execution_cancel_outgoing");
+    AcceptedPositionGoal goal("pre_execution_cancel_outgoing_goal");
+
+    std::unique_lock<std::mutex> outgoing(race.ftp->mutex_);
+    const auto path = goal.accept(kRequestB);
+    ASSERT_TRUE(path);
+    race.makeCurrent(path, kRequestB);
+    Worker worker(*race.ftp, path);
+    EXPECT_FALSE(worker.finishedWithin(std::chrono::milliseconds(100)));
+    ASSERT_TRUE(goal.cancel());
+    EXPECT_FALSE(worker.finishedWithin(std::chrono::milliseconds(100)))
+        << "the scheduler still runs it: it waits for the outgoing execution";
+    outgoing.unlock();
+    ASSERT_TRUE(race.waitForTokenRequest(std::chrono::seconds(2)));
+    const auto end = releaseConsumer(race.fixture.scheduler, scopeOf(kRequestB));
+    EXPECT_TRUE(end->accepted);
+    const bool finished = worker.finishedWithin(std::chrono::seconds(2));
+    if (!finished) race.fixture.scheduler.reference_callback_token_.DenyAll();
+    worker.thread.join();
+    EXPECT_TRUE(finished);
+    const auto code = goal.resultCode();
+    ASSERT_TRUE(code.has_value());
+    EXPECT_EQ(*code, rclcpp_action::ResultCode::CANCELED);
+    expectServerFree(race);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
+        "consumer released (Mission Exit) while request " + std::string(kRequestB) +
+        " waited for the scheduler to start it; canceling it"), 1U);
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
 }
 
 TEST(ManeuverReferenceClientTransaction, MissionExitNotOffboardIsInfoOnlyUnderOperatorNativeControl) {

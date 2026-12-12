@@ -47,13 +47,17 @@ bool finalizeGoalSafely(
 ) {
     auto result = std::make_shared<typename ActionT::Result>();
 
+    // The caller logs the decision and its cause once (logging conventions:
+    // one decision, one line); the ROS transition itself is DEBUG. Only a
+    // transition the caller did not ask for, or one ROS refuses, is logged
+    // above DEBUG here.
     try {
         const bool was_executing = goal_handle->is_executing();
         const bool was_canceling = goal_handle->is_canceling();
 
         if (!was_executing && !was_canceling) {
             // Deferred action goals must be executing before ROS accepts a terminal transition.
-            RCLCPP_WARN(
+            RCLCPP_DEBUG(
                 node->get_logger(),
                 "ManeuverServer::finalizeGoalSafely(): %s: Goal was accepted but not executing during %s; executing before terminal transition",
                 action_name.c_str(),
@@ -66,25 +70,37 @@ bool finalizeGoalSafely(
         // rejects EXECUTING -> CANCELED, so a requested cancel of an
         // executing goal ends it aborted.
         if (goal_handle->is_canceling()) {
-            RCLCPP_WARN(
+            RCLCPP_DEBUG(
                 node->get_logger(),
-                "ManeuverServer::finalizeGoalSafely(): %s: Finalizing goal as canceled during %s (was_executing=%s, was_canceling=%s)",
-                action_name.c_str(),
-                context,
-                was_executing ? "true" : "false",
-                was_canceling ? "true" : "false"
-            );
-            goal_handle->canceled(result);
-        } else {
-            RCLCPP_WARN(
-                node->get_logger(),
-                "ManeuverServer::finalizeGoalSafely(): %s: Finalizing goal as aborted during %s (requested %s, was_executing=%s, was_canceling=%s)",
+                "ManeuverServer::finalizeGoalSafely(): %s: Finalizing goal as canceled during %s (requested %s, was_executing=%s, was_canceling=%s)",
                 action_name.c_str(),
                 context,
                 terminal_state == GoalTerminalState::Cancel ? "cancel" : "abort",
                 was_executing ? "true" : "false",
                 was_canceling ? "true" : "false"
             );
+            goal_handle->canceled(result);
+        } else {
+            if (terminal_state == GoalTerminalState::Cancel) {
+                // The caller saw a client cancel that the goal handle no
+                // longer reports: the client receives ABORTED, not CANCELED.
+                RCLCPP_WARN(
+                    node->get_logger(),
+                    "ManeuverServer::finalizeGoalSafely(): %s: a cancel was requested during %s but the goal is not "
+                    "canceling (was_executing=%s); ending it aborted",
+                    action_name.c_str(),
+                    context,
+                    was_executing ? "true" : "false"
+                );
+            } else {
+                RCLCPP_DEBUG(
+                    node->get_logger(),
+                    "ManeuverServer::finalizeGoalSafely(): %s: Finalizing goal as aborted during %s (was_executing=%s)",
+                    action_name.c_str(),
+                    context,
+                    was_executing ? "true" : "false"
+                );
+            }
             goal_handle->abort(result);
         }
 
@@ -874,23 +890,31 @@ void ManeuverServer::asyncExecute(
             if (maneuver.canceling()) cancel_maneuver(); else abort_maneuver();
             return;
         }
-        if (!verify_maneuver_in_queue_(maneuver)) {
-            RCLCPP_WARN(
-                node_->get_logger(), 
-                "ManeuverServer::asyncExecute(): %s: Goal was removed from queue, aborting goal and cancelling maneuver with the scheduler", 
-                action_name_.c_str()
-            );
-            abort_maneuver();
-            return;
-        }
-
+        // The client's cancel decides before the queue check: a cancel whose
+        // goal the scheduler already dropped is still the client's cancel.
         if (maneuver.canceling()) {
-            RCLCPP_WARN(
-                node_->get_logger(), 
-                "ManeuverServer::asyncExecute(): %s: Goal is canceling, aborting goal and cancelling maneuver with the scheduler",
-                action_name_.c_str()
+            // An expected end: the client (a behavior-tree halt on a recharge
+            // decision or a mode change, a newer goal) canceled a goal that is
+            // still queued or waiting for its start (SIM soak S004: a
+            // battery-low recharge halted Inspection Demo's waypoint path while
+            // the scheduler quiesced the yaw alignment's terminal hold).
+            RCLCPP_INFO(
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: request %s was canceled by its client before it started; "
+                "ending it canceled",
+                action_name_.c_str(), maneuver.requestIdentity().c_str()
             );
             cancel_maneuver();
+            return;
+        }
+        if (!verify_maneuver_in_queue_(maneuver)) {
+            RCLCPP_WARN(
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: request %s was removed from the scheduler before it started; "
+                "aborting it",
+                action_name_.c_str(), maneuver.requestIdentity().c_str()
+            );
+            abort_maneuver();
             return;
         }
     }
@@ -909,8 +933,35 @@ void ManeuverServer::asyncExecute(
         return running_.Load() && !consumerReleased(maneuver.requestIdentity()) &&
             verify_maneuver_in_queue_ && verify_maneuver_in_queue_(maneuver);
     };
-    const auto end_unwanted = [&]() {
-        if (maneuver.canceling() || goal_handle->is_canceling()) cancel_maneuver(); else abort_maneuver();
+    // Ends a goal that is no longer wanted while it waits for its server or
+    // its token, with one line naming the cause. A consumer release (Mission
+    // Exit, new run, mode deactivated) is an expected end: INFO. A stopped
+    // server or a goal the scheduler dropped is not: WARN.
+    const auto end_unwanted = [&](const char * waiting_for) {
+        const bool canceling = maneuver.canceling() || goal_handle->is_canceling();
+        const char * outcome = canceling ? "canceling" : "aborting";
+        if (!running_.Load()) {
+            RCLCPP_WARN(
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: server stopped while request %s waited for %s; %s it",
+                action_name_.c_str(), maneuver.requestIdentity().c_str(), waiting_for, outcome
+            );
+        } else if (consumerReleased(maneuver.requestIdentity())) {
+            RCLCPP_INFO(
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: consumer released (%s) while request %s waited for %s; %s it",
+                action_name_.c_str(), releasedConsumerKind(), maneuver.requestIdentity().c_str(),
+                waiting_for, outcome
+            );
+        } else {
+            RCLCPP_WARN(
+                node_->get_logger(),
+                "ManeuverServer::asyncExecute(): %s: request %s was removed from the scheduler while it waited "
+                "for %s; %s it",
+                action_name_.c_str(), maneuver.requestIdentity().c_str(), waiting_for, outcome
+            );
+        }
+        if (canceling) cancel_maneuver(); else abort_maneuver();
     };
 
     // The server executes one goal at a time. A goal accepted while the
@@ -918,17 +969,11 @@ void ManeuverServer::asyncExecute(
     // result but not yet returned, or it waits for a token its maneuver will
     // never get) waits for it instead of aborting (SIM 2026-12-11,
     // ftp-blend-loop-test: "Could not acquire lock" right after a new run).
-    lock.try_lock();
+    (void)lock.try_lock();
     bool waited_for_lock = false;
     while (!lock.owns_lock()) {
         if (!still_wanted()) {
-            RCLCPP_WARN(
-                node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: the goal ended while the server's previous execution was still "
-                "winding down; %s it",
-                action_name_.c_str(), maneuver.canceling() ? "canceling" : "aborting"
-            );
-            end_unwanted();
+            end_unwanted("the server's previous execution to end");
             return;
         }
         if (!waited_for_lock) {
@@ -940,7 +985,7 @@ void ManeuverServer::asyncExecute(
             );
         }
         rate.sleep();
-        lock.try_lock();
+        (void)lock.try_lock();
     }
 
     current_maneuver_ = maneuver;
@@ -956,13 +1001,7 @@ void ManeuverServer::asyncExecute(
     if (!reference_callback_token_->Acquire(
             still_wanted, std::chrono::milliseconds(wait_for_execute_poll_ms_))) {
         if (!still_wanted()) {
-            RCLCPP_WARN(
-                node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: the goal was removed from the scheduler before it started; "
-                "%s it",
-                action_name_.c_str(), maneuver.canceling() ? "canceling" : "aborting"
-            );
-            end_unwanted();
+            end_unwanted("the scheduler to start it");
             return;
         }
         RCLCPP_ERROR(
