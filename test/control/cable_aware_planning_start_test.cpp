@@ -82,6 +82,7 @@ Configuration::SharedPtr makeConfiguration(double planning_time_limit_s) {
         {"/control/trajectory_interpolator/interpolation_max_acceleration_m_s2", 0.5},
         {"/control/dt", 0.2},
         {"/control/maneuver_controller/minimum_target_altitude", 0.5},
+        {"/control/maneuver_controller/ground_estimate_max_rise_m", 1.0},
         {"/control/maneuver_controller/reached_position_euclidean_distance_threshold", 0.1},
         {"/control/maneuver_controller/reached_yaw_error_threshold", 0.1},
     };

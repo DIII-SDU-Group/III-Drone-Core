@@ -86,6 +86,7 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/maneuver_publish_period_ms", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/control/maneuver_controller/ground_estimate_window_size", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/control/maneuver_controller/ground_estimate_update_period_ms", rclcpp::ParameterType::PARAMETER_INTEGER},
+        {"/control/maneuver_controller/ground_estimate_max_rise_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/combined_drone_awareness_pub_period_ms", rclcpp::ParameterType::PARAMETER_INTEGER},
         {"/control/maneuver_controller/maneuver_start_timeout_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/maneuver_completion_token_acquisition_timeout_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -284,6 +285,9 @@ Configuration::SharedPtr makeConfiguration(
             }
             if (name == "/control/maneuver_controller/minimum_target_altitude") {
                 return rclcpp::Parameter(name, 0.0);
+            }
+            if (name == "/control/maneuver_controller/ground_estimate_max_rise_m") {
+                return rclcpp::Parameter(name, 1.0);
             }
             if (name == "/control/maneuver_controller/reached_position_euclidean_distance_threshold") {
                 return rclcpp::Parameter(name, object_arrival_threshold_m);

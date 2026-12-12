@@ -1016,9 +1016,10 @@ Reference FlyToObjectManeuverServer::enforceMinimumTargetAltitude(
 
     RCLCPP_WARN(
         node()->get_logger(),
-        "FlyToObjectManeuverServer::enforceMinimumTargetAltitude(): Clamping fly-to-object target z from %.3f to %.3f",
+        "FlyToObjectManeuverServer::enforceMinimumTargetAltitude(): Clamping fly-to-object target z from %.3f to %.3f (minimum_target_altitude above the %s)",
         position(2),
-        minimum_z
+        minimum_z,
+        awareness_handler()->GroundEstimateDescription().c_str()
     );
     position(2) = minimum_z;
 
@@ -1192,10 +1193,11 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
 
     if (!target_position_valid) {
         iii_drone::control::maneuver::NoteGoalRejectionReason(
-            "the target is below the minimum altitude after the clamp: target z %.3f m, ground %.3f m, minimum %.3f m",
+            "the target is below the minimum altitude after the clamp: target z %.3f m, ground %.3f m, minimum %.3f m; %s",
             target_position_in_world_frame[2],
             cda_handler->ground_altitude_estimate(),
-            configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double()
+            configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double(),
+            cda_handler->GroundEstimateDescription().c_str()
         );
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: target below the minimum altitude");
         return false;

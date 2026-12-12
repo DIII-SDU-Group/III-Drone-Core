@@ -971,19 +971,26 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
         return true;
     }
 
-    bool target_position_valid = target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate() >= configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double();
+    // The ground estimate is where the vehicle last rested on the ground
+    // (GroundAltitudeEstimator): Core has no terrain under the target.
+    const double ground = cda_handler->ground_altitude_estimate();
+    const double minimum = configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double();
+    const double target_height = target_position_in_world_frame[2] - ground;
+    bool target_position_valid = target_height >= minimum;
     if (!target_position_valid) {
+        const std::string ground_source = cda_handler->GroundEstimateDescription();
         RCLCPP_WARN(
             node()->get_logger(),
-            "FlyToPositionManeuverServer::validateManeuverParameters(): Target altitude %.3f m above ground estimate %.3f m is below minimum %.3f m",
-            target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate(),
-            cda_handler->ground_altitude_estimate(),
-            configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double()
+            "FlyToPositionManeuverServer::validateManeuverParameters(): Target altitude %.3f m above ground estimate %.3f m is below minimum %.3f m (target z %.3f m); %s",
+            target_height,
+            ground,
+            minimum,
+            target_position_in_world_frame[2],
+            ground_source.c_str()
         );
         iii_drone::control::maneuver::NoteGoalRejectionReason(
-            "the target is %.2f m above the ground, below the minimum of %.2f m",
-            target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate(),
-            configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double());
+            "the target z %.2f m is %.2f m above the ground estimate %.2f m, below the minimum of %.2f m; %s",
+            target_position_in_world_frame[2], target_height, ground, minimum, ground_source.c_str());
     }
 
     return target_position_valid;

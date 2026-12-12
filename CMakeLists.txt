@@ -104,6 +104,7 @@ set(III_DRONE_LIBRARY_HEADERS
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/cable_clearance.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/cable_aware_trajectory_planner.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/straight_path_cable_guard.hpp"
+  "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/ground_altitude_estimator.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/trajectory_generator_client.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/trajectory_interpolator.hpp"
   "${PROJECT_SOURCE_DIR}/include/iii_drone_core/control/waypoint_path_planner.hpp"
@@ -182,6 +183,7 @@ set(III_DRONE_LIBRARY_SOURCES
   "${PROJECT_SOURCE_DIR}/src/control/terminal_position_tracking_controller.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/cable_aware_trajectory_planner.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/straight_path_cable_guard.cpp"
+  "${PROJECT_SOURCE_DIR}/src/control/ground_altitude_estimator.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/trajectory_generator_client.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/trajectory_interpolator.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/waypoint_path_planner.cpp"
@@ -619,6 +621,9 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_straight_path_cable_guard_test
     test/control/straight_path_cable_guard_test.cpp
   )
+  iii_drone_core_add_isolated_gtest(iii_drone_core_ground_altitude_estimator_test
+    test/control/ground_altitude_estimator_test.cpp
+  )
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_transit_following_error_guard_test
     test/control/transit_following_error_guard_test.cpp
@@ -848,6 +853,11 @@ if (BUILD_TESTING)
     target_include_directories(iii_drone_core_transit_following_error_guard_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_transit_following_error_guard_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_transit_following_error_guard_test ${dependencies})
+  endif()
+  if(TARGET iii_drone_core_ground_altitude_estimator_test)
+    target_include_directories(iii_drone_core_ground_altitude_estimator_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_ground_altitude_estimator_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_ground_altitude_estimator_test ${dependencies})
   endif()
   if(TARGET iii_drone_core_straight_path_cable_guard_test)
     target_include_directories(iii_drone_core_straight_path_cable_guard_test PRIVATE ${III_DRONE_INCLUDE_DIRS})

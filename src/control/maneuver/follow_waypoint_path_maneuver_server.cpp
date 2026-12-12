@@ -659,10 +659,21 @@ bool FollowWaypointPathManeuverServer::validateManeuverParameters(
         const double minimum_altitude = configuration_->GetParameter(
             "/control/maneuver_controller/minimum_target_altitude"
         ).as_double();
+        // The ground estimate is where the vehicle last rested on the ground
+        // (GroundAltitudeEstimator): Core has no terrain under the waypoints.
         const double ground = awareness_handler()->ground_altitude_estimate();
-        for (const auto & waypoint : waypoints) {
+        for (std::size_t index = 0; index < waypoints.size(); ++index) {
+            const auto & waypoint = waypoints[index];
             if (waypoint.position.z() - ground < minimum_altitude) {
-                RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath waypoint is below minimum altitude");
+                const std::string ground_source = awareness_handler()->GroundEstimateDescription();
+                RCLCPP_WARN(node()->get_logger(),
+                    "FollowWaypointPath waypoint %zu (z %.3f m) is %.3f m above ground estimate %.3f m, below the minimum altitude %.3f m; %s",
+                    index, waypoint.position.z(), waypoint.position.z() - ground, ground, minimum_altitude,
+                    ground_source.c_str());
+                iii_drone::control::maneuver::NoteGoalRejectionReason(
+                    "waypoint %zu (z %.2f m) is %.2f m above the ground estimate %.2f m, below the minimum of %.2f m; %s",
+                    index, waypoint.position.z(), waypoint.position.z() - ground, ground, minimum_altitude,
+                    ground_source.c_str());
                 return false;
             }
         }

@@ -341,8 +341,14 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 std::lock_guard<std::mutex> lock(terminal_seed_mutex_);
                 seeded = terminal_seed_.has_value();
             }
-            char floor_text[48] = "the lower terminal";
-            if (altitude_floor) std::snprintf(floor_text, sizeof(floor_text), "z %.2f m", *altitude_floor);
+            // The floor names its ground: the record shows where the ground
+            // estimate came from and how old it is.
+            std::string floor_text = "the lower terminal";
+            if (altitude_floor) {
+                char text[64];
+                std::snprintf(text, sizeof(text), "z %.2f m = minimum_target_altitude above the ", *altitude_floor);
+                floor_text = text + awareness_handler()->GroundEstimateDescription();
+            }
             RCLCPP_INFO(  // log: once-per-goal (first iteration; again only after a rebase)
                 node()->get_logger(),
                 "CableAwareFlyToPositionManeuverServer::computeReference(): Launched initial cable-aware A* request %d for request %s; holding %s at [%.3f, %.3f, %.3f] (yaw %.3f) until the trajectory is available; the plan starts there (altitude floor %s, planning time limit %.1f s).",
@@ -350,7 +356,7 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 current_maneuver().Load().requestIdentity().c_str(),
                 seeded ? "the predecessor's terminal rest command" : "the measured position at rest",
                 anchor.position().x(), anchor.position().y(), anchor.position().z(), anchor.yaw(),
-                floor_text,
+                floor_text.c_str(),
                 planningTimeLimit()
             );
             return planningHoldReference();
@@ -630,16 +636,26 @@ bool CableAwareFlyToPositionManeuverServer::validateManeuverParameters(const fly
         );
         return true;
     }
-    bool target_position_valid = target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate()
-        >= configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double();
+    // The ground estimate is where the vehicle last rested on the ground
+    // (GroundAltitudeEstimator): Core has no terrain under the target.
+    const double ground = cda_handler->ground_altitude_estimate();
+    const double minimum = configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double();
+    const double target_height = target_position_in_world_frame[2] - ground;
+    bool target_position_valid = target_height >= minimum;
     if (!target_position_valid) {
+        const std::string ground_source = cda_handler->GroundEstimateDescription();
         RCLCPP_WARN(
             node()->get_logger(),
-            "CableAwareFlyToPositionManeuverServer::validateManeuverParameters(): Target altitude %.3f m above ground estimate %.3f m is below minimum %.3f m",
-            target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate(),
-            cda_handler->ground_altitude_estimate(),
-            configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double()
+            "CableAwareFlyToPositionManeuverServer::validateManeuverParameters(): Target altitude %.3f m above ground estimate %.3f m is below minimum %.3f m (target z %.3f m); %s",
+            target_height,
+            ground,
+            minimum,
+            target_position_in_world_frame[2],
+            ground_source.c_str()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(
+            "the target z %.2f m is %.2f m above the ground estimate %.2f m, below the minimum of %.2f m; %s",
+            target_position_in_world_frame[2], target_height, ground, minimum, ground_source.c_str());
     }
     return target_position_valid;
 }

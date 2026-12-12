@@ -68,6 +68,7 @@
 
 #include <iii_drone_core/utils/atomic.hpp>
 #include <iii_drone_core/utils/history.hpp>
+#include <iii_drone_core/control/ground_altitude_estimator.hpp>
 #include <iii_drone_core/utils/callback_lifetime.hpp>
 
 #include <iii_drone_core/adapters/px4/vehicle_status_adapter.hpp>
@@ -432,6 +433,12 @@ namespace control {
          * @return The ground altitude estimate.
          */
         double ground_altitude_estimate() const;
+
+        /**
+         * @brief The ground estimate with its source and age, for a refusal
+         * or a floor's log line (GroundAltitudeEstimator::Describe).
+         */
+        std::string GroundEstimateDescription() const;
 
         /**
          * @brief Returns the drone location, checks the drone location and returns the on_cable_id if the drone is on a cable.
@@ -1007,9 +1014,11 @@ namespace control {
         iii_drone::utils::Atomic<double>::SharedPtr ground_altitude_estimate_amsl_;
 
         /**
-         * @brief Ground altitudes history.
+         * @brief The ground altitude estimator (where the vehicle rests on
+         * the ground; see GroundAltitudeEstimator), guarded by its mutex.
          */
-        iii_drone::utils::History<double>::SharedPtr ground_altitudes_history_;
+        GroundAltitudeEstimator ground_estimator_;
+        mutable std::mutex ground_estimator_mutex_;
 
         /**
          * @brief Timer for updating the ground altitude estimate.
@@ -1023,26 +1032,18 @@ namespace control {
         std::chrono::steady_clock::time_point ground_tf_published_at_{};
 
         /**
-         * @brief Updates the ground altitude estimate based on given information.
-         * Will either start or stop the timer based on whether the drone is on the ground.
-         * If the drone is on the ground, and the timer is not running (has elapsed), will start the timer and update the ground altitude estimate.
-         * If the drone is on the ground, and the timer is running, will do nothing.
-         * If the drone is not on the ground, and the timer is running, will stop the timer.
-         * To be called after updates to vehicle odometry, vehicle status, or target cable.
-         * Will set the ground altitude estimate to the current altitude if the drone is on the ground, based on the following criteria:
-         * - The drone is unarmed; and
-         * - No target cable is registered.
-         * The ground altitude estimate is used to determine the drone location (on ground, in flight, on cable).
-         * Updates the ground altitude estimate by pushing the current altitude to the history and taking the mean of the history.
-         * 
-         * @param armed Whether the drone is armed.
-         * @param has_target_cable Whether the drone has a target cable.
-         * 
-         * @return void
+         * @brief Feeds the ground altitude estimator (GroundAltitudeEstimator)
+         * from the current awareness: every update while armed (the next
+         * rest follows a flight), one sample per
+         * ground_estimate_update_period_ms while disarmed. Logs the edges: a
+         * rest learned as ground (INFO), a rest held on the cable (INFO) or
+         * held elevated after a flight (WARN).
+         *
+         * @param adapter The awareness being updated (armed, cable target,
+         * gripper latch and location of the previous update).
          */
         void updateGroundAltitudeEstimate(
-            bool armed,
-            bool has_target_cable
+            const iii_drone::adapters::CombinedDroneAwarenessAdapter & adapter
         );
 
         /**

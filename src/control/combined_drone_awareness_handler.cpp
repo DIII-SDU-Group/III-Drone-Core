@@ -185,8 +185,10 @@ void CombinedDroneAwarenessHandler::Start() {
     );
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Start(): Creating ground altitude estimate");
-    int ground_estimate_window_size = configuration_->GetParameter("/control/maneuver_controller/ground_estimate_window_size").as_int();
-    ground_altitudes_history_ = std::make_shared<History<double>>(0, ground_estimate_window_size);
+    {
+        std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
+        ground_estimator_ = GroundAltitudeEstimator();
+    }
 
     ground_altitude_update_timer_ = node_->create_wall_timer(
         std::chrono::milliseconds(configuration_->GetParameter("/control/maneuver_controller/ground_estimate_update_period_ms").as_int()),
@@ -496,9 +498,10 @@ void CombinedDroneAwarenessHandler::Stop() {
     ground_altitude_update_timer_.reset();
     ground_altitude_update_timer_ = nullptr;
 
-    ground_altitudes_history_->clear();
-    ground_altitudes_history_.reset();
-    ground_altitudes_history_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
+        ground_estimator_ = GroundAltitudeEstimator();
+    }
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Stop(): Stopping Register Offboard Mode service");
     register_offboard_mode_srv_->clear_on_new_request_callback();
@@ -1464,6 +1467,11 @@ int CombinedDroneAwarenessHandler::on_cable_id() const {
     return (*combined_drone_awareness_adapter_)->on_cable_id();
 }
 
+std::string CombinedDroneAwarenessHandler::GroundEstimateDescription() const {
+    std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
+    return ground_estimator_.Describe(std::chrono::steady_clock::now());
+}
+
 double CombinedDroneAwarenessHandler::ground_altitude_estimate() const {
     return (*combined_drone_awareness_adapter_)->ground_altitude_estimate();
 }
@@ -1646,10 +1654,7 @@ void CombinedDroneAwarenessHandler::updateCombinedDroneAwarenessFromVehicleOdome
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::updateCombinedDroneAwarenessFromVehicleOdometry(): Updating combined drone awareness from vehicle odometry");
 
     // Update the ground altitude estimate
-    updateGroundAltitudeEstimate(
-        adapter.armed(),
-        adapter.has_target()
-    );
+    updateGroundAltitudeEstimate(adapter);
 
     adapter.ground_altitude_estimate() = ground_altitude_estimate_->Load();
     adapter.ground_altitude_estimate_amsl() = ground_altitude_estimate_amsl_->Load();
@@ -1755,22 +1760,37 @@ void CombinedDroneAwarenessHandler::updateCombinedDroneAwarenessFromTarget(Combi
 }
 
 void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
-    bool armed,
-    bool has_target_cable
+    const CombinedDroneAwarenessAdapter & adapter
 ) {
 
-    if (!has_found_initial_location_) {
-        return;
-    }
-
-    bool is_on_ground = !armed && !has_target_cable;
-
-    if (!is_on_ground) {
-        ground_altitude_update_timer_->cancel();
-        return;
-    }
-
     if (vehicle_odometry_adapter_history_->empty()) {
+        return;
+    }
+
+    GroundAltitudeObservation observation;
+    observation.now = std::chrono::steady_clock::now();
+    observation.position = (*vehicle_odometry_adapter_history_)[0].position();
+    observation.armed = adapter.armed();
+    observation.has_cable_target = adapter.has_target();
+    observation.gripper_latched = adapter.gripper_latched();
+    observation.on_cable = adapter.drone_location() == DRONE_LOCATION_ON_CABLE;
+
+    GroundAltitudeEstimator::Config config;
+    config.window_size = static_cast<std::size_t>(std::max<int64_t>(1,
+        configuration_->GetParameter("/control/maneuver_controller/ground_estimate_window_size").as_int()));
+    // Read at use: a change from the Configuration view applies to the next sample.
+    config.max_rise_m = configuration_->GetParameter("/control/maneuver_controller/ground_estimate_max_rise_m").as_double();
+
+    if (observation.armed) {
+        // Every armed update marks the flight, so the next rest is compared
+        // with the estimate however briefly the vehicle was armed.
+        ground_altitude_update_timer_->cancel();
+        std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
+        ground_estimator_.Observe(observation, config);
+        return;
+    }
+
+    if (!has_found_initial_location_) {
         return;
     }
 
@@ -1780,13 +1800,57 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(): Updating ground altitude estimate");
 
-    double ground_altitude = (*vehicle_odometry_adapter_history_)[0].position()[2];
+    GroundAltitudeOutcome outcome;
+    bool outcome_changed;
+    double ground_altitude_estimate;
+    std::string description;
+    {
+        std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
+        const double previous = ground_estimator_.estimate();
+        outcome = ground_estimator_.Observe(observation, config);
+        outcome_changed = ground_estimator_.outcome_changed();
+        ground_altitude_estimate = ground_estimator_.estimate();
+        if (outcome_changed) {
+            description = ground_estimator_.Describe(observation.now);
+            char prefix[160];
+            std::snprintf(prefix, sizeof(prefix), "was %.3f m; ", previous);
+            description = prefix + description;
+        }
+    }
 
-    ground_altitudes_history_->Store(ground_altitude);
+    ground_altitude_update_timer_->reset();
 
-    std::vector<double> ground_altitudes = ground_altitudes_history_->vector();
+    if (outcome_changed) {
+        const point_t & p = observation.position;
+        if (outcome == GroundAltitudeOutcome::Learned) {
+            RCLCPP_INFO(  // log: edge ground estimate outcome (once per rest)
+                node_->get_logger(),
+                "Ground estimate: learning from the rest at world (%.2f, %.2f, %.2f) m (disarmed, off the cable, "
+                "within %.2f m above the estimate or no flight since the last rest): %s",
+                p.x(), p.y(), p.z(), config.max_rise_m, description.c_str());
+        } else if (outcome == GroundAltitudeOutcome::HeldOnCable) {
+            RCLCPP_INFO(  // log: edge ground estimate outcome (once per rest)
+                node_->get_logger(),
+                "Ground estimate: not learning the rest at world (%.2f, %.2f, %.2f) m: on the cable (cable target %s, "
+                "gripper latched %s, on-cable location %s); %s",
+                p.x(), p.y(), p.z(),
+                observation.has_cable_target ? "set" : "none",
+                observation.gripper_latched ? "yes" : "no",
+                observation.on_cable ? "yes" : "no",
+                description.c_str());
+        } else if (outcome == GroundAltitudeOutcome::HeldElevated) {
+            RCLCPP_WARN(  // log: edge ground estimate outcome (once per rest)
+                node_->get_logger(),
+                "Ground estimate: not learning the rest at world (%.2f, %.2f, %.2f) m: %.2f m above the estimate after "
+                "a flight, more than ground_estimate_max_rise_m %.2f m (on a conductor, a pylon or a structure, not "
+                "on the ground); minimum-altitude checks keep the old ground; %s",
+                p.x(), p.y(), p.z(), p.z() - ground_altitude_estimate, config.max_rise_m, description.c_str());
+        }
+    }
 
-    double ground_altitude_estimate = std::accumulate(ground_altitudes.begin(), ground_altitudes.end(), 0.0) / ground_altitudes.size();
+    if (outcome != GroundAltitudeOutcome::Learned) {
+        return;
+    }
 
     ground_altitude_estimate_->Store(ground_altitude_estimate);
 
@@ -1798,8 +1862,6 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
         std::isfinite(reference_altitude_amsl)
             ? ground_altitude_estimate + reference_altitude_amsl
             : std::numeric_limits<double>::quiet_NaN());
-
-    ground_altitude_update_timer_->reset();
 
     const auto now = std::chrono::steady_clock::now();
     if (std::isfinite(ground_tf_published_altitude_) &&

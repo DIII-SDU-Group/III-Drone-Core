@@ -53,6 +53,7 @@ public:
                 "/control/maneuver_controller/combined_drone_awareness_pub_period_ms",
                 "/control/maneuver_controller/ground_estimate_update_period_ms",
                 "/control/maneuver_controller/ground_estimate_window_size",
+                "/control/maneuver_controller/ground_estimate_max_rise_m",
                 "/control/maneuver_controller/landed_altitude_threshold",
                 "/control/maneuver_controller/on_cable_max_euc_distance",
                 "/control/maneuver_controller/use_gripper_status_condition",
@@ -100,7 +101,7 @@ public:
 
     // One PX4 cycle: status, local position (reference altitude
     // reference_altitude_amsl) and odometry at the ground.
-    void publishCycle(double reference_altitude_amsl, bool armed = false) {
+    void publishCycle(double reference_altitude_amsl, bool armed = false, double altitude_up = 0.0) {
         sample_us_ += 10000;
         px4_msgs::msg::VehicleStatus status;
         status.timestamp = sample_us_;
@@ -127,6 +128,7 @@ public:
         odometry.pose_frame = px4_msgs::msg::VehicleOdometry::POSE_FRAME_NED;
         odometry.velocity_frame = px4_msgs::msg::VehicleOdometry::VELOCITY_FRAME_NED;
         odometry.q = {1.0f, 0.0f, 0.0f, 0.0f};
+        odometry.position = {0.0f, 0.0f, static_cast<float>(-altitude_up)};
         odometry_->publish(odometry);
     }
 
@@ -198,6 +200,35 @@ TEST(AwarenessRecompute, GroundAmslIsTheEstimatePlusTheLocalReferenceAltitude) {
     const auto adapter = grounded.awareness().adapter();
     EXPECT_NEAR(adapter.ground_altitude_estimate(), 0.0, 1e-6);
     EXPECT_NEAR(adapter.ground_altitude_estimate_amsl(), 488.25, 1e-3);
+}
+
+// SIM soak-4 S011: after a flight the vehicle was put down by PX4 Land on
+// conductor 4, 2.3 m up, disarmed and off any cable target. The ground estimate
+// keeps the ground it rested on before (ground_estimate_max_rise_m, 0.5 m in
+// this test's configuration), and its description names the held rest.
+TEST(AwarenessRecompute, ARestOnAConductorAfterAFlightIsNotLearnedAsGround) {
+    RclcppScope rclcpp_scope;
+    GroundedAwareness grounded("awareness_ground_held_test");
+    auto publish_for = [&](std::chrono::milliseconds duration, bool armed, double altitude_up) {
+        const auto end = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < end) {
+            grounded.publishCycle(488.25, armed, altitude_up);
+            std::this_thread::sleep_for(10ms);
+        }
+    };
+    publish_for(1500ms, false, 0.0);
+    EXPECT_NEAR(grounded.awareness().adapter().ground_altitude_estimate(), 0.0, 1e-6);
+    publish_for(500ms, true, 6.0);
+    publish_for(2000ms, false, 2.3);
+    const auto adapter = grounded.awareness().adapter();
+    EXPECT_NEAR(adapter.ground_altitude_estimate(), 0.0, 1e-6);
+    EXPECT_NEAR(adapter.ground_altitude_estimate_amsl(), 488.25, 1e-3);
+    const std::string description = grounded.awareness().GroundEstimateDescription();
+    EXPECT_NE(description.find("not learned"), std::string::npos) << description;
+    EXPECT_NE(description.find("after a flight"), std::string::npos) << description;
+    // Carried off the structure and set down on the ground: learned again.
+    publish_for(1500ms, false, 0.1);
+    EXPECT_NEAR(grounded.awareness().adapter().ground_altitude_estimate(), 0.1, 1e-3);
 }
 
 // Every /tf listener receives each ground frame; only rviz shows it. With a

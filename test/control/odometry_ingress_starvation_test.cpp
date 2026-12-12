@@ -54,6 +54,7 @@ TEST(OdometryIngress, StaysContinuousWhileTheDefaultCallbackGroupIsBlocked) {
                 "/control/maneuver_controller/combined_drone_awareness_pub_period_ms",
                 "/control/maneuver_controller/ground_estimate_update_period_ms",
                 "/control/maneuver_controller/ground_estimate_window_size",
+                "/control/maneuver_controller/ground_estimate_max_rise_m",
                 "/control/maneuver_controller/landed_altitude_threshold",
                 "/control/maneuver_controller/on_cable_max_euc_distance",
                 "/control/maneuver_controller/use_gripper_status_condition",
