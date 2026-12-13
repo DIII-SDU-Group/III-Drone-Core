@@ -10,6 +10,7 @@
 #include <future>
 #include <optional>
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
+#include <iii_drone_core/utils/transition_watch.hpp>
 
 using namespace iii_drone::control::trajectory_generator_node;
 
@@ -196,24 +197,36 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
         return parent_return;
     }
 
-    trajectory_interpolator_ = std::make_shared<TrajectoryInterpolator> (
+    iii_drone::utils::TransitionWatch watch(get_logger(), "TrajectoryGeneratorNode::on_activate()");
+    watch.Step("creating the trajectory interpolator and the cable-aware planner");
+    auto trajectory_interpolator = std::make_shared<TrajectoryInterpolator> (
         configurator_->GetConfiguration("trajectory_interpolator"),
         this
     );
 
-    cable_aware_trajectory_planner_ = std::make_shared<CableAwareTrajectoryPlanner> (
+    auto cable_aware_trajectory_planner = std::make_shared<CableAwareTrajectoryPlanner> (
         configurator_->GetConfiguration("cable_aware_trajectory_planner"),
         this
     );
+    {
+        std::lock_guard<std::mutex> lock(active_members_mutex_);
+        trajectory_interpolator_ = std::move(trajectory_interpolator);
+        cable_aware_trajectory_planner_ = std::move(cable_aware_trajectory_planner);
+    }
+    watch.Step("creating the overview client and the compute service");
 
     powerline_overview_client_cb_group_ = this->create_callback_group(
         rclcpp::CallbackGroupType::Reentrant
     );
-    get_powerline_overview_client_ = this->create_client<iii_drone_interfaces::srv::GetPowerlineOverview>(
-        "/mission/powerline_overview_provider/get_powerline_overview",
-        rclcpp::ServicesQoS(),
-        powerline_overview_client_cb_group_
-    );
+    {
+        auto client = this->create_client<iii_drone_interfaces::srv::GetPowerlineOverview>(
+            "/mission/powerline_overview_provider/get_powerline_overview",
+            rclcpp::ServicesQoS(),
+            powerline_overview_client_cb_group_
+        );
+        std::lock_guard<std::mutex> lock(active_members_mutex_);
+        get_powerline_overview_client_ = std::move(client);
+    }
 
     compute_reference_trajectory_cb_group_ = this->create_callback_group(
         rclcpp::CallbackGroupType::Reentrant
@@ -248,18 +261,27 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn Trajec
         return parent_return;
     }
 
+    iii_drone::utils::TransitionWatch watch(get_logger(), "TrajectoryGeneratorNode::on_deactivate()");
+    watch.Step("removing the compute service");
     compute_reference_trajectory_service_->clear_on_new_request_callback();
     compute_reference_trajectory_service_.reset();
     compute_reference_trajectory_service_ = nullptr;
 
-    trajectory_interpolator_.reset();
-    trajectory_interpolator_ = nullptr;
-
-    cable_aware_trajectory_planner_.reset();
-    cable_aware_trajectory_planner_ = nullptr;
-
-    get_powerline_overview_client_.reset();
-    get_powerline_overview_client_ = nullptr;
+    // A request still running keeps its own copies; the last one destroys
+    // the planners when it returns.
+    watch.Step("releasing the planners and the overview client");
+    TrajectoryInterpolator::SharedPtr trajectory_interpolator;
+    CableAwareTrajectoryPlanner::SharedPtr cable_aware_trajectory_planner;
+    rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr overview_client;
+    {
+        std::lock_guard<std::mutex> lock(active_members_mutex_);
+        trajectory_interpolator = std::move(trajectory_interpolator_);
+        cable_aware_trajectory_planner = std::move(cable_aware_trajectory_planner_);
+        overview_client = std::move(get_powerline_overview_client_);
+        trajectory_interpolator_ = nullptr;
+        cable_aware_trajectory_planner_ = nullptr;
+        get_powerline_overview_client_ = nullptr;
+    }
 
     powerline_overview_client_cb_group_.reset();
     powerline_overview_client_cb_group_ = nullptr;
@@ -333,8 +355,15 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     std::string type;
     
     // The planners outlive a deactivation that runs while this request does.
-    const auto cable_aware_planner = cable_aware_trajectory_planner_;
-    const auto trajectory_interpolator = trajectory_interpolator_;
+    CableAwareTrajectoryPlanner::SharedPtr cable_aware_planner;
+    TrajectoryInterpolator::SharedPtr trajectory_interpolator;
+    rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr overview_client;
+    {
+        std::lock_guard<std::mutex> lock(active_members_mutex_);
+        cable_aware_planner = cable_aware_trajectory_planner_;
+        trajectory_interpolator = trajectory_interpolator_;
+        overview_client = get_powerline_overview_client_;
+    }
     std::string plan_summary;
     try {
     if (!cable_aware_planner || !trajectory_interpolator) {
@@ -356,7 +385,7 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
         const bool plans = cable_aware_planner->NeedsPlan(reference_adapter.reference(), request->reset);
         try {
             const iii_drone::adapters::PowerlineAdapter powerline = plans
-                ? getStoredPowerlineOverview() : iii_drone::adapters::PowerlineAdapter();
+                ? getStoredPowerlineOverview(overview_client) : iii_drone::adapters::PowerlineAdapter();
             ref_traj = cable_aware_planner->ComputeReferenceTrajectory(
                 state_adapter.state(),
                 reference_adapter.reference(),
@@ -483,20 +512,22 @@ void TrajectoryGeneratorNode::publishTargetPose(const adapters::ReferenceAdapter
 
 }
 
-iii_drone::adapters::PowerlineAdapter TrajectoryGeneratorNode::getStoredPowerlineOverview() {
+iii_drone::adapters::PowerlineAdapter TrajectoryGeneratorNode::getStoredPowerlineOverview(
+    const rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr & client
+) {
 
-    if (!get_powerline_overview_client_) {
+    if (!client) {
         throw std::runtime_error("TrajectoryGeneratorNode: powerline overview client is not initialized.");
     }
 
-    if (!get_powerline_overview_client_->wait_for_service(std::chrono::milliseconds(500))) {
+    if (!client->wait_for_service(std::chrono::milliseconds(500))) {
         throw std::runtime_error(
             "TrajectoryGeneratorNode: cable-aware trajectory requested, but stored powerline overview service is unavailable."
         );
     }
 
     auto request = std::make_shared<iii_drone_interfaces::srv::GetPowerlineOverview::Request>();
-    auto future = get_powerline_overview_client_->async_send_request(request);
+    auto future = client->async_send_request(request);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 
     while (rclcpp::ok() && future.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {

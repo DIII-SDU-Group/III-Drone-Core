@@ -412,15 +412,15 @@ void CombinedDroneAwarenessHandler::startOdometryIngress() {
     odometry_executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
     odometry_executor_->add_callback_group(
         odometry_callback_group_, node_->get_node_base_interface());
-    odometry_thread_ = std::thread([executor = odometry_executor_]() {
-        executor->spin();
-    });
+    odometry_thread_ = std::make_unique<iii_drone::utils::ExecutorThread>(
+        node_->get_logger(), "CombinedDroneAwarenessHandler", "odometry ingress");
+    odometry_thread_->Start(odometry_executor_);
 }
 
 void CombinedDroneAwarenessHandler::stopOdometryIngress() {
     if (!odometry_executor_) return;
-    odometry_executor_->cancel();
-    if (odometry_thread_.joinable()) odometry_thread_.join();
+    odometry_thread_->Stop();
+    odometry_thread_.reset();
     odometry_executor_->remove_callback_group(odometry_callback_group_);
     odometry_executor_.reset();
 }

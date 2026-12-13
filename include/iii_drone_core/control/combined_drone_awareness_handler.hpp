@@ -70,6 +70,7 @@
 #include <iii_drone_core/utils/history.hpp>
 #include <iii_drone_core/control/ground_altitude_estimator.hpp>
 #include <iii_drone_core/utils/callback_lifetime.hpp>
+#include <iii_drone_core/utils/executor_thread.hpp>
 
 #include <iii_drone_core/adapters/px4/vehicle_status_adapter.hpp>
 #include <iii_drone_core/adapters/px4/vehicle_odometry_adapter.hpp>
@@ -782,9 +783,11 @@ namespace control {
 		// every sample promptly, and neither a busy callback group nor an
 		// exhausted executor thread pool of the node may delay them. The queue
 		// absorbs brief OS scheduling stalls.
+		// The executor and its thread are new on every Start(); Stop() ends
+		// and joins the thread even when it had not yet entered spin() (N94).
 		rclcpp::CallbackGroup::SharedPtr odometry_callback_group_;
 		std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> odometry_executor_;
-		std::thread odometry_thread_;
+		std::unique_ptr<iii_drone::utils::ExecutorThread> odometry_thread_;
 		void startOdometryIngress();
 		void stopOdometryIngress();
 		static constexpr size_t odometry_queue_depth_ = 64;  // 0.5 s at 125 Hz
