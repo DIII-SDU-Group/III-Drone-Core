@@ -3509,8 +3509,15 @@ struct AcceptedPositionGoal {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         if (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return std::nullopt;
-        return future.get().code;
+        const auto wrapped = future.get();
+        last_reason_code = wrapped.result ? wrapped.result->reason_code : std::string();
+        last_reason = wrapped.result ? wrapped.result->reason : std::string();
+        return wrapped.code;
     }
+
+    // The stable reason code (and message) of the last result resultCode() received.
+    std::string last_reason_code;
+    std::string last_reason;
 
     rclcpp::Node::SharedPtr server_node;
     rclcpp::Node::SharedPtr client_node;
@@ -9225,8 +9232,9 @@ TEST(ManeuverReferenceClientTransaction, MissionExitCoreStillRejectsUnregistrabl
     released[0] = id;
     EXPECT_EQ(fixture.handleGoal(kRequestA, released), rclcpp_action::GoalResponse::REJECT);
     EXPECT_EQ(fixture.register_calls, 5);
-    // One line per refused goal (handleGoal: "<maneuver> goal rejected: <why>").
-    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "goal rejected: "), 5U);
+    // One line per refused goal (handleGoal: "<maneuver> goal rejected
+    // [reason_code=<code>]: <why>"); a refusal without a noted reason is GOAL_REFUSED.
+    EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "goal rejected [reason_code=GOAL_REFUSED]: "), 5U);
 }
 
 TEST(ManeuverReferenceClientTransaction, MissionExitAdmissionKeepsNotOffboardWarnUnderOperatorNativeControl) {
@@ -9601,6 +9609,7 @@ TEST(ManeuverServerPreExecutionCancel, AClientCancelWhileTheGoalWaitsForItsStart
     const auto code = goal.resultCode();
     ASSERT_TRUE(code.has_value());
     EXPECT_EQ(*code, rclcpp_action::ResultCode::CANCELED);
+    EXPECT_EQ(goal.last_reason_code, iii_drone::control::maneuver::ReasonCode::CANCELLED);
     const auto current = schedulerCurrent(race);
     EXPECT_EQ(current.requestIdentity(), kRequestB);
     EXPECT_TRUE(current.terminated());
@@ -9707,9 +9716,13 @@ TEST(ManeuverServerPreExecutionCancel, AGoalTheSchedulerDroppedWithoutACauseEnds
     const auto code = goal.resultCode();
     ASSERT_TRUE(code.has_value());
     EXPECT_EQ(*code, rclcpp_action::ResultCode::ABORTED);
+    // The result carries the stable code (and the line names it).
+    EXPECT_EQ(goal.last_reason_code, iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED);
+    EXPECT_NE(goal.last_reason.find("removed from the scheduler"), std::string::npos);
     expectServerFree(race);
     EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN,
-        "request " + std::string(kRequestB) + " was removed from the scheduler before it started; aborting it"), 1U);
+        "request " + std::string(kRequestB) + " was removed from the scheduler before it started; aborting it"
+        " [reason_code=MANEUVER_REMOVED]"), 1U);
     EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 1U);
 }
 
@@ -9744,10 +9757,12 @@ TEST(ManeuverServerPreExecutionCancel, ACanceledGoalWaitingForItsServerEndsClean
     const auto code = goal.resultCode();
     ASSERT_TRUE(code.has_value());
     EXPECT_EQ(*code, rclcpp_action::ResultCode::CANCELED);
+    // A consumer release decides the code even when the client also canceled.
+    EXPECT_EQ(goal.last_reason_code, iii_drone::control::maneuver::ReasonCode::CONSUMER_RELEASED);
     expectServerFree(race);
     EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO,
         "consumer released (Mission Exit) while request " + std::string(kRequestB) +
-        " waited for the scheduler to start it; canceling it"), 1U);
+        " waited for the scheduler to start it; canceling it [reason_code=CONSUMER_RELEASED]"), 1U);
     EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "ManeuverServer::"), 0U);
 }
 

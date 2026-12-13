@@ -467,6 +467,8 @@ ManeuverReferenceClient::consumeReferenceCandidate(
         reference = loss_stop.reference;
         consumption.began_reference_loss_stop = true;
         consumption.pause_identity = std::move(loss_stop.pause_identity);
+        consumption.fault_code = loss_stop.fault_code;
+        consumption.fault_reason = loss_stop.fault_reason;
         return consumption;
     }
 
@@ -601,7 +603,8 @@ void ManeuverReferenceClient::publishReferenceAckForStream(
     const std::string & stream_id,
     uint64_t last_applied_sequence,
     uint8_t status,
-    const std::string & detail
+    const std::string & detail,
+    const std::string & reason_code
 ) {
     if (stream_id.empty() || vehicle_odometry_adapter_history_->empty()) {
         return;
@@ -616,6 +619,7 @@ void ManeuverReferenceClient::publishReferenceAckForStream(
     ).ToMsg();
     ack.consumer_status = status;
     ack.detail = detail;
+    ack.reason_code = reason_code;
     auto event = iii_drone::diagnostics::HilTrace::event("reference_ack_publication");
     event.text("stream_id", ack.stream_id);
     event.number("last_applied_sequence", ack.last_applied_sequence);
@@ -628,6 +632,7 @@ void ManeuverReferenceClient::publishReferenceAckForStream(
 
 void ManeuverReferenceClient::requestProducerPause(
     const ReferenceStreamIdentity & identity,
+    const std::string & reason_code,
     const std::string & reason
 ) {
     if (!identity.valid()) {
@@ -637,7 +642,8 @@ void ManeuverReferenceClient::requestProducerPause(
         identity.stream_id,
         identity.last_applied_sequence,
         iii_drone_interfaces::msg::ManeuverReferenceAck::STATUS_PAUSING,
-        reason
+        reason,
+        reason_code
     );
     if (!pause_reference_stream_client_->service_is_ready()) {
         return;
@@ -646,6 +652,7 @@ void ManeuverReferenceClient::requestProducerPause(
     request->stream_id = identity.stream_id;
     request->last_applied_sequence = identity.last_applied_sequence;
     request->reason = reason;
+    request->reason_code = reason_code;
     pause_reference_stream_client_->async_send_request(request);
 }
 
@@ -747,6 +754,7 @@ void ManeuverReferenceClient::resetReferenceSafety() {
     reference_loss_below_threshold_since_.reset();
     reference_loss_failure_reported_ = false;
     reference_loss_reason_.clear();
+    reference_loss_code_.clear();
 }
 
 ManeuverReferenceClient::ReferenceLossStopStart
@@ -820,6 +828,8 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
         reference_loss_below_threshold_since_.reset();
         reference_loss_failure_reported_ = false;
         reference_loss_reason_ = evaluation.reason;
+        reference_loss_code_ = evaluation.reason_code.empty()
+            ? iii_drone::control::maneuver::ReasonCode::REFERENCE_LOSS : evaluation.reason_code;
     }
     clearPendingReferenceRequest();
     // A continuity fault transfers reference ownership to the bounded stop.
@@ -860,10 +870,11 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
     }
     RCLCPP_ERROR(
         logger_,
-        "ManeuverReferenceClient::beginReferenceLossStop(): %s after %.3f s%s; "
+        "ManeuverReferenceClient::beginReferenceLossStop() [reason_code=%s]: %s after %.3f s%s; "
         "position %.3f/%.3f m, velocity %.3f/%.3f m/s, acceleration %.3f/%.3f m/s^2, "
         "yaw %.3f/%.3f rad, yaw_rate %.3f/%.3f rad/s, yaw_acceleration %.3f/%.3f rad/s^2. "
         "Rejecting further server references and starting %.3f s local bounded stop.",
+        (evaluation.reason_code.empty() ? iii_drone::control::maneuver::ReasonCode::REFERENCE_LOSS : evaluation.reason_code).c_str(),
         evaluation.reason.c_str(),
         evaluation.reference_age_s,
         producer_gap,
@@ -883,6 +894,8 @@ ManeuverReferenceClient::beginReferenceLossStopLocked(
     );
     ReferenceLossStopStart start;
     start.reference = initial;
+    start.fault_code = evaluation.reason_code.empty() ? iii_drone::control::maneuver::ReasonCode::REFERENCE_LOSS : evaluation.reason_code;
+    start.fault_reason = evaluation.reason;
     if (fault_stream_identity_->valid()) {
         start.pause_identity = *fault_stream_identity_;
     }
@@ -1123,7 +1136,8 @@ bool ManeuverReferenceClient::advanceReferenceRecovery(
                 stopped_identity.stream_id,
                 stopped_identity.last_applied_sequence,
                 iii_drone_interfaces::msg::ManeuverReferenceAck::STATUS_ACTION_ABORT_READY,
-                "consumer entered hover; producer may abort action"
+                "consumer entered hover; producer may abort action",
+                reference_loss_code_
             );
             failed_attempts_ = 0;
             reference_mode = "hover_after_action_abort";
@@ -2956,7 +2970,8 @@ Reference ManeuverReferenceClient::GetReference(
                 true
             );
             if (consumption.pause_identity) {
-                requestProducerPause(*consumption.pause_identity, "reference continuity fault");
+                requestProducerPause(*consumption.pause_identity, consumption.fault_code,
+                    consumption.fault_reason.empty() ? "reference continuity fault" : consumption.fault_reason);
             }
             if (consumption.applied_ack_identity) {
                 publishReferenceAckForStream(
@@ -3027,7 +3042,8 @@ Reference ManeuverReferenceClient::GetReference(
                 false
             );
             if (consumption.pause_identity) {
-                requestProducerPause(*consumption.pause_identity, "reference continuity fault");
+                requestProducerPause(*consumption.pause_identity, consumption.fault_code,
+                    consumption.fault_reason.empty() ? "reference continuity fault" : consumption.fault_reason);
             }
             if (consumption.applied_ack_identity) {
                 publishReferenceAckForStream(
@@ -3103,7 +3119,7 @@ Reference ManeuverReferenceClient::GetReference(
                         auto loss_stop = beginReferenceLossStop(safety_evaluation);
                         reference = loss_stop.reference;
                         if (loss_stop.pause_identity) {
-                            requestProducerPause(*loss_stop.pause_identity, safety_evaluation.reason);
+                            requestProducerPause(*loss_stop.pause_identity, loss_stop.fault_code, safety_evaluation.reason);
                         }
                         reference_mode_msg.data = "reference_loss_stopping";
                         break;
@@ -3183,7 +3199,8 @@ Reference ManeuverReferenceClient::GetReference(
                 false
             );
             if (consumption.pause_identity) {
-                requestProducerPause(*consumption.pause_identity, "reference continuity fault");
+                requestProducerPause(*consumption.pause_identity, consumption.fault_code,
+                    consumption.fault_reason.empty() ? "reference continuity fault" : consumption.fault_reason);
             }
             if (consumption.applied_ack_identity) {
                 publishReferenceAckForStream(
@@ -3314,7 +3331,7 @@ Reference ManeuverReferenceClient::GetReference(
                     auto loss_stop = beginReferenceLossStop(safety_evaluation);
                     reference = loss_stop.reference;
                     if (loss_stop.pause_identity) {
-                        requestProducerPause(*loss_stop.pause_identity, safety_evaluation.reason);
+                        requestProducerPause(*loss_stop.pause_identity, loss_stop.fault_code, safety_evaluation.reason);
                     }
                     reference_mode_msg.data = "reference_loss_stopping";
                     break;

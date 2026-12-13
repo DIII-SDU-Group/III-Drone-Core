@@ -1,4 +1,5 @@
 #include <iii_drone_core/control/maneuver/terminal_tracking_hold.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 
 #include <iii_drone_core/control/cable_clearance.hpp>
 
@@ -120,7 +121,7 @@ Reference TerminalTrackingHold::GetReference() {
                 "required %.4f m (clearance %.3f m + 1 mm)",
                 measured_clearance_m, nominal_clearance_m,
                 required_clearance_m + numeric_margin_m, required_clearance_m);
-            beginFailure(reason, now);
+            beginFailure(reason, now, iii_drone::control::maneuver::ReasonCode::TERMINAL_CLEARANCE_EXHAUSTED);
             return last_command_;
         }
         radius_m = std::clamp(
@@ -193,18 +194,20 @@ Reference TerminalTrackingHold::GetReference() {
                 "Terminal tracking first-fault timing evidence: %s",
                 last_freshness_diagnostic_.c_str());
         }
-        beginFailure(reason, now);
+        beginFailure(reason, now, controller_.failureCode());
         return last_command_;
     }
     last_command_ = command;
     return command;
 }
 
-void TerminalTrackingHold::beginFailure(const std::string & reason, const rclcpp::Time & now) {
+void TerminalTrackingHold::beginFailure(
+    const std::string & reason, const rclcpp::Time & now, const std::string & code) {
     if (phase_ != Phase::Tracking) {
         return;
     }
     failure_reason_ = reason;
+    failure_code_ = code.empty() ? iii_drone::control::maneuver::ReasonCode::TERMINAL_TRACKING_FAILED : code;
     Reference command;
     std::string stop_reason;
     if (!controller_.ContinueCommittedStop(now, command, stop_reason)) {
@@ -253,6 +256,11 @@ TerminalTrackingHold::Phase TerminalTrackingHold::phase() const {
 std::string TerminalTrackingHold::failureReason() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return failure_reason_;
+}
+
+std::string TerminalTrackingHold::failureCode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failure_code_;
 }
 
 Reference TerminalTrackingHold::lastCommand() const {

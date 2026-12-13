@@ -237,8 +237,12 @@ namespace maneuver {
         /** Release a successfully prepared reference generation. */
         void CommitReferenceStreamRebase();
 
-        /** Abort the paused action after the consumer confirms hover ownership. */
-        void AbortAfterReferenceLoss();
+        /**
+         * Abort the paused action after the consumer confirms hover ownership.
+         * code/detail: the consumer's fault (ManeuverReasonCode
+         * CONTINUITY_REJECT or REFERENCE_LOSS), which the result carries.
+         */
+        void AbortAfterReferenceLoss(const std::string & code = "", const std::string & detail = "");
 
         bool referenceStreamPaused() const;
 
@@ -280,7 +284,42 @@ namespace maneuver {
          * failed, and why (the operator's client shows the reason with the
          * failed result).
          */
-        void publishGoalRejection(const std::string & request_identity, const std::string & reason) const;
+        void publishGoalRejection(
+            const std::string & request_identity,
+            const std::string & code,
+            const std::string & reason,
+            bool admission) const;
+
+        /**
+         * @brief Notes why the running execution fails, with its stable code
+         * (ManeuverReasonCode); the first note of an execution is kept and the
+         * failed result carries it. A note made while a goal is admitted is
+         * that goal's refusal instead (NoteGoalRejectionReason).
+         */
+        void noteFailure(const std::string & code, const std::string & reason) const;
+
+        /**
+         * @brief Notes the failure and publishes it on goal_rejections under
+         * the current request (an accepted goal that failed: admission false).
+         */
+        void noteAndPublishFailure(const std::string & code, const std::string & reason) const;
+
+        /** The first failure noted in the running execution (empty: none). */
+        ReasonNote noted_failure() const;
+
+        /**
+         * @brief The stable code and message of the result being published
+         * (empty on success). Every publishResultAndFinalize sets its
+         * result's reason_code and reason from it (fillResultReason).
+         */
+        ReasonNote resultReasonNote() const;
+
+        template <typename ResultT>
+        void fillResultReason(ResultT & result) const {
+            const ReasonNote note = resultReasonNote();
+            result.reason_code = note.code;
+            result.reason = note.reason;
+        }
 
         /**
          * @brief Fresh PX4-native navigation without PX4 failsafe: an operator
@@ -289,6 +328,9 @@ namespace maneuver {
          * being admitted (admission keeps its rejection and log levels).
          */
         bool operatorNativeControl() const;
+
+        /** True while a goal is being admitted on this thread (handleGoal). */
+        static bool goalAdmissionInProgress();
 
         /**
          * @brief Log that the vehicle is not in an offboard/external mode:
@@ -473,6 +515,16 @@ namespace maneuver {
         );
 
         iii_drone::utils::Atomic<bool> abort_after_reference_loss_ = false;
+
+        mutable std::mutex reason_note_mutex_;
+        // The first failure noted in the running execution.
+        mutable ReasonNote failure_note_;
+        // The consumer's fault that ended a reference-loss abort.
+        ReasonNote reference_fault_note_;
+        // The code and message of the result being published.
+        ReasonNote result_reason_note_;
+        void resetReasonNotes();
+        void setResultReasonNote(const ReasonNote & note);
 
         /**
          * @brief Has succeeded callback, must return whether the maneuver has successfully completed.

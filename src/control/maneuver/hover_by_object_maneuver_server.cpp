@@ -60,7 +60,7 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Maneuver type is not HoverByObject"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not HoverByObject");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver type is not HoverByObject");
         return false;
     }
 
@@ -71,14 +71,14 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Target type is not CABLE"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target type is not CABLE");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "target type is not CABLE");
         return false;
     }
 
     // Only a drone-fixed frame (user decision 2026-12-11).
     if (const auto refusal = awareness_handler()->ObjectTargetFrameRefusal(params.target_adapter)) {
         RCLCPP_DEBUG(node()->get_logger(), "%s: %s", "HoverByObjectManeuverServer", refusal->c_str());
-        iii_drone::control::maneuver::NoteGoalRejectionReason("%s", refusal->c_str());
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "%s", refusal->c_str());
         return false;
     }
 
@@ -88,13 +88,13 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             params.target_adapter.target_transform(),
             configuration_->GetParameter("/control/maneuver_controller/object_min_standoff_m").as_double())) {
         RCLCPP_DEBUG(node()->get_logger(), "HoverByObjectManeuverServer: %s", refusal->c_str());
-        iii_drone::control::maneuver::NoteGoalRejectionReason("%s", refusal->c_str());
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "%s", refusal->c_str());
         return false;
     }
 
     if (!drone_awareness.offboard()) {
         logNotOffboard("HoverByObjectManeuverServer::CanExecuteManeuver(): Drone is not offboard");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL, "the aircraft is not under offboard (external mode) control");
         return false;
     }
 
@@ -103,7 +103,7 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Drone is not armed"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not armed");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "drone is not armed");
         return false;
     }
 
@@ -113,7 +113,7 @@ bool HoverByObjectManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverByObjectManeuverServer::CanExecuteManeuver(): Drone is not in flight"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not in flight");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "drone is not in flight");
         return false;
     }
 
@@ -753,6 +753,7 @@ bool HoverByObjectManeuverServer::hasFailed(Maneuver & maneuver) {
         }
         if (!tracking->failed()) return false;
         if (!tracking->stopComplete() && !tracking->unrecoverable()) return false;
+        noteFailure(iii_drone::control::maneuver::ReasonCode::OBJECT_TRACKING_FAILED, "object hover tracking failed: " + tracking->failureReason());
         if (tracking->stopComplete()) {
             std::lock_guard<std::mutex> lock(object_tracking_mutex_);
             if (!object_failure_hold_ && tracking == object_tracking_session_) {
@@ -773,7 +774,11 @@ bool HoverByObjectManeuverServer::hasFailed(Maneuver & maneuver) {
         }
         return true;
     }
-    return !validateAwareness(awareness_handler()->adapter());
+    if (!validateAwareness(awareness_handler()->adapter())) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "object hover awareness or target unavailable");
+        return true;
+    }
+    return false;
 }
 
 void HoverByObjectManeuverServer::publishResultAndFinalize(
@@ -783,6 +788,8 @@ void HoverByObjectManeuverServer::publishResultAndFinalize(
 
     auto goal_handle = std::static_pointer_cast<rclcpp_action::ServerGoalHandle<HoverByObject>>(maneuver.goal_handle());
     auto result = std::make_shared<HoverByObject::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
 
     switch (maneuver_result_type){
 

@@ -223,6 +223,12 @@ namespace control {
         std::string lastErrorMessage() const;
 
         /**
+         * @brief The stable code of the last failed request (ManeuverReasonCode
+         * PLANNING_TIME_LIMIT, PLANNER_NO_PATH, PLANNER_FAILED; empty on success).
+         */
+        std::string lastErrorCode() const;
+
+        /**
          * @brief The plan summary of the last completed request that planned
          * (cable-aware planning), empty after a reset until one completes.
          */
@@ -288,6 +294,7 @@ namespace control {
 
         iii_drone::utils::Atomic<bool> last_request_success_{true};
         iii_drone::utils::Atomic<std::string> last_error_message_;
+        iii_drone::utils::Atomic<std::string> last_error_code_;
         iii_drone::utils::Atomic<std::string> last_plan_summary_;
 
         /**

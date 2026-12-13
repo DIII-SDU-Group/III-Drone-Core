@@ -40,7 +40,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Maneuver is not of type hover, cannot execute");
 
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver is not of type hover, cannot execute");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver is not of type hover, cannot execute");
         return false;
 
     }
@@ -49,7 +49,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
 
         logNotOffboard("HoverManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode, cannot execute");
 
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL, "the aircraft is not under offboard (external mode) control");
         return false;
 
     }
@@ -57,7 +57,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (!drone_awareness.armed()) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Drone is not armed, cannot execute");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the aircraft is not armed");
 
         return false;
 
@@ -66,7 +66,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (!drone_awareness.in_flight()) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Drone is not in flight, cannot execute");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not in flight");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the aircraft is not in flight");
 
         return false;
 
@@ -77,7 +77,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (params.duration_s <= 0.0) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Duration is not positive, cannot execute");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the hover duration must be positive");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "the hover duration must be positive");
 
         return false;
 
@@ -86,7 +86,7 @@ bool HoverManeuverServer::CanExecuteManeuver(
     if (params.duration_s < params.sustain_duration_s) {
 
         RCLCPP_WARN(node()->get_logger(), "HoverManeuverServer::CanExecuteManeuver(): Duration is less than sustain duration, cannot execute");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the hover duration is shorter than the sustain duration");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "the hover duration is shorter than the sustain duration");
 
         return false;
 
@@ -378,8 +378,12 @@ bool HoverManeuverServer::hasSucceeded(Maneuver & maneuver) {
 
 bool HoverManeuverServer::hasFailed(Maneuver & ) {
     if (const auto hold = terminalHold()) {
-        return hold->phase() == TerminalTrackingHold::Phase::Degraded ||
+        const bool failed = hold->phase() == TerminalTrackingHold::Phase::Degraded ||
             hold->phase() == TerminalTrackingHold::Phase::Unrecoverable;
+        if (failed) {
+            noteFailure(hold->failureCode(), hold->failureReason());
+        }
+        return failed;
     }
     return false;
 }
@@ -390,6 +394,8 @@ void HoverManeuverServer::publishResultAndFinalize(
 ) {
 
     auto result = std::make_shared<Hover::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
     auto goal_handle = std::static_pointer_cast<rclcpp_action::ServerGoalHandle<Hover>>(maneuver.goal_handle());
 
     switch (maneuver_result_type) {

@@ -88,7 +88,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver type is not FlyToPosition"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not FlyToPosition");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver type is not FlyToPosition");
         return false;
     }
 
@@ -97,13 +97,13 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not flight-capable"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed and flying with a valid position");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the aircraft is not armed and flying with a valid position");
         return false;
     }
 
     if (!drone_awareness.offboard()) {
         logNotOffboard("FlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL, "the aircraft is not under offboard (external mode) control");
         return false;
     }
 
@@ -116,7 +116,7 @@ bool FlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "FlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver parameters are invalid"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver parameters are invalid");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver parameters are invalid");
         return false;
     }
 
@@ -140,7 +140,7 @@ bool FlyToPositionManeuverServer::straightPathClearOfStoredConductors(
             configuration_->GetParameter("/tf/world_frame_id").as_string(),
             awareness_handler()->tf_buffer());
     } catch (const tf2::TransformException & error) {
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID,
             "the target cannot be transformed into the world frame for the conductor guard: %s",
             error.what());
         return false;
@@ -155,7 +155,7 @@ bool FlyToPositionManeuverServer::straightPathClearOfStoredConductors(
         }
         return true;
     }
-    iii_drone::control::maneuver::NoteGoalRejectionReason("%s", rejection->c_str());
+    iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::STRAIGHT_PATH_CONDUCTOR_GUARD, "%s", rejection->c_str());
     return false;
 }
 
@@ -438,9 +438,11 @@ Reference FlyToPositionManeuverServer::computeReference(const State & state) {
             );
         }
     } catch (std::runtime_error & e) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED, std::string("trajectory interpolation failed: ") + e.what());
         RCLCPP_ERROR(  // log: once-per-goal (the maneuver fails)
             node()->get_logger(),
-            "FlyToPositionManeuverServer::computeReference(): %s",
+            "FlyToPositionManeuverServer::computeReference() [reason_code=%s]: %s",
+            noted_failure().code.c_str(),
             e.what()
         );
 
@@ -667,9 +669,10 @@ bool FlyToPositionManeuverServer::hasFailed(Maneuver &) {
         if (terminal_hold_ &&
             (terminal_hold_->phase() == TerminalTrackingHold::Phase::Degraded ||
              terminal_hold_->phase() == TerminalTrackingHold::Phase::Unrecoverable)) {
+            noteFailure(terminal_hold_->failureCode(), terminal_hold_->failureReason());
             RCLCPP_ERROR(node()->get_logger(),
-                "FlyToPosition terminal tracking failed: %s",
-                terminal_hold_->failureReason().c_str());
+                "FlyToPosition terminal tracking failed [reason_code=%s]: %s",
+                terminal_hold_->failureCode().c_str(), terminal_hold_->failureReason().c_str());
             return true;
         }
     }
@@ -678,6 +681,7 @@ bool FlyToPositionManeuverServer::hasFailed(Maneuver &) {
     const auto drone_awareness = cda_handler->adapter();
 
     if (!isFlightCapableForPositionFlight(drone_awareness)) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle is no longer flight-capable (not armed, not in flight or gripper not open)");
         RCLCPP_WARN(
             node()->get_logger(),
             "FlyToPositionManeuverServer::hasFailed(): Drone is not flight-capable (location=%d, armed=%d, gripper_open=%d)"
@@ -695,6 +699,7 @@ bool FlyToPositionManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (!cda_handler->armed()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle was disarmed");
         RCLCPP_WARN(
             node()->get_logger(),
             "FlyToPositionManeuverServer::hasFailed(): Drone is not armed"
@@ -735,6 +740,8 @@ void FlyToPositionManeuverServer::publishResultAndFinalize(
 ) {
 
     auto result = std::make_shared<iii_drone_interfaces::action::FlyToPosition::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
     auto goal_handle = std::static_pointer_cast<GoalHandleFlyToPosition>(maneuver.goal_handle());
 
     switch (maneuver_result_type) {
@@ -939,7 +946,7 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             "FlyToPositionManeuverServer::validateManeuverParameters(): Invalid completion position tolerance %.3f m",
             static_cast<double>(maneuver_params.completion_position_tolerance_m)
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS,
             "invalid completion position tolerance %.3f m",
             static_cast<double>(maneuver_params.completion_position_tolerance_m));
         return false;
@@ -958,7 +965,7 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             maneuver_params.frame_id.c_str(),
             ex.what()
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID,
             "the target frame '%s' is not available", maneuver_params.frame_id.c_str());
         return false;
     }
@@ -988,7 +995,7 @@ bool FlyToPositionManeuverServer::validateManeuverParameters(const fly_to_positi
             target_position_in_world_frame[2],
             ground_source.c_str()
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::BELOW_MINIMUM_ALTITUDE,
             "the target z %.2f m is %.2f m above the ground estimate %.2f m, below the minimum of %.2f m; %s",
             target_position_in_world_frame[2], target_height, ground, minimum, ground_source.c_str());
     }

@@ -45,9 +45,12 @@ bool finalizeGoalSafely(
     const std::string & action_name,
     const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
     GoalTerminalState terminal_state,
-    const char * context
+    const char * context,
+    const iii_drone::control::maneuver::ReasonNote & note
 ) {
     auto result = std::make_shared<typename ActionT::Result>();
+    result->reason_code = note.code;
+    result->reason = note.reason;
 
     // The caller logs the decision and its cause once (logging conventions:
     // one decision, one line); the ROS transition itself is DEBUG. Only a
@@ -150,7 +153,12 @@ ManeuverServer::ManeuverServer(
     );
 }
 
-void ManeuverServer::publishGoalRejection(const std::string & request_identity, const std::string & reason) const {
+void ManeuverServer::publishGoalRejection(
+    const std::string & request_identity,
+    const std::string & code,
+    const std::string & reason,
+    bool admission
+) const {
     if (!goal_rejection_publisher_) {
         return;
     }
@@ -159,7 +167,47 @@ void ManeuverServer::publishGoalRejection(const std::string & request_identity, 
     message.endpoint = action_name();
     message.request_identity = request_identity;
     message.reason = reason;
+    message.reason_code = code;
+    message.admission = admission;
     goal_rejection_publisher_->publish(message);
+}
+
+void ManeuverServer::noteFailure(const std::string & code, const std::string & reason) const {
+    if (goalAdmissionInProgress()) {
+        iii_drone::control::maneuver::NoteGoalRejectionReason(code, "%s", reason.c_str());
+        return;
+    }
+    std::lock_guard<std::mutex> lock(reason_note_mutex_);
+    if (failure_note_.empty()) {
+        failure_note_ = ReasonNote{code, reason};
+    }
+}
+
+void ManeuverServer::noteAndPublishFailure(const std::string & code, const std::string & reason) const {
+    noteFailure(code, reason);
+    publishGoalRejection(current_maneuver_.Load().requestIdentity(), code, reason, false);
+}
+
+ReasonNote ManeuverServer::noted_failure() const {
+    std::lock_guard<std::mutex> lock(reason_note_mutex_);
+    return failure_note_;
+}
+
+ReasonNote ManeuverServer::resultReasonNote() const {
+    std::lock_guard<std::mutex> lock(reason_note_mutex_);
+    return result_reason_note_;
+}
+
+void ManeuverServer::resetReasonNotes() {
+    std::lock_guard<std::mutex> lock(reason_note_mutex_);
+    failure_note_ = ReasonNote{};
+    reference_fault_note_ = ReasonNote{};
+    result_reason_note_ = ReasonNote{};
+}
+
+void ManeuverServer::setResultReasonNote(const ReasonNote & note) {
+    std::lock_guard<std::mutex> lock(reason_note_mutex_);
+    result_reason_note_ = note;
 }
 
 void ManeuverServer::Start(
@@ -276,7 +324,11 @@ void ManeuverServer::CommitReferenceStreamRebase() {
     reference_stream_paused_.Store(false);
 }
 
-void ManeuverServer::AbortAfterReferenceLoss() {
+void ManeuverServer::AbortAfterReferenceLoss(const std::string & code, const std::string & detail) {
+    {
+        std::lock_guard<std::mutex> lock(reason_note_mutex_);
+        reference_fault_note_ = ReasonNote{code, detail};
+    }
     abort_after_reference_loss_.Store(true);
     reference_stream_paused_.Store(false);
 }
@@ -385,6 +437,10 @@ namespace {
 thread_local bool goal_admission_in_progress = false;
 }  // namespace
 
+bool ManeuverServer::goalAdmissionInProgress() {
+    return goal_admission_in_progress;
+}
+
 ManeuverServer::GoalAdmissionScope::GoalAdmissionScope()
 : previous_(goal_admission_in_progress) {
     goal_admission_in_progress = true;
@@ -402,8 +458,11 @@ bool ManeuverServer::operatorNativeControl() const {
 }
 
 void ManeuverServer::logNotOffboard(const char * message) const {
-    iii_drone::control::maneuver::NoteGoalRejectionReason(
-        "the stack is not in control of the aircraft (offboard / CustomOperation mode is not active)");
+    // At admission the goal's refusal; while running the execution's failure.
+    noteFailure(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL,
+        operatorNativeControl()
+            ? "the operator selected a PX4-native mode (the stack is no longer in control of the aircraft)"
+            : "the stack is not in control of the aircraft (offboard / CustomOperation mode is not active)");
     if (operatorNativeControl()) {
         RCLCPP_INFO(node_->get_logger(),
             "%s (operator selected a PX4-native mode)", message);
@@ -595,9 +654,13 @@ void ManeuverServer::observeTransitFollowingError(const State & state, const Ref
             (node_->now() - following_error_watch_start_).seconds(), phase->target,
             transitFollowingErrorAction());
     }
-    RCLCPP_ERROR(node_->get_logger(), "%s", reason->c_str());  // log: once-per-goal (the guard trips once)
+    RCLCPP_ERROR(node_->get_logger(), "%s [reason_code=%s]",  // log: once-per-goal (the guard trips once)
+        reason->c_str(), iii_drone::control::maneuver::ReasonCode::TRANSIT_FOLLOWING_ERROR.c_str());
     // The operator's client (the Custom Operation) shows the reason with the failed result.
-    publishGoalRejection(current_maneuver_.Load().requestIdentity(), *reason);
+    publishGoalRejection(current_maneuver_.Load().requestIdentity(),
+        iii_drone::control::maneuver::ReasonCode::TRANSIT_FOLLOWING_ERROR, *reason, false);
+    // An object session fails through its own stop: the result keeps this code.
+    noteFailure(iii_drone::control::maneuver::ReasonCode::TRANSIT_FOLLOWING_ERROR, *reason);
     onTransitFollowingErrorTrip(*reason);
 }
 
@@ -808,8 +871,10 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("decision", "REJECT");
         decision.text("reason", "MANEUVER_UNAVAILABLE");
         decision.commit();
-        RCLCPP_ERROR(node_->get_logger(), "%s", unavailable_reason.c_str());
-        publishGoalRejection(goal->request_identity, unavailable_reason);
+        RCLCPP_ERROR(node_->get_logger(), "%s goal rejected [reason_code=%s]: %s", action_name_.c_str(),
+            iii_drone::control::maneuver::ReasonCode::SERVER_UNAVAILABLE.c_str(), unavailable_reason.c_str());
+        publishGoalRejection(goal->request_identity,
+            iii_drone::control::maneuver::ReasonCode::SERVER_UNAVAILABLE, unavailable_reason, true);
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -820,7 +885,10 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("decision", "REJECT");
         decision.text("reason", "SERVER_NOT_RUNNING");
         decision.commit();
-        publishGoalRejection(goal->request_identity, "the " + action_name_ + " maneuver server is not running");
+        RCLCPP_WARN(node_->get_logger(), "%s goal rejected [reason_code=%s]: the maneuver server is not running",
+            action_name_.c_str(), iii_drone::control::maneuver::ReasonCode::SERVER_UNAVAILABLE.c_str());
+        publishGoalRejection(goal->request_identity, iii_drone::control::maneuver::ReasonCode::SERVER_UNAVAILABLE,
+            "the " + action_name_ + " maneuver server is not running", true);
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -833,9 +901,12 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.commit();
         RCLCPP_WARN(
             node_->get_logger(),
-            "ManeuverServer::handleGoal(): %s: Rejecting missing or malformed request identity.",
-            action_name_.c_str()
+            "%s goal rejected [reason_code=%s]: missing or malformed request identity '%s'",
+            action_name_.c_str(), iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS.c_str(),
+            goal->request_identity.c_str()
         );
+        publishGoalRejection(goal->request_identity, iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS,
+            "missing or malformed request identity", true);
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -849,7 +920,7 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
     bool executing_instantly;
     bool success = false;
     // Admission notes why it refuses (goal_rejection_reason.hpp).
-    iii_drone::control::maneuver::TakeGoalRejectionReason();
+    (void)iii_drone::control::maneuver::TakeGoalRejection();
     {
         // Admission keeps its rejection semantics and log levels in every
         // PX4 state; the Mission client withholds goals at a handover.
@@ -866,12 +937,16 @@ rclcpp_action::GoalResponse ManeuverServer::handleGoal(
         decision.text("reason", "MANEUVER_REGISTRATION_FAILED");
         decision.commit();
 
-        std::string reason = iii_drone::control::maneuver::TakeGoalRejectionReason();
-        if (reason.empty()) {
-            reason = "the maneuver controller could not schedule the " + action_name_ + " maneuver";
+        ReasonNote rejection = iii_drone::control::maneuver::TakeGoalRejection();
+        if (rejection.reason.empty()) {
+            rejection.reason = "the maneuver controller could not schedule the " + action_name_ + " maneuver";
         }
-        RCLCPP_WARN(node_->get_logger(), "%s goal rejected: %s", action_name_.c_str(), reason.c_str());
-        publishGoalRejection(goal->request_identity, reason);
+        if (rejection.code.empty()) {
+            rejection.code = iii_drone::control::maneuver::ReasonCode::GOAL_REFUSED;
+        }
+        RCLCPP_WARN(node_->get_logger(), "%s goal rejected [reason_code=%s]: %s",
+            action_name_.c_str(), rejection.code.c_str(), rejection.reason.c_str());
+        publishGoalRejection(goal->request_identity, rejection.code, rejection.reason, true);
         return rclcpp_action::GoalResponse::REJECT;
     }
 
@@ -950,7 +1025,9 @@ void ManeuverServer::handleAccepted(
             action_name_,
             goal_handle,
             GoalTerminalState::Abort,
-            "accepted-goal scheduler update failure"
+            "accepted-goal scheduler update failure",
+            ReasonNote{iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED,
+                "the scheduler could not update the accepted goal (register/update timeout or removed)"}
         );
         return;
     }
@@ -1009,26 +1086,29 @@ void ManeuverServer::asyncExecute(
     // pre-execution end leaves current_maneuver_ alone then.
     std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
 
-    auto abort_maneuver = [this, &maneuver, &goal_handle, &lock]() {
+    // A pre-execution end: the result carries its code and message.
+    auto abort_maneuver = [this, &maneuver, &goal_handle, &lock](const ReasonNote & note) {
         finalizeGoalSafely<ActionT>(
             node_,
             action_name(),
             goal_handle,
             GoalTerminalState::Abort,
-            "pre-execution abort"
+            "pre-execution abort",
+            note
         );
         maneuver.Terminate(false);
         cancel_maneuver_(maneuver);
         if (lock.owns_lock()) current_maneuver_ = Maneuver();
     };
 
-    auto cancel_maneuver = [this, &maneuver, &goal_handle, &lock]() {
+    auto cancel_maneuver = [this, &maneuver, &goal_handle, &lock](const ReasonNote & note) {
         finalizeGoalSafely<ActionT>(
             node_,
             action_name(),
             goal_handle,
             GoalTerminalState::Cancel,
-            "pre-execution cancel"
+            "pre-execution cancel",
+            note
         );
         maneuver.Terminate(false);
         cancel_maneuver_(maneuver);
@@ -1039,23 +1119,26 @@ void ManeuverServer::asyncExecute(
         // RCLCPP_DEBUG(node_->get_logger(), "ManeuverServer::asyncExecute(): Waiting for goal to start executing");
         rate.sleep();
         if (!running_) {
+            const ReasonNote note{iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED, "the " + action_name_ + " maneuver server stopped before execution"};
             RCLCPP_WARN(
                 node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: Server stopped before execution, aborting goal",
-                action_name_.c_str()
+                "ManeuverServer::asyncExecute(): %s: Server stopped before execution, aborting goal [reason_code=%s]",
+                action_name_.c_str(), note.code.c_str()
             );
-            abort_maneuver();
+            abort_maneuver(note);
             return;
         }
         const bool released = consumerReleased(maneuver.requestIdentity());
         if (released) {
+            const ReasonNote note{iii_drone::control::maneuver::ReasonCode::CONSUMER_RELEASED,
+                std::string("consumer released (") + releasedConsumerKind() + ") before execution"};
             RCLCPP_INFO(
                 node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: Consumer released (%s) before execution, %s goal",
+                "ManeuverServer::asyncExecute(): %s: Consumer released (%s) before execution, %s goal [reason_code=%s]",
                 action_name_.c_str(), releasedConsumerKind(),
-                maneuver.canceling() ? "canceling" : "aborting"
+                maneuver.canceling() ? "canceling" : "aborting", note.code.c_str()
             );
-            if (maneuver.canceling()) cancel_maneuver(); else abort_maneuver();
+            if (maneuver.canceling()) cancel_maneuver(note); else abort_maneuver(note);
             return;
         }
         // The client's cancel decides before the queue check: a cancel whose
@@ -1069,20 +1152,21 @@ void ManeuverServer::asyncExecute(
             RCLCPP_INFO(
                 node_->get_logger(),
                 "ManeuverServer::asyncExecute(): %s: request %s was canceled by its client before it started; "
-                "ending it canceled",
-                action_name_.c_str(), maneuver.requestIdentity().c_str()
+                "ending it canceled [reason_code=%s]",
+                action_name_.c_str(), maneuver.requestIdentity().c_str(), iii_drone::control::maneuver::ReasonCode::CANCELLED.c_str()
             );
-            cancel_maneuver();
+            cancel_maneuver(ReasonNote{iii_drone::control::maneuver::ReasonCode::CANCELLED, action_name_ + " was cancelled by its client before it started"});
             return;
         }
         if (!verify_maneuver_in_queue_(maneuver)) {
             RCLCPP_WARN(
                 node_->get_logger(),
                 "ManeuverServer::asyncExecute(): %s: request %s was removed from the scheduler before it started; "
-                "aborting it",
-                action_name_.c_str(), maneuver.requestIdentity().c_str()
+                "aborting it [reason_code=%s]",
+                action_name_.c_str(), maneuver.requestIdentity().c_str(), iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED.c_str()
             );
-            abort_maneuver();
+            abort_maneuver(ReasonNote{iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED,
+                action_name_ + " was removed from the scheduler before it started (a queue clear or a failed predecessor)"});
             return;
         }
     }
@@ -1108,28 +1192,35 @@ void ManeuverServer::asyncExecute(
     const auto end_unwanted = [&](const char * waiting_for) {
         const bool canceling = maneuver.canceling() || goal_handle->is_canceling();
         const char * outcome = canceling ? "canceling" : "aborting";
+        ReasonNote note;
         if (!running_.Load()) {
+            note = ReasonNote{iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED,
+                "the " + action_name_ + " maneuver server stopped while the goal waited for " + waiting_for};
             RCLCPP_WARN(
                 node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: server stopped while request %s waited for %s; %s it",
-                action_name_.c_str(), maneuver.requestIdentity().c_str(), waiting_for, outcome
+                "ManeuverServer::asyncExecute(): %s: server stopped while request %s waited for %s; %s it [reason_code=%s]",
+                action_name_.c_str(), maneuver.requestIdentity().c_str(), waiting_for, outcome, note.code.c_str()
             );
         } else if (consumerReleased(maneuver.requestIdentity())) {
+            note = ReasonNote{iii_drone::control::maneuver::ReasonCode::CONSUMER_RELEASED,
+                std::string("consumer released (") + releasedConsumerKind() + ") while the goal waited for " + waiting_for};
             RCLCPP_INFO(
                 node_->get_logger(),
-                "ManeuverServer::asyncExecute(): %s: consumer released (%s) while request %s waited for %s; %s it",
+                "ManeuverServer::asyncExecute(): %s: consumer released (%s) while request %s waited for %s; %s it [reason_code=%s]",
                 action_name_.c_str(), releasedConsumerKind(), maneuver.requestIdentity().c_str(),
-                waiting_for, outcome
+                waiting_for, outcome, note.code.c_str()
             );
         } else {
+            note = ReasonNote{iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED,
+                action_name_ + " was removed from the scheduler while it waited for " + waiting_for};
             RCLCPP_WARN(
                 node_->get_logger(),
                 "ManeuverServer::asyncExecute(): %s: request %s was removed from the scheduler while it waited "
-                "for %s; %s it",
-                action_name_.c_str(), maneuver.requestIdentity().c_str(), waiting_for, outcome
+                "for %s; %s it [reason_code=%s]",
+                action_name_.c_str(), maneuver.requestIdentity().c_str(), waiting_for, outcome, note.code.c_str()
             );
         }
-        if (canceling) cancel_maneuver(); else abort_maneuver();
+        if (canceling) cancel_maneuver(note); else abort_maneuver(note);
     };
 
     // The server executes one goal at a time. A goal accepted while the
@@ -1161,6 +1252,7 @@ void ManeuverServer::asyncExecute(
     resetControlledCancellation();
     reference_stream_paused_.Store(false);
     abort_after_reference_loss_.Store(false);
+    resetReasonNotes();
 
     // The scheduler gives the token when this maneuver becomes current. A
     // queued maneuver removed from the queue (a consumer release clearing it)
@@ -1174,10 +1266,10 @@ void ManeuverServer::asyncExecute(
         }
         RCLCPP_ERROR(
             node_->get_logger(), 
-            "ManeuverServer::asyncExecute(): %s: Could not acquire reference callback token, aborting goal",
-            action_name_.c_str()
+            "ManeuverServer::asyncExecute(): %s: Could not acquire reference callback token, aborting goal [reason_code=%s]",
+            action_name_.c_str(), iii_drone::control::maneuver::ReasonCode::MANEUVER_BUSY.c_str()
         );
-        abort_maneuver();
+        abort_maneuver(ReasonNote{iii_drone::control::maneuver::ReasonCode::MANEUVER_BUSY, "could not acquire the reference callback token"});
 
         return;
     }
@@ -1190,10 +1282,10 @@ void ManeuverServer::asyncExecute(
     ) {
         RCLCPP_ERROR(
             node_->get_logger(),
-            "ManeuverServer::asyncExecute(): %s: scheduler did not prepare this execution binding, aborting goal",
-            action_name_.c_str()
+            "ManeuverServer::asyncExecute(): %s: scheduler did not prepare this execution binding, aborting goal [reason_code=%s]",
+            action_name_.c_str(), iii_drone::control::maneuver::ReasonCode::MANEUVER_BUSY.c_str()
         );
-        abort_maneuver();
+        abort_maneuver(ReasonNote{iii_drone::control::maneuver::ReasonCode::MANEUVER_BUSY, "the scheduler did not prepare this execution's reference binding"});
         if (pending_binding.lease) {
             pending_binding.lease->requestQuiescence();
             pending_binding.lease->waitUntilDrained();
@@ -1237,9 +1329,13 @@ void ManeuverServer::asyncExecute(
         // controller process. No new computed reference is installed here;
         // the scheduler's exact finite predecessor seed (when present) stays
         // bound until its normal completion/failure callback handles ownership.
+        noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED, std::string("startup rejected: ") + error.what());
+        const ReasonNote startup_note = noted_failure();
         RCLCPP_ERROR(node_->get_logger(),
-            "ManeuverServer::asyncExecute(): %s: startup rejected for request %s: %s",
-            action_name_.c_str(), maneuver.requestIdentity().c_str(), error.what());
+            "ManeuverServer::asyncExecute(): %s: startup rejected for request %s [reason_code=%s]: %s",
+            action_name_.c_str(), maneuver.requestIdentity().c_str(), startup_note.code.c_str(), error.what());
+        publishGoalRejection(maneuver.requestIdentity(), startup_note.code, startup_note.reason, false);
+        setResultReasonNote(startup_note);
         publishResultAndFinalize(maneuver, MANEUVER_RESULT_TYPE_ABORT);
         maneuver.Terminate(false);
         done_callback_(maneuver);
@@ -1296,17 +1392,25 @@ void ManeuverServer::asyncExecute(
             drain_managed();
             if (managed_lease) managed_lease->retire();
 
+            const bool client_canceled_removed = goal_handle->is_canceling();
             if (consumerReleased(maneuver.requestIdentity())) {
+                setResultReasonNote(ReasonNote{iii_drone::control::maneuver::ReasonCode::CONSUMER_RELEASED,
+                    std::string("consumer released (") + releasedConsumerKind() + ")"});
                 RCLCPP_INFO(
                     node_->get_logger(),
-                    "ManeuverServer::asyncExecute(): %s: Released goal was removed from active maneuvers, cancelling goal",
-                    action_name_.c_str()
+                    "ManeuverServer::asyncExecute(): %s: Released goal was removed from active maneuvers, cancelling goal [reason_code=%s]",
+                    action_name_.c_str(), iii_drone::control::maneuver::ReasonCode::CONSUMER_RELEASED.c_str()
                 );
             } else {
+                setResultReasonNote(client_canceled_removed
+                    ? ReasonNote{iii_drone::control::maneuver::ReasonCode::CANCELLED, action_name_ + " was cancelled by its client"}
+                    : ReasonNote{iii_drone::control::maneuver::ReasonCode::MANEUVER_REMOVED, !running_
+                        ? "the " + action_name_ + " maneuver server stopped"
+                        : action_name_ + " was removed from the active maneuvers (a failed predecessor or a scheduler stop)"});
                 RCLCPP_WARN(
                     node_->get_logger(), 
-                    "ManeuverServer::asyncExecute(): %s: Goal was removed from active maneuvers, cancelling goal",
-                    action_name_.c_str()
+                    "ManeuverServer::asyncExecute(): %s: Goal was removed from active maneuvers, cancelling goal [reason_code=%s]",
+                    action_name_.c_str(), resultReasonNote().code.c_str()
                 );
             }
             // No client cancel request: the goal is still EXECUTING, and ROS
@@ -1513,13 +1617,34 @@ void ManeuverServer::asyncExecute(
 
     maneuver_result_type_t maneuver_result_type = MANEUVER_RESULT_TYPE_ABORT;
 
+    // The result's stable code and message (empty on success).
+    {
+        TerminalOutcome outcome;
+        outcome.terminal_reason = terminal_reason;
+        outcome.success = success;
+        outcome.canceling = canceling;
+        outcome.noted_failure = noted_failure();
+        {
+            std::lock_guard<std::mutex> notes_lock(reason_note_mutex_);
+            outcome.reference_fault = reference_fault_note_;
+        }
+        outcome.following_error = transitFollowingErrorFailure().value_or("");
+        outcome.operator_native_control = !success && operatorNativeControl();
+        outcome.consumer_kind = releasedConsumerKind();
+        outcome.action_name = action_name_;
+        setResultReasonNote(TerminalReasonNote(outcome));
+    }
+    const ReasonNote terminal_note = resultReasonNote();
+
     if (canceling) {
 
         RCLCPP_INFO(
             node_->get_logger(),
-            "%s cancelled after %.1f s",
+            "%s cancelled after %.1f s [reason_code=%s]: %s",
             action_name_.c_str(),
-            elapsed_s()
+            elapsed_s(),
+            terminal_note.code.c_str(),
+            terminal_note.reason.c_str()
         );
         maneuver_result_type = MANEUVER_RESULT_TYPE_CANCEL;
 
@@ -1557,25 +1682,31 @@ void ManeuverServer::asyncExecute(
         if (terminal_reason == "CONSUMER_RELEASED") {
             RCLCPP_INFO(
                 node_->get_logger(),
-                "%s ended after %.1f s: consumer released (%s)",
+                "%s ended after %.1f s [reason_code=%s]: consumer released (%s)",
                 action_name_.c_str(),
                 elapsed_s(),
+                terminal_note.code.c_str(),
                 releasedConsumerKind()
             );
         } else if (terminal_reason == "MANEUVER_HAS_FAILED" && operatorNativeControl()) {
             RCLCPP_INFO(
                 node_->get_logger(),
-                "%s ended after %.1f s: operator selected a PX4-native mode",
+                "%s ended after %.1f s [reason_code=%s]: operator selected a PX4-native mode",
                 action_name_.c_str(),
-                elapsed_s()
+                elapsed_s(),
+                terminal_note.code.c_str()
             );
         } else {
             RCLCPP_WARN(
                 node_->get_logger(),
-                "%s failed after %.1f s: %s",
+                "%s failed after %.1f s [reason_code=%s]: %s%s%s",
                 action_name_.c_str(),
                 elapsed_s(),
-                terminal_reason.c_str()
+                terminal_note.code.c_str(),
+                terminal_reason.c_str(),
+                // The guard's own ERROR line holds its long description.
+                terminal_reason == "TRANSIT_FOLLOWING_ERROR" ? "" : ": ",
+                terminal_reason == "TRANSIT_FOLLOWING_ERROR" ? "" : terminal_note.reason.c_str()
             );
         }
         maneuver_result_type = MANEUVER_RESULT_TYPE_ABORT;
@@ -1596,6 +1727,7 @@ void ManeuverServer::asyncExecute(
     terminal.text("goal_id", goal_id);
     terminal.text("result_code", canceling ? "CANCELED" : (success ? "SUCCEEDED" : "ABORTED"));
     terminal.text("reason", terminal_reason);
+    terminal.text("reason_code", terminal_note.code);
     terminal.boolean("success", success);
     terminal.commit();
 

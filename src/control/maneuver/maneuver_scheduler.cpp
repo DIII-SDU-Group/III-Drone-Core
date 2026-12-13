@@ -683,7 +683,7 @@ bool ManeuverScheduler::CanExecute(const Maneuver & maneuver) const {
 
         RCLCPP_ERROR(node_->get_logger(), msg.c_str());
 
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the maneuver controller is not started");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::SERVER_UNAVAILABLE, "the maneuver controller is not started");
 
         return false;
 
@@ -992,7 +992,7 @@ bool ManeuverScheduler::maneuverCanExecute(
 
         RCLCPP_ERROR(node_->get_logger(), msg.c_str());
 
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::SERVER_UNAVAILABLE,
             "maneuver type %d is not registered in the maneuver controller", maneuver.maneuver_type());
 
         return false;
@@ -1465,6 +1465,8 @@ void ManeuverScheduler::beginReferenceExecution(
     reference_stream_state_.prepared = false;
     reference_stream_state_.committed_waiting_for_applied = false;
     reference_stream_state_.abort_waiting_for_consumer_ready = false;
+    reference_stream_state_.fault_code.clear();
+    reference_stream_state_.fault_detail.clear();
     reference_stream_state_.ack_seen = false;
     reference_stream_state_.claimed_consumer_identity.clear();
     reference_stream_state_.claim_ack_pending = false;
@@ -1845,6 +1847,8 @@ void ManeuverScheduler::publishReferenceStream() {
             reference_stream_state_.prepared = false;
             reference_stream_state_.committed_waiting_for_applied = false;
             reference_stream_state_.abort_waiting_for_consumer_ready = false;
+            reference_stream_state_.fault_code.clear();
+            reference_stream_state_.fault_detail.clear();
             reference_stream_state_.ack_seen = false;
             reference_stream_state_.offer_consumer_identity.clear();
             reference_stream_state_.offer_ack_sequence = 0;
@@ -2142,6 +2146,8 @@ void ManeuverScheduler::acknowledgeReferenceStream(
     }
     ManeuverServer::SharedPtr server_to_pause;
     ManeuverServer::SharedPtr server_to_abort;
+    std::string abort_fault_code;
+    std::string abort_fault_detail;
     {
         std::lock_guard<std::mutex> lock(reference_stream_mutex_);
         if (
@@ -2164,6 +2170,16 @@ void ManeuverScheduler::acknowledgeReferenceStream(
              (reference_stream_state_.claim_ack_pending &&
               message->last_applied_sequence <= reference_stream_state_.claim_source_ack_sequence))) {
             return;
+        }
+        // The consumer's fault: its pause names it (code and reason); its
+        // abort-ready acknowledgement repeats the code.
+        if (!message->reason_code.empty() &&
+            message->consumer_status == iii_drone_interfaces::msg::ManeuverReferenceAck::STATUS_PAUSING) {
+            reference_stream_state_.fault_code = message->reason_code;
+            reference_stream_state_.fault_detail = message->detail;
+        } else if (!message->reason_code.empty() && reference_stream_state_.fault_code.empty() &&
+            message->consumer_status == iii_drone_interfaces::msg::ManeuverReferenceAck::STATUS_ACTION_ABORT_READY) {
+            reference_stream_state_.fault_code = message->reason_code;
         }
         std::optional<Reference> acknowledged_reference;
         for (const auto & [sequence, command] : reference_stream_state_.recent_references) {
@@ -2226,6 +2242,8 @@ void ManeuverScheduler::acknowledgeReferenceStream(
             reference_stream_state_.abort_waiting_for_consumer_ready = false;
             reference_stream_state_.paused = false;
             server_to_abort = activeManeuverServer();
+            abort_fault_code = reference_stream_state_.fault_code;
+            abort_fault_detail = reference_stream_state_.fault_detail;
         }
         if (reference_stream_state_.committed_waiting_for_applied) {
             if (
@@ -2277,7 +2295,7 @@ void ManeuverScheduler::acknowledgeReferenceStream(
     if (server_to_abort) {
         auto event = iii_drone::diagnostics::HilTrace::event("reference_abort_server_call");
         event.commit();
-        server_to_abort->AbortAfterReferenceLoss();
+        server_to_abort->AbortAfterReferenceLoss(abort_fault_code, abort_fault_detail);
     }
 }
 
@@ -3107,6 +3125,10 @@ void ManeuverScheduler::pauseReferenceStream(
             return;
         }
         reference_stream_state_.paused = true;
+        if (!request->reason_code.empty()) {
+            reference_stream_state_.fault_code = request->reason_code;
+            reference_stream_state_.fault_detail = request->reason;
+        }
         server = activeManeuverServer();
     }
     if (server) {

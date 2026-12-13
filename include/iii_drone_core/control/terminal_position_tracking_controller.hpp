@@ -103,6 +103,13 @@ public:
     double integralTargetOffsetNorm() const;
     double emittedOffsetNorm() const;
 
+    /**
+     * @brief The stable code of the last failure (ManeuverReasonCode
+     * TERMINAL_CLEARANCE_EXHAUSTED when the cable clearance left no
+     * correction, TERMINAL_TRACKING_FAILED otherwise).
+     */
+    const std::string & failureCode() const { return failure_code_; }
+
 private:
     struct Segment {
         iii_drone::types::vector_t start = iii_drone::types::vector_t::Zero();
@@ -113,12 +120,15 @@ private:
     };
 
     bool fail(const std::string & reason, Reference & output, std::string & failure_reason);
+    // A failure because the cable clearance left no correction authority.
+    bool failClearance(const std::string & reason, Reference & output, std::string & failure_reason);
     void beginSegment(const rclcpp::Time & stamp);
     void sampleSegment(const rclcpp::Time & stamp);
     void buildOutput(const rclcpp::Time & stamp);
 
     Reference nominal_reference_;
     Limits limits_;
+    std::string failure_code_;
     Reference last_output_;
     iii_drone::types::vector_t integral_target_offset_ = iii_drone::types::vector_t::Zero();
     iii_drone::types::vector_t emitted_offset_ = iii_drone::types::vector_t::Zero();

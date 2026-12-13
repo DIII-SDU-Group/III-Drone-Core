@@ -57,7 +57,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): target_z_velocity must be non-negative."
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target_z_velocity must be non-negative");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "target_z_velocity must be non-negative");
         return false;
     }
 
@@ -66,7 +66,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): push_upwards_acceleration must be finite and non-negative."
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("push_upwards_acceleration must be finite and non-negative");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "push_upwards_acceleration must be finite and non-negative");
         return false;
     }
 
@@ -75,7 +75,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): target_type must be TARGET_TYPE_CABLE."
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target_type must be TARGET_TYPE_CABLE");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "target_type must be TARGET_TYPE_CABLE");
         return false;
     }
 
@@ -84,7 +84,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): reference_frame_id must be gripper_frame_id."
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("reference_frame_id must be gripper_frame_id");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "reference_frame_id must be gripper_frame_id");
         return false;
     }
 
@@ -111,7 +111,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             );
         } else {
             // One decision, one line: handleGoal logs the rejection with this reason.
-            iii_drone::control::maneuver::NoteGoalRejectionReason(
+            iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY,
                 "the drone is not on target cable %d (awareness target %d)",
                 params.target_cable_id, drone_awareness.target_adapter().target_id());
             return false;
@@ -548,6 +548,8 @@ bool HoverOnCableManeuverServer::hasFailed(Maneuver &) {
 
     std::lock_guard<std::mutex> lock(push_mutex_);
     if (push_ && !push_->established() && push_rise_guard_.tripped()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED,
+            "push failed: the vehicle rose before the push was established (nothing holds it at the conductor)");
         RCLCPP_ERROR(
             node()->get_logger(),
             "HoverOnCableManeuverServer::hasFailed(): push failed: the vehicle rose before the push was "
@@ -567,6 +569,9 @@ bool HoverOnCableManeuverServer::hasFailed(Maneuver &) {
             setpoint ? std::chrono::duration<double>(now - setpoint->received_at).count() : -1.0,
             setpoint ? setpoint->thrust_up : 0.0,
             setpoint ? setpoint->acceleration_up : 0.0);
+        noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED, std::string("push failed: ") + (push_->pushingLost()
+            ? "PX4 stopped applying it (landed, maybe landed, ground contact or no thrust); "
+            : "PX4 did not apply it (airborne with thrust) within the timeout; ") + px4);
         RCLCPP_ERROR(
             node()->get_logger(),
             "HoverOnCableManeuverServer::hasFailed(): push failed: %s (acceleration %.2f of %.2f m/s^2); %s.",
@@ -591,6 +596,8 @@ void HoverOnCableManeuverServer::publishResultAndFinalize(
 
     auto goal_handle = std::static_pointer_cast<rclcpp_action::ServerGoalHandle<HoverOnCable>>(maneuver.goal_handle());
     auto result = std::make_shared<HoverOnCable::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
 
     switch (maneuver_result_type){
 

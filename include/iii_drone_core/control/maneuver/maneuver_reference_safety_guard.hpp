@@ -11,6 +11,7 @@
 
 #include <iii_drone_core/control/reference.hpp>
 #include <iii_drone_core/control/maneuver/stream_clock.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 
 namespace iii_drone::control::maneuver {
 
@@ -36,6 +37,9 @@ enum class ManeuverReferenceSafetyDecision {
 struct ManeuverReferenceSafetyEvaluation {
     ManeuverReferenceSafetyDecision decision = ManeuverReferenceSafetyDecision::HOLD_LAST;
     std::string reason;
+    // With BEGIN_STOP: the fault's stable code (ManeuverReasonCode
+    // CONTINUITY_REJECT for a continuity violation, REFERENCE_LOSS otherwise).
+    std::string reason_code;
     double reference_age_s = 0.0;
     // How far apart the producer stamped the previous and this reference (its
     // own clock; NaN when either has no stamp). Against reference_age_s (the
@@ -112,7 +116,8 @@ public:
 private:
     ManeuverReferenceSafetyEvaluation latchFault(
         ManeuverReferenceSafetyEvaluation evaluation,
-        std::string reason
+        std::string reason,
+        std::string reason_code = ReasonCode::REFERENCE_LOSS
     );
 
     // The configuration of the current evaluation; false when it is invalid.
