@@ -30,6 +30,7 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -82,6 +83,31 @@ std::vector<std::string> ThreadNames() {
 
 size_t ThreadCount() {
     return ThreadNames().size();
+}
+
+// The thread list once at most `expected` threads remain, or after 3 s. A
+// thread just joined can still be listed for a moment while the kernel
+// finishes its exit (pthread_join returns when its tid is cleared).
+std::vector<std::string> SettledThreadNames(size_t expected) {
+    auto names = ThreadNames();
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (names.size() > expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(20ms);
+        names = ThreadNames();
+    }
+    return names;
+}
+
+// The threads in `after` that are not in `before` (by tid), for the message.
+std::string NewThreads(const std::vector<std::string> & before, const std::vector<std::string> & after) {
+    std::string added;
+    for (const auto & thread : after) {
+        const std::string tid = thread.substr(0, thread.find(' '));
+        bool known = false;
+        for (const auto & old : before) known = known || old.substr(0, old.find(' ')) == tid;
+        if (!known) added += "\n  " + thread;
+    }
+    return added;
 }
 
 // Runs `body` on a thread of its own and aborts the process, listing its
@@ -252,6 +278,14 @@ public:
                 node_.get(), awareness_, configuration_,
                 node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive));
         }
+        job_timer_ = node_->create_wall_timer(2ms, [this]() {
+            std::function<void()> job;
+            {
+                std::lock_guard<std::mutex> lock(job_mutex_);
+                job.swap(job_);
+            }
+            if (job) job();
+        });
         executor_ = std::make_shared<iii_drone::utils::MultiThreadedExecutor>(rclcpp::ExecutorOptions(), 2);
         executor_->add_node(node_->get_node_base_interface());
     }
@@ -282,8 +316,36 @@ public:
         spinner_.join();
     }
 
+    // Runs `body` as a callback of the node's default (MutuallyExclusive)
+    // group while the node spins: where the controller's lifecycle services
+    // run its transitions, never beside the handler's default-group
+    // callbacks (which use what Stop() resets). A timer made with the node,
+    // like the lifecycle services, takes the job: an entity added for each
+    // job from this thread could wait on a wake-up the middleware loses.
+    void onExecutor(const std::function<void()> & body) {
+        if (!spinner_.joinable()) {
+            body();
+            return;
+        }
+        auto done = std::make_shared<std::promise<void>>();
+        auto finished = done->get_future();
+        {
+            std::lock_guard<std::mutex> lock(job_mutex_);
+            job_ = [body, done]() {
+                body();
+                done->set_value();
+            };
+        }
+        finished.wait();
+    }
+
+    void activate() { onExecutor([this]() { activateHere(); }); }
+    void deactivate() { onExecutor([this]() { deactivateHere(); }); }
+    void startAwareness() { onExecutor([this]() { awareness_->Start(); }); }
+    void stopAwareness() { onExecutor([this]() { awareness_->Stop(); }); }
+
     // ManeuverControllerNode::on_activate / on_deactivate, in their order.
-    void activate() {
+    void activateHere() {
         awareness_->Start();
         if (scheduler_) {
             scheduler_->Start();
@@ -292,7 +354,7 @@ public:
                 std::make_shared<TestManeuverServer>(node_.get()));
         }
     }
-    void deactivate() {
+    void deactivateHere() {
         if (scheduler_) {
             scheduler_->UnregisterManeuverServer(iii_drone::control::maneuver::MANEUVER_TYPE_CABLE_TAKEOFF);
             scheduler_->Stop();
@@ -310,6 +372,9 @@ private:
     std::shared_ptr<iii_drone::utils::MultiThreadedExecutor> executor_;
     std::thread spinner_;
     std::atomic<bool> spun_out_{true};
+    rclcpp::TimerBase::SharedPtr job_timer_;
+    std::mutex job_mutex_;
+    std::function<void()> job_;
 };
 
 class LifecycleRestart : public ::testing::Test {
@@ -347,7 +412,7 @@ TEST_F(LifecycleRestart, AwarenessBackToBackCyclesLeaveNoThreadUnderLoad) {
     Controller controller("lifecycle_restart_back_to_back", false);
     controller.awareness().Start();
     controller.awareness().Stop();
-    const size_t baseline = ThreadCount();
+    const auto baseline = ThreadNames();
     {
         CpuStress stress;
         const int cycles = Cycles(300);
@@ -358,13 +423,16 @@ TEST_F(LifecycleRestart, AwarenessBackToBackCyclesLeaveNoThreadUnderLoad) {
             }
         });
     }
-    EXPECT_EQ(ThreadCount(), baseline);
+    const auto after = SettledThreadNames(baseline.size());
+    EXPECT_EQ(after.size(), baseline.size()) << "new threads:" << NewThreads(baseline, after);
 }
 
 // The maneuver controller's activate/deactivate (awareness handler,
 // scheduler, a registered maneuver server) in random orders, including a
 // second Start() or Stop() (refused, logged), while the node's executor
-// spins and PX4 data streams in. No hang, no thread left behind.
+// spins and PX4 data streams in. Each transition runs on the node's executor
+// in the default group, as the lifecycle service runs it in the controller.
+// No hang, no thread left behind.
 TEST_F(LifecycleRestart, ControllerCyclesInAnyOrderLeaveNoThreadUnderLoad) {
     FakePx4Stream px4("lifecycle_restart_any_order");
     Controller controller("lifecycle_restart_any_order", true);
@@ -391,7 +459,7 @@ TEST_F(LifecycleRestart, ControllerCyclesInAnyOrderLeaveNoThreadUnderLoad) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(random() % 30));
                         break;
                     case 2:  // a second Start() or Stop() of the handler is refused
-                        if (active) controller.awareness().Start(); else controller.awareness().Stop();
+                        if (active) controller.startAwareness(); else controller.stopAwareness();
                         break;
                     default:  // deactivate, activate at once (Supervision's recovery)
                         if (active) { controller.deactivate(); controller.activate(); }
@@ -401,7 +469,6 @@ TEST_F(LifecycleRestart, ControllerCyclesInAnyOrderLeaveNoThreadUnderLoad) {
             if (active) controller.deactivate();
         });
     }
-    std::this_thread::sleep_for(100ms);
-    EXPECT_EQ(ThreadCount(), baseline);
+    EXPECT_EQ(SettledThreadNames(baseline).size(), baseline);
     WithinOrAbort(60s, "controller teardown", [&]() { controller.stopSpinning(); });
 }
