@@ -703,6 +703,7 @@ bool FlyToObjectManeuverServer::hasFailed(Maneuver & maneuver) {
     }
 
     if (!cda_handler->offboard()) {
+        noteNotInControl();
         logNotOffboard("FlyToObjectManeuverServer::hasFailed(): Drone is not in offboard mode, returning true.");
         return true;
     }

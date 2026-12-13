@@ -555,6 +555,7 @@ bool CableTakeoffManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (!cda_handler->offboard()) {
+        noteNotInControl();
         logNotOffboard("CableTakeoffManeuverServer::hasFailed(): Drone is not offboard.");
         return true;
     }

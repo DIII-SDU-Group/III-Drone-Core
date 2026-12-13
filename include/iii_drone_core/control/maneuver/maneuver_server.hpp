@@ -304,6 +304,9 @@ namespace maneuver {
          */
         void noteAndPublishFailure(const std::string & code, const std::string & reason) const;
 
+        /** Notes NOT_IN_CONTROL as the running execution's failure (from hasFailed). */
+        void noteNotInControl() const;
+
         /** The first failure noted in the running execution (empty: none). */
         ReasonNote noted_failure() const;
 
