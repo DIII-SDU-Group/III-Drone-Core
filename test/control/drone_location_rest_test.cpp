@@ -1,14 +1,11 @@
-// The awareness's has_found_initial_location_ is set by the first update that
-// determines a location and kept until the handler stops or starts again.
-// Until 2026-12-13 the fallback for a disarmed vehicle off the cable and above
-// the landed threshold (on a conductor without a latch, a structure, higher
-// terrain) cleared the flag whenever it was set, so it flipped on every vehicle
-// status and every odometry update while the location stayed ON_GROUND. The
-// ground estimator then sampled only while it was set, checked just before the
-// odometry update's own location update: with one status per odometry sample
-// it found the flag cleared at every sample and never evaluated the rest (N87,
-// the 3-of-6 flaky AwarenessRecompute ground test). The estimator no longer
-// reads the flag; this test keeps the flag itself stable.
+// A disarmed vehicle off the cable and above the landed threshold (on a
+// conductor without a latch, a structure, higher terrain) is ON_GROUND after
+// every vehicle status and every odometry update, and the ground estimator
+// evaluates its rest. Until 2026-12-13 the location fallback for such a rest
+// also flipped a has_found_initial_location_ flag on every update; the ground
+// estimator sampled only while it was set and, with one status per odometry
+// sample, never evaluated the rest (N87, the 3-of-6 flaky AwarenessRecompute
+// ground test). The estimator no longer reads it and the flag is removed.
 //
 // Fed in strict lock step: one status, then one odometry sample, each applied
 // before the next is sent; wall time only decides when a lost best-effort
@@ -33,11 +30,7 @@
 #include <px4_msgs/msg/vehicle_status.hpp>
 
 #include <iii_drone_configuration/configuration.hpp>
-#define private public
-#define protected public
 #include <iii_drone_core/control/combined_drone_awareness_handler.hpp>
-#undef protected
-#undef private
 #include "../ros_test_isolation.hpp"
 
 using namespace std::chrono_literals;
@@ -47,7 +40,7 @@ using iii_drone::control::CombinedDroneAwarenessHandler;
 
 namespace {
 
-rclcpp::Parameter flagParameter(const std::string & name) {
+rclcpp::Parameter restParameter(const std::string & name) {
     if (name.rfind("/tf/", 0) == 0) return rclcpp::Parameter(name, std::string("frame"));
     if (name.find("cable_latch_confirm_min_frames") != std::string::npos) return rclcpp::Parameter(name, 4);
     if (name.find("cable_latch_confirm_min_duration_s") != std::string::npos) return rclcpp::Parameter(name, 2.5);
@@ -89,10 +82,10 @@ public:
                 "/control/maneuver_controller/cable_latch_use_closed_window",
                 "/tf/cable_gripper_frame_id", "/tf/drone_frame_id",
                 "/tf/ground_frame_id", "/tf/world_frame_id"}) {
-            entries.push_back({parameter, flagParameter(parameter).get_type()});
+            entries.push_back({parameter, restParameter(parameter).get_type()});
         }
         auto configuration = std::make_shared<iii_drone::configuration::Configuration>(
-            name, entries, flagParameter);
+            name, entries, restParameter);
         awareness_ = std::make_shared<CombinedDroneAwarenessHandler>(
             configuration, std::make_shared<tf2_ros::Buffer>(node_->get_clock()), node_.get());
         awareness_->Start();
@@ -114,18 +107,10 @@ public:
     }
 
     ~LockStepAwareness() {
-        stopSpinning();
-        if (started_) awareness_->Stop();
-    }
-
-    // Lifecycle transitions run on the node's executor in the maneuver
-    // controller, never beside it: stop spinning before Stop()/Start().
-    void stopSpinning() {
-        if (!spinner_.joinable()) return;
         executor_->cancel();
         spinner_.join();
+        awareness_->Stop();
     }
-    void stop() { awareness_->Stop(); started_ = false; }
 
     // One status, then (after after_status) one odometry sample 10 ms of
     // sample time later; the local position goes with the first step only.
@@ -190,7 +175,6 @@ public:
     }
 
     CombinedDroneAwarenessHandler & awareness() { return *awareness_; }
-    bool flag() const { return awareness_->has_found_initial_location_.Load(); }
 
 private:
     rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
@@ -204,49 +188,37 @@ private:
     uint64_t sample_us_ = 1000000;
     int steps_ = 0;
     bool local_sent_ = false;
-    bool started_ = true;
 };
 
 }  // namespace
 
 // A disarmed rest on a conductor 2.3 m up after a flight (landed threshold 0.5
-// m here): the flag stays set after every status and every odometry update,
-// the location stays ON_GROUND, and the ground estimator evaluates the rest
-// (not learned: above the rise limit after a flight).
-TEST(DroneLocationFlag, StaysSetForADisarmedRestAboveTheLandedThreshold) {
+// m here): the location is ON_GROUND after every status and every odometry
+// update, and the ground estimator evaluates the rest (not learned: above the
+// rise limit after a flight), keeping the ground at 0 m.
+TEST(DroneLocationRest, ADisarmedRestAboveTheLandedThresholdIsOnGroundAndEvaluated) {
     RclcppScope rclcpp_scope;
-    LockStepAwareness lock_step("drone_location_flag_rest_test");
+    LockStepAwareness lock_step("drone_location_rest_test");
     for (int i = 0; i < 30; ++i) ASSERT_TRUE(lock_step.step(false, 0.0)) << "ground step " << i;
-    EXPECT_TRUE(lock_step.flag());
+    EXPECT_EQ(lock_step.awareness().adapter().drone_location(), DRONE_LOCATION_ON_GROUND);
     for (int i = 0; i < 20; ++i) ASSERT_TRUE(lock_step.step(true, 6.0)) << "flight step " << i;
     EXPECT_EQ(lock_step.awareness().adapter().drone_location(), DRONE_LOCATION_IN_FLIGHT);
-    int cleared_after_status = 0;
-    int cleared_after_odometry = 0;
-    int not_on_ground = 0;
+    int not_on_ground_after_status = 0;
+    int not_on_ground_after_odometry = 0;
     for (int i = 0; i < 40; ++i) {
-        ASSERT_TRUE(lock_step.step(false, 2.3, [&] { if (!lock_step.flag()) ++cleared_after_status; }))
-            << "rest step " << i;
-        if (!lock_step.flag()) ++cleared_after_odometry;
-        if (lock_step.awareness().adapter().drone_location() != DRONE_LOCATION_ON_GROUND) ++not_on_ground;
+        ASSERT_TRUE(lock_step.step(false, 2.3, [&] {
+            if (lock_step.awareness().adapter().drone_location() != DRONE_LOCATION_ON_GROUND) {
+                ++not_on_ground_after_status;
+            }
+        })) << "rest step " << i;
+        if (lock_step.awareness().adapter().drone_location() != DRONE_LOCATION_ON_GROUND) {
+            ++not_on_ground_after_odometry;
+        }
     }
-    EXPECT_EQ(cleared_after_status, 0);
-    EXPECT_EQ(cleared_after_odometry, 0);
-    EXPECT_EQ(not_on_ground, 0);
+    EXPECT_EQ(not_on_ground_after_status, 0);
+    EXPECT_EQ(not_on_ground_after_odometry, 0);
     const std::string description = lock_step.awareness().GroundEstimateDescription();
     EXPECT_NE(description.find("not learned"), std::string::npos) << description;
+    EXPECT_NE(description.find("after a flight"), std::string::npos) << description;
     EXPECT_NEAR(lock_step.awareness().adapter().ground_altitude_estimate(), 0.0, 1e-5);
-}
-
-// A stop (lifecycle deactivate) clears the flag, and so does the next start:
-// the location is then found afresh. (A Stop -> Start -> Stop cycle in one test
-// process hangs at process exit in about 4 of 10 runs under load, independent
-// of this flag; reported separately, so Start is not exercised here.)
-TEST(DroneLocationFlag, IsClearedByStop) {
-    RclcppScope rclcpp_scope;
-    LockStepAwareness lock_step("drone_location_flag_restart_test");
-    for (int i = 0; i < 5; ++i) ASSERT_TRUE(lock_step.step(false, 0.0)) << "step " << i;
-    EXPECT_TRUE(lock_step.flag());
-    lock_step.stopSpinning();
-    lock_step.stop();
-    EXPECT_FALSE(lock_step.flag());
 }
