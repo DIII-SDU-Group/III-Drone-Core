@@ -443,6 +443,65 @@ namespace maneuver {
             return in_hold_check_or_passed || pushing_with_confirmed_latch;
         }
 
+        /**
+         * How long the pre-failure CLOSED re-check waits for a board frame
+         * received after contact (1.5 board periods; the board reports at
+         * 1 Hz), holding the push ramped down to hover meanwhile.
+         */
+        constexpr double kRecheckFreshFrameWaitS = 1.5;
+
+        /**
+         * @brief Whether the pre-failure CLOSED re-check must wait for the
+         * board's next frame before it judges the gripper: no frame has
+         * arrived since contact and the last one is not a fresh CLOSED. That
+         * frame predates contact and says nothing about a latch since: the
+         * gripper latches 0.1 to 1.2 s after contact and the board reports it
+         * up to a period later (soak-4b S018: latched 0.25 s after contact,
+         * CLOSED reported 0.85 s after contact).
+         */
+        inline bool RecheckAwaitsFreshFrame(bool frame_since_contact, bool last_frame_closed_fresh) {
+            return !frame_since_contact && !last_frame_closed_fresh;
+        }
+
+        enum class RecheckWait { kWait, kDecide, kBoardSilent };
+
+        /**
+         * @brief The waiting re-check: decide once a frame has arrived since
+         * contact; after wait_s without one the board is silent and the
+         * gripper is not known to be CLOSED (the landing fails, never Lands).
+         */
+        inline RecheckWait RecheckWaitDecision(bool frame_since_contact, double waited_s, double wait_s) {
+            if (frame_since_contact) return RecheckWait::kDecide;
+            if (waited_s >= wait_s) return RecheckWait::kBoardSilent;
+            return RecheckWait::kWait;
+        }
+
+        enum class LandingFailureRoute { kFailNow, kRoute, kAlreadyHandled };
+
+        /**
+         * @brief Where a failure the maneuver's checks find (hasFailed: the
+         * V gate and the other safety margins, the target lost, the gripper
+         * no longer commanded CLOSE) goes. In the approach the landing fails
+         * at once. From contact on it goes through the latch phase's own
+         * failure path: the push ramped down to hover and the pre-failure
+         * CLOSED re-check (rework E), never a direct failure with the push
+         * still commanded (it then cut from up to 1.3 x hover thrust to the
+         * position hold). A re-check already under way handles it. A routed
+         * failure the reference loop has not taken up within
+         * pending_limit_s fails at once (no reference is computed any more).
+         */
+        inline LandingFailureRoute RouteLandingFailure(
+            bool latch_phase_started,
+            bool recheck_under_way,
+            double pending_s,
+            double pending_limit_s
+        ) {
+            if (!latch_phase_started) return LandingFailureRoute::kFailNow;
+            if (recheck_under_way) return LandingFailureRoute::kAlreadyHandled;
+            if (pending_s > pending_limit_s) return LandingFailureRoute::kFailNow;
+            return LandingFailureRoute::kRoute;
+        }
+
     }  // namespace detail
 
     /**
@@ -657,7 +716,7 @@ namespace maneuver {
          *   position on the vehicle's own thrust (the push ramped down first)
          *   and fail the landing. Never a Land.
          */
-        enum class LatchPhase { kApproach, kPush, kHoldCheck, kPassed, kFailed };
+        enum class LatchPhase { kApproach, kPush, kRecheckWait, kHoldCheck, kPassed, kFailed };
 
         /**
          * @brief Every landing, push, rise-guard, stall, latch and hold-check
@@ -698,8 +757,19 @@ namespace maneuver {
          * check if the gripper still reports CLOSED (at most
          * cable_hold_check_max_reentries times), otherwise fails the landing.
          */
+        /** The re-check's decision itself (recheckOrFail once a fresh frame is in, or none came). */
+        Reference decideRecheck(const State & state, std::chrono::steady_clock::time_point now,
+            double from_acceleration, const std::string & reason, const std::string & code);
+        /** kRecheckWait: the push ramped down to hover while the re-check waits for a board frame. */
+        Reference recheckWaitReference(const State & state, std::chrono::steady_clock::time_point now);
+        /**
+         * @brief A failure hasFailed found: true when the maneuver fails now
+         * (the approach), false when the latch phase takes it up
+         * (detail::RouteLandingFailure).
+         */
+        bool failOrRouteToLatchPhase(const std::string & code, const std::string & reason, bool recheck = true);
         Reference recheckOrFail(const State & state, std::chrono::steady_clock::time_point now,
-            double from_acceleration, const std::string & reason);
+            double from_acceleration, const std::string & reason, const std::string & code = std::string());
 
         /** The approach reference (the line PID). */
         Reference computeApproachReference(const State & state);
@@ -718,7 +788,8 @@ namespace maneuver {
         double latchPhaseAcceleration() const;
         Reference latchPushReference(const State & state, std::chrono::steady_clock::time_point now);
         Reference holdCheckReference(const State & state, std::chrono::steady_clock::time_point now);
-        void failLatchPhase(const State & state, const std::string & reason);
+        /** code: the ManeuverReasonCode the landing then ends with (empty: MANEUVER_FAILED). */
+        void failLatchPhase(const State & state, const std::string & reason, const std::string & code = std::string());
         /** The failed latch phase's reference: the push ramped down, then the position hold. */
         Reference failureReference(const State & state, std::chrono::steady_clock::time_point now);
 
@@ -731,6 +802,25 @@ namespace maneuver {
         std::chrono::steady_clock::time_point latch_push_started_at_{};
         // Why the latch phase began (the contact cause), for the margin lines.
         std::string latch_push_cause_;
+        // kRecheckWait: why the re-check runs, since when it waits, and the
+        // push's ramp down to hover meanwhile.
+        std::string recheck_wait_reason_;
+        // The waiting re-check's failure code (a routed failure's own, else
+        // MANEUVER_FAILED; a silent board without one: GRIPPER_NOT_READY).
+        std::string recheck_wait_code_;
+        std::chrono::steady_clock::time_point recheck_wait_since_{};
+        CableHoldCheck::AccelerationRamp recheck_wait_ramp_;
+        // A failure hasFailed routed to the latch phase, taken up by the
+        // next reference (latchPhaseReference); guarded by latch_phase_mutex_.
+        // recheck false: no CLOSED re-check (the gripper is no longer
+        // commanded CLOSE: never back into the hold check), only the ramp-down.
+        std::optional<std::string> routed_failure_;
+        // Its ManeuverReasonCode: the landing ends with it if the re-check fails.
+        std::string routed_failure_code_;
+        bool routed_failure_recheck_ = true;
+        // The code the failed latch phase ends the landing with (noteFailure).
+        std::string latch_phase_failure_code_;
+        std::chrono::steady_clock::time_point routed_failure_since_{};
 
         /**
          * @brief What the safety-margin failure lines report about the

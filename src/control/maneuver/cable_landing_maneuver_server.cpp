@@ -535,6 +535,12 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         latch_failure_ramping_ = false;
         latch_phase_failure_.clear();
         latch_phase_failure_logged_ = false;
+        routed_failure_.reset();
+        routed_failure_code_ = iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED;
+        latch_phase_failure_code_ = iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED;
+        recheck_wait_reason_.clear();
+        recheck_wait_code_ = iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED;
+        recheck_wait_ramp_ = CableHoldCheck::AccelerationRamp();
         latch_phase_success_logged_ = false;
         // The hold check refers its thrust stages to the hover thrust of the
         // free flight before the landing (PX4's estimate drifts against the
@@ -1223,7 +1229,10 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
             latch_failure_ramping_ = false;
         }
         if (latch_phase_ == LatchPhase::kFailed) {
-            noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED, latch_phase_failure_);
+            // The code of the failure that ended the latch phase (a routed
+            // failure keeps its own; a silent board at the re-check is
+            // GRIPPER_NOT_READY; otherwise MANEUVER_FAILED).
+            noteFailure(latch_phase_failure_code_, latch_phase_failure_);
             if (!latch_phase_failure_logged_) {
                 latch_phase_failure_logged_ = true;
                 RCLCPP_ERROR(
@@ -1278,26 +1287,28 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     // above still bounds the landing.
     if (cda_handler->gripper_evidence().CommandedNotClose(vehicle_now()) &&
         !cda_handler->gripper_latched()) {
-        noteFailure(iii_drone::control::maneuver::ReasonCode::GRIPPER_NOT_READY,
-            "the gripper is no longer commanded CLOSE: " + cda_handler->gripper_cable_landing_refusal());
-        RCLCPP_ERROR(
+        RCLCPP_ERROR_THROTTLE(
             node()->get_logger(),
+            *node()->get_clock(),
+            1000,
             "CableLandingManeuverServer::hasFailed(): The gripper is no longer commanded CLOSE: %s",
             cda_handler->gripper_cable_landing_refusal().c_str()
         );
-        return true;
+        return failOrRouteToLatchPhase(iii_drone::control::maneuver::ReasonCode::GRIPPER_NOT_READY,
+            "the gripper is no longer commanded CLOSE: " + cda_handler->gripper_cable_landing_refusal(), false);
     }
 
     Reference target_reference = getUpdatedTargetReference(cda_handler->GetState());
 
     if (cda_handler->on_cable()) {
         if (cda_handler->on_cable_id() != target_adapter_->target_id()) {
-            noteFailure(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the vehicle is on a cable other than its target");
-            RCLCPP_WARN(
+            RCLCPP_WARN_THROTTLE(
                 node()->get_logger(),
+                *node()->get_clock(),
+                1000,
                 "CableLandingManeuverServer::hasFailed(): Drone is on cable but the on cable id is wrong."
             );
-            return true;
+            return failOrRouteToLatchPhase(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the vehicle is on a cable other than its target");
         }
 
         return false;
@@ -1339,12 +1350,13 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (cda_handler->target_adapter() != target_adapter_) {
-        noteFailure(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the awareness target changed during the landing");
-        RCLCPP_WARN(
+        RCLCPP_WARN_THROTTLE(
             node()->get_logger(),
+            *node()->get_clock(),
+            1000,
             "CableLandingManeuverServer::hasFailed(): Target adapter does not match."
         );
-        return true;
+        return failOrRouteToLatchPhase(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the awareness target changed during the landing");
     }
 
     // Once the board has confirmed the latch, the push, the hold check and
@@ -1364,13 +1376,22 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     if (latch_confirmed_in_latch_phase) {
         return false;
     }
+    {
+        // The re-check waits for the board's next frame: it decides.
+        std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        if (latch_phase_ == LatchPhase::kRecheckWait) {
+            return false;
+        }
+    }
 
     if (!cda_handler->target_position_known() && !line_pid_has_last_cable_pose_) {
-        RCLCPP_WARN(
+        RCLCPP_WARN_THROTTLE(
             node()->get_logger(),
+            *node()->get_clock(),
+            1000,
             "CableLandingManeuverServer::hasFailed(): Target position is not known."
         );
-        return true;
+        return failOrRouteToLatchPhase(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the conductor's position is not known");
     }
 
     if (!cda_handler->target_position_known() && line_pid_has_last_cable_pose_) {
@@ -1383,11 +1404,14 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (has_failed_) {
-        RCLCPP_WARN(
+        RCLCPP_WARN_THROTTLE(
             node()->get_logger(),
+            *node()->get_clock(),
+            1000,
             "CableLandingManeuverServer::hasFailed(): Has failed flag is set."
         );
-        return true;
+        return failOrRouteToLatchPhase(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED,
+            "the landing's reference could not be computed (has-failed flag)");
     }
 
     bool latch_phase_started = false;
@@ -1400,14 +1424,68 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
         target_reference,
         latch_phase_started
     )) {
-        RCLCPP_WARN(
+        RCLCPP_WARN_THROTTLE(
             node()->get_logger(),
+            *node()->get_clock(),
+            1000,
             "CableLandingManeuverServer::hasFailed(): Drone is not within safety margins."
         );
-        return true;
+        return failOrRouteToLatchPhase(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED,
+            "a safety margin failed (see the line before: the V gate, or the conductor not placeable in the gripper frame)");
     }
 
     return false;
+
+}
+
+bool CableLandingManeuverServer::failOrRouteToLatchPhase(
+    const std::string & code, const std::string & reason, bool recheck) {
+
+    std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+    const auto now = vehicle_now();
+    const double pending_s = routed_failure_
+        ? std::chrono::duration<double>(now - routed_failure_since_).count() : 0.0;
+    // The reference loop takes a routed failure up within a period or two.
+    constexpr double kRoutedFailurePendingLimitS = 1.0;
+    switch (detail::RouteLandingFailure(
+        latch_phase_ != LatchPhase::kApproach,
+        latch_phase_ == LatchPhase::kRecheckWait || latch_phase_ == LatchPhase::kFailed,
+        pending_s, kRoutedFailurePendingLimitS)) {
+        case detail::LandingFailureRoute::kFailNow:
+            // The approach (or a routed failure nobody took up): this failure
+            // ends the landing with its own code; noteFailure keeps the first.
+            if (routed_failure_) {
+                noteFailure(routed_failure_code_, *routed_failure_);
+            }
+            noteFailure(code, reason);
+            if (routed_failure_) {
+                RCLCPP_ERROR(
+                    node()->get_logger(),
+                    "CableLandingManeuverServer::hasFailed(): %s; no reference took the failure up within %.1f s: "
+                    "the landing fails now.",
+                    routed_failure_->c_str(), kRoutedFailurePendingLimitS
+                );
+            }
+            return true;
+        case detail::LandingFailureRoute::kRoute:
+            if (!routed_failure_) {
+                routed_failure_ = reason;
+                routed_failure_code_ = code;
+                routed_failure_recheck_ = recheck;
+                routed_failure_since_ = now;
+                RCLCPP_WARN(
+                    node()->get_logger(),
+                    "CableLandingManeuverServer::hasFailed(): %s during the latch phase (%.2f s after contact): "
+                    "ending it through the push's ramp-down to hover%s.",
+                    reason.c_str(), std::chrono::duration<double>(now - latch_push_started_at_).count(),
+                    recheck ? " and the CLOSED re-check" : " (no CLOSED re-check: the gripper is not commanded CLOSE)"
+                );
+            }
+            return false;
+        case detail::LandingFailureRoute::kAlreadyHandled:
+        default:
+            return false;
+    }
 
 }
 

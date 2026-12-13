@@ -160,6 +160,9 @@ namespace control {
 
         bool HasStatus() const { return status_received_at_.has_value(); }
 
+        /** When the last board frame was received (none: no frame yet). */
+        std::optional<Clock::time_point> LastStatusAt() const { return status_received_at_; }
+
         /** The last status said CLOSED (however old). */
         bool LastStatusClosed() const { return status_closed_.value_or(false); }
 
