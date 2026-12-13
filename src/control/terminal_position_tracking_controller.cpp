@@ -1,4 +1,5 @@
 #include <iii_drone_core/control/terminal_position_tracking_controller.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -137,7 +138,7 @@ bool TerminalPositionTrackingController::Update(
         return fail("terminal fault stop already owns the command", output, failure_reason);
     }
     if (!std::isfinite(safe_offset_radius_m) || safe_offset_radius_m < 0.0) {
-        return fail("cable clearance leaves no valid terminal correction authority", output, failure_reason);
+        return failClearance("cable clearance leaves no valid terminal correction authority", output, failure_reason);
     }
     const vector_t measured_position = state.position();
     const vector_t measured_velocity = state.velocity();
@@ -211,7 +212,7 @@ bool TerminalPositionTrackingController::Update(
         }
         if (safe_offset_radius_m + kOffsetNumericToleranceM < emitted_offset_.norm() ||
             (segment_.active && safe_offset_radius_m + kOffsetNumericToleranceM < segment_.target.norm())) {
-            return fail("terminal cable clearance shrank below the active correction path"
+            return failClearance("terminal cable clearance shrank below the active correction path"
                 " (safe radius " + std::to_string(safe_offset_radius_m) +
                 " m, emitted offset " + std::to_string(emitted_offset_.norm()) +
                 " m, segment target " + std::to_string(segment_.active ? segment_.target.norm() : 0.0) +
@@ -372,8 +373,19 @@ bool TerminalPositionTrackingController::fail(
     Reference & output,
     std::string & failure_reason
 ) {
+    failure_code_ = iii_drone::control::maneuver::ReasonCode::TERMINAL_TRACKING_FAILED;
     failure_reason = reason;
     output = last_output_;
+    return false;
+}
+
+bool TerminalPositionTrackingController::failClearance(
+    const std::string & reason,
+    Reference & output,
+    std::string & failure_reason
+) {
+    fail(reason, output, failure_reason);
+    failure_code_ = iii_drone::control::maneuver::ReasonCode::TERMINAL_CLEARANCE_EXHAUSTED;
     return false;
 }
 

@@ -63,11 +63,15 @@ public:
     void Fail(const std::string & reason);
     Phase phase() const;
     std::string failureReason() const;
+    // The failure's stable code (ManeuverReasonCode TERMINAL_CLEARANCE_EXHAUSTED
+    // or TERMINAL_TRACKING_FAILED; empty while tracking).
+    std::string failureCode() const;
     Reference lastCommand() const;
     Reference nominalReference() const;
 
 private:
-    void beginFailure(const std::string & reason, const rclcpp::Time & now);
+    void beginFailure(const std::string & reason, const rclcpp::Time & now,
+        const std::string & code = "");
 
     mutable std::mutex mutex_;
     Reference nominal_;
@@ -80,6 +84,7 @@ private:
     Reference last_command_;
     Phase phase_ = Phase::Tracking;
     std::string failure_reason_;
+    std::string failure_code_;
     // One fault-only record; never copied into the published reference stream.
     std::string last_freshness_diagnostic_;
 };

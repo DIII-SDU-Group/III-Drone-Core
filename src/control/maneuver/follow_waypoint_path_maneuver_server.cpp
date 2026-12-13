@@ -148,12 +148,12 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
     const CombinedDroneAwarenessAdapter & awareness
 ) const {
     if (maneuver.maneuver_type() != MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH) {
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver type is not MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH");
         return false;
     }
     if (!isFlightCapable(awareness) || !awareness.offboard()) {
         RCLCPP_WARN(node()->get_logger(), "FollowWaypointPath: drone is not ready for position flight");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed, flying with a valid position and under offboard control");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the aircraft is not armed, flying with a valid position and under offboard control");
         return false;
     }
     {
@@ -166,7 +166,7 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
                 fly_to_position->second)->HasPendingBlendHandover()) {
             RCLCPP_WARN(node()->get_logger(),
                 "FollowWaypointPath: refusing to take over a blended FlyToPosition in motion");
-            iii_drone::control::maneuver::NoteGoalRejectionReason(
+            iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS,
                 "a blended FlyToPosition (blend_to_next) can only hand over to another FlyToPosition");
             return false;
         }
@@ -187,7 +187,7 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
     try {
         waypoints = transformWaypoints(params);
     } catch (const std::exception & error) {
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID,
             "the waypoints cannot be transformed into the world frame for the conductor guard: %s",
             error.what());
         return false;
@@ -205,7 +205,7 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
         }
         return true;
     }
-    iii_drone::control::maneuver::NoteGoalRejectionReason(
+    iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::STRAIGHT_PATH_CONDUCTOR_GUARD,
         "entry leg to the first waypoint %s", rejection->c_str());
     return false;
 }
@@ -276,7 +276,9 @@ void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
         );
     } catch (const std::exception & error) {
         has_failed_ = true;
-        RCLCPP_ERROR(node()->get_logger(), "FollowWaypointPath planning failed: %s", error.what());
+        noteFailure(iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED, std::string("waypoint path planning failed: ") + error.what());
+        RCLCPP_ERROR(node()->get_logger(), "FollowWaypointPath planning failed [reason_code=%s]: %s",
+            iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED.c_str(), error.what());
     }
     awareness_handler()->ClearTarget();
 }
@@ -441,6 +443,7 @@ Reference FollowWaypointPathManeuverServer::computeReference(const State & state
                 return terminal_hold_->GetReference();
             } catch (const std::exception & error) {
                 has_failed_ = true;
+                noteFailure(iii_drone::control::maneuver::ReasonCode::TERMINAL_TRACKING_FAILED, std::string("terminal tracking could not start: ") + error.what());
                 RCLCPP_ERROR(node()->get_logger(),  // log: once-per-goal (the maneuver fails)
                     "FollowWaypointPath terminal tracking failed to start: %s", error.what());
             }
@@ -550,17 +553,27 @@ bool FollowWaypointPathManeuverServer::hasFailed(Maneuver &) {
         if (terminal_hold_ &&
             (terminal_hold_->phase() == TerminalTrackingHold::Phase::Degraded ||
              terminal_hold_->phase() == TerminalTrackingHold::Phase::Unrecoverable)) {
-            RCLCPP_ERROR(node()->get_logger(),
-                "FollowWaypointPath terminal tracking failed: %s",
-                terminal_hold_->failureReason().c_str());
+            noteFailure(terminal_hold_->failureCode(), terminal_hold_->failureReason());
+        RCLCPP_ERROR(node()->get_logger(),
+            "FollowWaypointPath terminal tracking failed [reason_code=%s]: %s",
+            terminal_hold_->failureCode().c_str(), terminal_hold_->failureReason().c_str());
             return true;
         }
     }
-    return
-        has_failed_ ||
-        !isFlightCapable(awareness) ||
-        !awareness.offboard() ||
-        !awareness.armed();
+    if (has_failed_) {
+        return true;
+    }
+    if (!awareness.offboard()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL, operatorNativeControl()
+            ? "the operator selected a PX4-native mode"
+            : "the stack is not in control of the aircraft (offboard / CustomOperation mode is not active)");
+        return true;
+    }
+    if (!isFlightCapable(awareness) || !awareness.armed()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle is no longer flight-capable (not armed or not in flight)");
+        return true;
+    }
+    return false;
 }
 
 std::shared_ptr<void> FollowWaypointPathManeuverServer::getFeedback(Maneuver &) {
@@ -604,14 +617,16 @@ void FollowWaypointPathManeuverServer::publishResultAndFinalize(
         ).ToMsg();
     }
     result->success = result_type == MANEUVER_RESULT_TYPE_SUCCEED;
+    // The stable code and, when there is one, the failure's message.
+    fillResultReason(*result);
     if (result_type == MANEUVER_RESULT_TYPE_SUCCEED) {
         result->reason = "path completed";
         goal_handle->succeed(result);
     } else if (result_type == MANEUVER_RESULT_TYPE_CANCEL) {
-        result->reason = "path canceled after controlled stop";
+        if (result->reason.empty()) result->reason = "path canceled after controlled stop";
         goal_handle->canceled(result);
     } else {
-        result->reason = "path aborted";
+        if (result->reason.empty()) result->reason = "path aborted";
         goal_handle->abort(result);
     }
 }
@@ -670,7 +685,7 @@ bool FollowWaypointPathManeuverServer::validateManeuverParameters(
                     "FollowWaypointPath waypoint %zu (z %.3f m) is %.3f m above ground estimate %.3f m, below the minimum altitude %.3f m; %s",
                     index, waypoint.position.z(), waypoint.position.z() - ground, ground, minimum_altitude,
                     ground_source.c_str());
-                iii_drone::control::maneuver::NoteGoalRejectionReason(
+                iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::BELOW_MINIMUM_ALTITUDE,
                     "waypoint %zu (z %.2f m) is %.2f m above the ground estimate %.2f m, below the minimum of %.2f m; %s",
                     index, waypoint.position.z(), waypoint.position.z() - ground, ground, minimum_altitude,
                     ground_source.c_str());

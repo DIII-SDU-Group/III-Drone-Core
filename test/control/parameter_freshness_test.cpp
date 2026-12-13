@@ -202,6 +202,7 @@ TEST(ParameterFreshness, TerminalHoldAppliesAnArrivalToleranceChangedDuringTheHo
     EXPECT_NE(hold.phase(), TerminalTrackingHold::Phase::Tracking);
     EXPECT_NE(hold.failureReason().find("did not converge"), std::string::npos)
         << hold.failureReason();
+    EXPECT_EQ(hold.failureCode(), iii_drone::control::maneuver::ReasonCode::TERMINAL_TRACKING_FAILED);
 }
 
 TEST(ParameterFreshness, TerminalHoldFailsIntoItsCommittedStopWhenTheClearanceIsRaised) {
@@ -225,6 +226,7 @@ TEST(ParameterFreshness, TerminalHoldFailsIntoItsCommittedStopWhenTheClearanceIs
     EXPECT_NE(hold.phase(), TerminalTrackingHold::Phase::Tracking);
     EXPECT_NE(hold.failureReason().find("cable clearance"), std::string::npos)
         << hold.failureReason();
+    EXPECT_EQ(hold.failureCode(), iii_drone::control::maneuver::ReasonCode::TERMINAL_CLEARANCE_EXHAUSTED);
     EXPECT_LT((stopping.position() - last.position()).norm(), 0.01);
     EXPECT_LT((stopping.velocity() - last.velocity()).norm(), 0.01);
 }
@@ -490,6 +492,7 @@ TEST(ParameterFreshness, ReferenceGuardAppliesTolerancesChangedDuringTheStream) 
         Reference(point_t(0.2F, 0.0F, 1.0F), 0.0), start + milliseconds(20));
     EXPECT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
     EXPECT_DOUBLE_EQ(evaluation.position_limit_m, 0.05);
+    EXPECT_EQ(evaluation.reason_code, iii_drone::control::maneuver::ReasonCode::CONTINUITY_REJECT);
 }
 
 TEST(ParameterFreshness, ReferenceGuardAppliesALossTimeoutChangedDuringTheStream) {
@@ -503,8 +506,9 @@ TEST(ParameterFreshness, ReferenceGuardAppliesALossTimeoutChangedDuringTheStream
     EXPECT_EQ(guard.observeMiss(start + milliseconds(300)).decision,
         ManeuverReferenceSafetyDecision::HOLD_LAST);
     config->loss_timeout = std::chrono::milliseconds(200);
-    EXPECT_EQ(guard.observeMiss(start + milliseconds(300)).decision,
-        ManeuverReferenceSafetyDecision::BEGIN_STOP);
+    const auto lost = guard.observeMiss(start + milliseconds(300));
+    EXPECT_EQ(lost.decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
+    EXPECT_EQ(lost.reason_code, iii_drone::control::maneuver::ReasonCode::REFERENCE_LOSS);
 }
 
 TEST(ParameterFreshness, ReferenceGuardLatchesOnAnInvalidConfiguration) {

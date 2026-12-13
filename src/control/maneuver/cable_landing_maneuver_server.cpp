@@ -76,7 +76,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
 
     if (maneuver.maneuver_type() != MANEUVER_TYPE_CABLE_LANDING) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Maneuver type is not MANEUVER_TYPE_CABLE_LANDING.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_CABLE_LANDING");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver type is not MANEUVER_TYPE_CABLE_LANDING");
         return false;
     }
 
@@ -87,7 +87,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
     {
         const std::string gripper_refusal = awareness_handler()->gripper_cable_landing_refusal();
         if (!gripper_refusal.empty()) {
-            iii_drone::control::maneuver::NoteGoalRejectionReason(
+            iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::GRIPPER_NOT_READY,
                 "cable landing refused: %s", gripper_refusal.c_str());
             RCLCPP_WARN(
                 node()->get_logger(),
@@ -100,31 +100,31 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
 
     if (!drone_awareness.armed()) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Drone is not armed.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not armed");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "drone is not armed");
         return false;
     }
 
     if (!drone_awareness.offboard()) {
         logNotOffboard("CableLandingManeuverServer::CanExecuteManeuver(): Drone is not offboard.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL, "the aircraft is not under offboard (external mode) control");
         return false;
     }
 
     if (!drone_awareness.in_flight()) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Drone is not in flight.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("drone is not in flight");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "drone is not in flight");
         return false;
     }
 
     if (!drone_awareness.has_target()) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Drone does not have a target.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("drone does not have a target");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "drone does not have a target");
         return false;
     }
 
     if (drone_awareness.target_adapter().target_type() != TARGET_TYPE_CABLE) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Target type is not TARGET_TYPE_CABLE.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target type is not TARGET_TYPE_CABLE");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "target type is not TARGET_TYPE_CABLE");
         return false;
     }
 
@@ -173,7 +173,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
             );
         } else {
             RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Target position is not known.");
-            iii_drone::control::maneuver::NoteGoalRejectionReason("target position is not known");
+            iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "target position is not known");
         }
         return false;
     }
@@ -195,7 +195,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
         );
     } catch (const tf2::TransformException &e) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Could not transform translation.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("could not transform translation");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "could not transform translation");
         return false;
     }
 
@@ -203,7 +203,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
 
     if (current_target_translation(0) != 0 || current_target_translation(1) != 0) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Target translation is not 0,0,0.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target translation is not 0,0,0");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "target translation is not 0,0,0");
         return false;
     }
 
@@ -216,7 +216,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
         RCLCPP_WARN(node()->get_logger(),
             "CableLandingManeuverServer::CanExecuteManeuver(): Target translation z %.4f m is less than cable_landing_min_z_distance %.4f m.",
             static_cast<double>(current_target_translation(2)), min_z_distance);
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID,
             "target translation z %.4f m is less than cable_landing_min_z_distance %.4f m",
             static_cast<double>(current_target_translation(2)), min_z_distance);
         return false;
@@ -227,7 +227,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
         RCLCPP_WARN(node()->get_logger(),
             "CableLandingManeuverServer::CanExecuteManeuver(): Target translation z %.4f m is greater than cable_landing_max_z_distance %.4f m.",
             static_cast<double>(current_target_translation(2)), max_z_distance);
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID,
             "target translation z %.4f m is greater than cable_landing_max_z_distance %.4f m",
             static_cast<double>(current_target_translation(2)), max_z_distance);
         return false;
@@ -246,7 +246,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
         );
     } catch (const tf2::TransformException &e) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Could not transform quaternion.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("could not transform quaternion");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "could not transform quaternion");
         return false;
     }
 
@@ -285,7 +285,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
             target_axis_yaw_in_gripper,
             max_initial_yaw_error
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("target cable axis is not aligned with the gripper. q_gripper_target=[w=%.4f, x=%.4f, y=%.4f, z=%.4f] axis_yaw=%.4f threshold=%.4f",
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "target cable axis is not aligned with the gripper. q_gripper_target=[w=%.4f, x=%.4f, y=%.4f, z=%.4f] axis_yaw=%.4f threshold=%.4f",
             current_target_quat_gripper_to_cable(0),
             current_target_quat_gripper_to_cable(1),
             current_target_quat_gripper_to_cable(2),
@@ -302,7 +302,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
         current_target_transform_world_to_drone = cda_handler->ComputeTargetTransform(drone_awareness.target_adapter());
     } catch (const std::runtime_error &e) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Could not compute target transform.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("could not compute target transform");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "could not compute target transform");
         return false;
     }
 
@@ -312,7 +312,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
 
     if (p_drone_to_target.norm() > configuration_->GetParameter("/control/maneuver_controller/cable_landing_max_initial_distance_error").as_double()) {
         RCLCPP_WARN(node()->get_logger(), "CableLandingManeuverServer::CanExecuteManeuver(): Initial distance error is too large.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("initial distance error is too large");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "initial distance error is too large");
         return false;
     }
 
@@ -344,7 +344,7 @@ bool CableLandingManeuverServer::CanExecuteManeuver(
             initial_axis_yaw_error,
             configuration_->GetParameter("/control/maneuver_controller/cable_landing_max_initial_yaw_error").as_double()
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("initial yaw axis error is too large. raw_yaw_error=%.4f axis_yaw_error=%.4f threshold=%.4f",
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "initial yaw axis error is too large. raw_yaw_error=%.4f axis_yaw_error=%.4f threshold=%.4f",
             eul_drone_to_target(2),
             initial_axis_yaw_error,
             configuration_->GetParameter("/control/maneuver_controller/cable_landing_max_initial_yaw_error").as_double());
@@ -1223,6 +1223,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
             latch_failure_ramping_ = false;
         }
         if (latch_phase_ == LatchPhase::kFailed) {
+            noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED, latch_phase_failure_);
             if (!latch_phase_failure_logged_) {
                 latch_phase_failure_logged_ = true;
                 RCLCPP_ERROR(
@@ -1257,6 +1258,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
         const bool near_conductor = nearLockedConductor();
         std::lock_guard<std::mutex> lock(latch_deadline_mutex_);
         if (const auto failure = latch_deadline_.Update(now, at_capture_height, near_conductor, latched)) {
+            noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED, *failure);
             if (!latch_deadline_failure_logged_) {
                 latch_deadline_failure_logged_ = true;
                 RCLCPP_ERROR(
@@ -1276,6 +1278,8 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     // above still bounds the landing.
     if (cda_handler->gripper_evidence().CommandedNotClose(vehicle_now()) &&
         !cda_handler->gripper_latched()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::GRIPPER_NOT_READY,
+            "the gripper is no longer commanded CLOSE: " + cda_handler->gripper_cable_landing_refusal());
         RCLCPP_ERROR(
             node()->get_logger(),
             "CableLandingManeuverServer::hasFailed(): The gripper is no longer commanded CLOSE: %s",
@@ -1288,6 +1292,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
 
     if (cda_handler->on_cable()) {
         if (cda_handler->on_cable_id() != target_adapter_->target_id()) {
+            noteFailure(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the vehicle is on a cable other than its target");
             RCLCPP_WARN(
                 node()->get_logger(),
                 "CableLandingManeuverServer::hasFailed(): Drone is on cable but the on cable id is wrong."
@@ -1310,6 +1315,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     //     );
 
     if (!cda_handler->in_flight()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle is neither in flight nor on the cable");
         RCLCPP_WARN(
             node()->get_logger(),
             "CableLandingManeuverServer::hasFailed(): Drone is not in flight and not on cable."
@@ -1323,6 +1329,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (!cda_handler->armed()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle was disarmed");
         RCLCPP_WARN(
             node()->get_logger(),
             "CableLandingManeuverServer::hasFailed(): Drone is not armed."
@@ -1331,6 +1338,7 @@ bool CableLandingManeuverServer::hasFailed(Maneuver &) {
     }
 
     if (cda_handler->target_adapter() != target_adapter_) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the awareness target changed during the landing");
         RCLCPP_WARN(
             node()->get_logger(),
             "CableLandingManeuverServer::hasFailed(): Target adapter does not match."
@@ -1437,6 +1445,8 @@ void CableLandingManeuverServer::publishResultAndFinalize(
     awareness_handler()->SetCableContact(false);
 
     auto result = std::make_shared<iii_drone_interfaces::action::CableLanding::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
     auto goal_handle = std::static_pointer_cast<GoalHandleCableLanding>(maneuver.goal_handle());
 
     switch (maneuver_result_type) {

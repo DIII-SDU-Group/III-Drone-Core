@@ -94,7 +94,7 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
 ) const {
     if (maneuver.maneuver_type() != MANEUVER_TYPE_CABLE_AWARE_FLY_TO_POSITION) {
         RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver type is not CableAwareFlyToPosition");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not CableAwareFlyToPosition");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver type is not CableAwareFlyToPosition");
         return false;
     }
     if (!isFlightCapableForPositionFlight(drone_awareness)) {
@@ -102,19 +102,19 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not flight-capable"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not armed and flying with a valid position");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the aircraft is not armed and flying with a valid position");
         return false;
     }
     if (!drone_awareness.offboard()) {
         logNotOffboard("CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Drone is not in offboard mode");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the aircraft is not under offboard (external mode) control");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL, "the aircraft is not under offboard (external mode) control");
         return false;
     }
 
     fly_to_position_maneuver_params_t maneuver_params(maneuver.maneuver_params());
     if (!validateManeuverParameters(maneuver_params)) {
         RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): Maneuver parameters are invalid");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver parameters are invalid");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver parameters are invalid");
         return false;
     }
     const auto stored_powerline = storedPowerlineOverview();
@@ -123,7 +123,7 @@ bool CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "CableAwareFlyToPositionManeuverServer::CanExecuteManeuver(): No stored powerline overview available; rejecting cable-aware fly-to-position"
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason("no stored powerline overview to keep the clearance against");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::NO_POWERLINE_OVERVIEW, "no stored powerline overview to keep the clearance against");
         return false;
     }
     if (!targetSatisfiesCableClearance(maneuver_params, stored_powerline.value())) {
@@ -373,7 +373,7 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                         "planning time limit, %s, plus %.1f s for the request); the trajectory "
                         "generator did not answer",
                         elapsed_s, limit_s, kPlanningTimeLimitParameter, kPlanningResponseAllowanceS);
-                    publishGoalRejection(current_maneuver().Load().requestIdentity(), buffer);
+                    noteAndPublishFailure(iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED, buffer);
                     throw std::runtime_error(buffer);
                 }
                 RCLCPP_DEBUG(
@@ -388,7 +388,8 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                 std::snprintf(buffer, sizeof(buffer),
                     "initial cable-aware trajectory generation failed after %.2f s: ", elapsed_s);
                 const std::string reason = buffer + trajectory_generator_client_->lastErrorMessage();
-                publishGoalRejection(current_maneuver().Load().requestIdentity(), reason);
+                const std::string code = trajectory_generator_client_->lastErrorCode();
+                noteAndPublishFailure(code.empty() ? iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED : code, reason);
                 throw std::runtime_error(reason);
             }
             waiting_for_initial_plan_ = false;
@@ -416,10 +417,11 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
                     summary.empty() ? "no summary" : summary.c_str());
             }
         } else if (trajectory_generator_client_->done() && !trajectory_generator_client_->lastRequestSucceeded()) {
-            throw std::runtime_error(
-                "Cable-aware trajectory update failed: "
-                + trajectory_generator_client_->lastErrorMessage()
-            );
+            const std::string reason = "Cable-aware trajectory update failed: " +
+                trajectory_generator_client_->lastErrorMessage();
+            const std::string code = trajectory_generator_client_->lastErrorCode();
+            noteAndPublishFailure(code.empty() ? iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED : code, reason);
+            throw std::runtime_error(reason);
         }
 
         const ReferenceTrajectory trajectory = trajectory_generator_client_->GetReferenceTrajectory();
@@ -494,7 +496,10 @@ Reference CableAwareFlyToPositionManeuverServer::computeReference(const State & 
 
         return ref;
     } catch (std::runtime_error & e) {
-        RCLCPP_ERROR(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::computeReference(): %s", e.what());  // log: once-per-goal (the maneuver fails)
+        // A planning failure noted its own code above; anything else is generic.
+        noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED, e.what());
+        RCLCPP_ERROR(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::computeReference() [reason_code=%s]: %s",  // log: once-per-goal (the maneuver fails)
+            noted_failure().code.c_str(), e.what());
         has_failed_ = true;
         return Reference(state);
     }
@@ -525,14 +530,17 @@ bool CableAwareFlyToPositionManeuverServer::hasFailed(Maneuver &) {
         if (terminal_hold_ &&
             (terminal_hold_->phase() == TerminalTrackingHold::Phase::Degraded ||
              terminal_hold_->phase() == TerminalTrackingHold::Phase::Unrecoverable)) {
-            RCLCPP_ERROR(node()->get_logger(), "CableAware terminal tracking failed: %s",
-                terminal_hold_->failureReason().c_str());
+            noteFailure(terminal_hold_->failureCode(), terminal_hold_->failureReason());
+        RCLCPP_ERROR(node()->get_logger(),
+            "CableAware terminal tracking failed [reason_code=%s]: %s",
+            terminal_hold_->failureCode().c_str(), terminal_hold_->failureReason().c_str());
             return true;
         }
     }
     auto cda_handler = awareness_handler();
     const auto drone_awareness = cda_handler->adapter();
     if (!isFlightCapableForPositionFlight(drone_awareness)) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle is no longer flight-capable (not armed, not in flight or gripper not open)");
         RCLCPP_WARN(
             node()->get_logger(),
             "CableAwareFlyToPositionManeuverServer::hasFailed(): Drone is not flight-capable (location=%d, armed=%d, gripper_open=%d)",
@@ -547,6 +555,7 @@ bool CableAwareFlyToPositionManeuverServer::hasFailed(Maneuver &) {
         return true;
     }
     if (!cda_handler->armed()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle was disarmed");
         RCLCPP_WARN(node()->get_logger(), "CableAwareFlyToPositionManeuverServer::hasFailed(): Drone is not armed");
         return true;
     }
@@ -571,6 +580,8 @@ void CableAwareFlyToPositionManeuverServer::publishResultAndFinalize(
     maneuver_result_type_t maneuver_result_type
 ) {
     auto result = std::make_shared<iii_drone_interfaces::action::CableAwareFlyToPosition::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
     auto goal_handle = std::static_pointer_cast<GoalHandleCableAwareFlyToPosition>(maneuver.goal_handle());
 
     switch (maneuver_result_type) {
@@ -653,7 +664,7 @@ bool CableAwareFlyToPositionManeuverServer::validateManeuverParameters(const fly
             target_position_in_world_frame[2],
             ground_source.c_str()
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::BELOW_MINIMUM_ALTITUDE,
             "the target z %.2f m is %.2f m above the ground estimate %.2f m, below the minimum of %.2f m; %s",
             target_position_in_world_frame[2], target_height, ground, minimum, ground_source.c_str());
     }
@@ -745,6 +756,9 @@ bool CableAwareFlyToPositionManeuverServer::targetSatisfiesCableClearance(
             maneuver_params.frame_id.c_str(),
             ex.what()
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID,
+            "the target cannot be transformed from frame '%s' into the world frame: %s",
+            maneuver_params.frame_id.c_str(), ex.what());
         return false;
     }
 
@@ -795,7 +809,7 @@ bool CableAwareFlyToPositionManeuverServer::targetSatisfiesCableClearance(
             clearance_m,
             arrival_tolerance_m
         );
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_TOO_CLOSE_TO_CONDUCTOR,
             "the target is %.4f m from conductor %d; a cable-aware target must be at least %.4f m from every conductor "
             "(the %.3f m cable clearance + the %.3f m arrival tolerance + 1 mm terminal-hold margin)",
             minimum_distance_m, closest_line_id, required_m, clearance_m, arrival_tolerance_m);

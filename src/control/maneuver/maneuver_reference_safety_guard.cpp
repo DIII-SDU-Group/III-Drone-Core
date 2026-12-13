@@ -198,7 +198,8 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeHandoverB
             event.decimal("velocity_limit_m_s", evaluation.velocity_limit_m_s);
             event.commit();
             return latchFault(std::move(evaluation),
-                "successor reference velocity is discontinuous with its predecessor");
+                "successor reference velocity is discontinuous with its predecessor",
+                iii_drone::control::maneuver::ReasonCode::CONTINUITY_REJECT);
         }
     }
     reset();
@@ -355,7 +356,8 @@ ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::observeReference
         event.decimal("yaw_acceleration_error_rad_s2", evaluation.yaw_acceleration_error_rad_s2);
         event.decimal("yaw_acceleration_limit_rad_s2", evaluation.yaw_acceleration_limit_rad_s2);
         event.commit();
-        return latchFault(std::move(evaluation), "reference violates continuity envelope");
+        return latchFault(std::move(evaluation), "reference violates continuity envelope",
+            iii_drone::control::maneuver::ReasonCode::CONTINUITY_REJECT);
     }
 
     last_reference_ = reference;
@@ -414,10 +416,12 @@ bool ManeuverReferenceSafetyGuard::faultLatched() const {
 
 ManeuverReferenceSafetyEvaluation ManeuverReferenceSafetyGuard::latchFault(
     ManeuverReferenceSafetyEvaluation evaluation,
-    std::string reason
+    std::string reason,
+    std::string reason_code
 ) {
     fault_latched_ = true;
     evaluation.decision = ManeuverReferenceSafetyDecision::BEGIN_STOP;
     evaluation.reason = std::move(reason);
+    evaluation.reason_code = std::move(reason_code);
     return evaluation;
 }

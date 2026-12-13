@@ -592,6 +592,12 @@ void ExpectPlanKeepsItsOwnClearance(
     planner.ComputeReferenceTrajectory(start_state, goal_reference, powerline, true);
   } catch (const std::exception & error) {
     const std::string what = error.what();
+    // Every refusal carries its stable code: no path is PLANNER_NO_PATH.
+    const auto * coded = dynamic_cast<const iii_drone::control::maneuver::CodedFailure *>(&error);
+    EXPECT_NE(coded, nullptr) << label << ": " << what;
+    if (coded && what.find("A* failed to find a cable-safe path") != std::string::npos) {
+      EXPECT_EQ(coded->code(), iii_drone::control::maneuver::ReasonCode::PLANNER_NO_PATH) << label << ": " << what;
+    }
     // Refusing an impossible request is fine; refusing its own plan is not.
     EXPECT_EQ(what.find("generated trajectory violates cable clearance"), std::string::npos)
       << label << ": " << what;
@@ -969,6 +975,10 @@ TEST(CableAwareTrajectoryPlannerTest, APlanBeyondItsTimeLimitFailsWithItsDuratio
         const std::string what = error.what();
         EXPECT_NE(what.find("planning exceeded its 0.002 s time limit"), std::string::npos) << what;
         EXPECT_NE(what.find(limit_name), std::string::npos) << what;
+        // The stable code survives the summary appended on the way out.
+        const auto * coded = dynamic_cast<const iii_drone::control::maneuver::CodedFailure *>(&error);
+        ASSERT_NE(coded, nullptr) << what;
+        EXPECT_EQ(coded->code(), iii_drone::control::maneuver::ReasonCode::PLANNING_TIME_LIMIT);
         EXPECT_NE(what.find("after 0.002 s, during "), std::string::npos) << what;
         EXPECT_NE(what.find("failed:"), std::string::npos) << "the summary follows: " << what;
         if (run == 0) first_failure = what; else EXPECT_EQ(what, first_failure) << "deterministic";

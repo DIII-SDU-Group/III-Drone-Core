@@ -188,8 +188,11 @@ private:
             response.success = true;
             response.reference_trajectory = iii_drone::adapters::ReferenceTrajectoryAdapter(trajectory).ToMsg();
         } catch (const std::exception & error) {
+            // As TrajectoryGeneratorNode: the planner's stable code goes with the error.
             response.success = false;
             response.error_message = error.what();
+            const auto * coded = dynamic_cast<const iii_drone::control::maneuver::CodedFailure *>(&error);
+            response.reason_code = coded ? coded->code() : iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED;
         }
         if (plans) response.plan_summary = planner_.LastPlanSummary().Describe();
     }
@@ -349,6 +352,10 @@ TEST(CableAwarePlanningStart, APlanBeyondTheTimeLimitFailsWithItsDuration) {
     const std::string error = fixture.client->lastErrorMessage();
     EXPECT_NE(error.find("planning exceeded its 1e-06 s time limit"), std::string::npos) << error;
     EXPECT_NE(error.find("cable_aware_planning_time_limit_s"), std::string::npos) << error;
+    // The goal's failure carries the stable code to its result.
+    EXPECT_EQ(fixture.client->lastErrorCode(), iii_drone::control::maneuver::ReasonCode::PLANNING_TIME_LIMIT);
+    EXPECT_EQ(fixture.server->noted_failure().code, iii_drone::control::maneuver::ReasonCode::PLANNING_TIME_LIMIT);
+    EXPECT_NE(fixture.server->noted_failure().reason.find("planning exceeded"), std::string::npos);
 }
 
 // A trajectory generator that never answers (a lost request or response)
@@ -370,6 +377,35 @@ TEST(CableAwarePlanningStart, ANeverAnsweredPlanFailsAfterTheLimitAndItsAllowanc
     // The 0.5 s limit plus the 2.0 s allowance.
     EXPECT_GE(elapsed_s, 2.5);
     EXPECT_LT(elapsed_s, 4.0);
+    EXPECT_EQ(fixture.server->noted_failure().code, iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED);
     // The generator is still busy with the request; the goal does not wait.
     fixture.client->Reset();
+}
+
+// A cable-aware target inside the clearance plus the arrival tolerance is
+// refused with the stable code TARGET_TOO_CLOSE_TO_CONDUCTOR (clients decide
+// on the code: the SIM harness's straight fallback, the deploy workflow);
+// a target outside it is admitted.
+TEST(CableAwarePlanningStart, ATargetTooCloseToAConductorIsRefusedWithItsCode) {
+    RclcppContext context;
+    // The fixture's trajectory client waits for the generator's service.
+    SlowCableAwareGenerator generator(0.0, 5.0);
+    PlanningStartFixture fixture(5.0);
+    const auto overview = makeSeriesOverview();
+    using iii_drone::control::maneuver::ReasonCode;
+    (void)iii_drone::control::maneuver::TakeGoalRejection();
+    // 1.8 m straight above conductor 4, whatever the (horizontal) line
+    // direction: 2.0 m clearance + 0.1 m tolerance + 1 mm are required.
+    const iii_drone::control::maneuver::fly_to_position_maneuver_params_t close(
+        "world", point_t(-1.6192F, -1.2801F, 2.4370F + 1.8F), 0.0F);
+    EXPECT_FALSE(fixture.server->targetSatisfiesCableClearance(close, overview));
+    const auto refusal = iii_drone::control::maneuver::TakeGoalRejection();
+    EXPECT_EQ(refusal.code, ReasonCode::TARGET_TOO_CLOSE_TO_CONDUCTOR);
+    EXPECT_NE(refusal.reason.find("a cable-aware target must be at least 2.1010 m from every conductor"),
+        std::string::npos) << refusal.reason;
+
+    const iii_drone::control::maneuver::fly_to_position_maneuver_params_t far(
+        "world", point_t(-1.62F, 30.0F, 30.0F), 0.0F);
+    EXPECT_TRUE(fixture.server->targetSatisfiesCableClearance(far, overview));
+    EXPECT_TRUE(iii_drone::control::maneuver::TakeGoalRejection().empty());
 }

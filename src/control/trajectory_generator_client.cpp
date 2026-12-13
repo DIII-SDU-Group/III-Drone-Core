@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/trajectory_generator_client.hpp>
+#include <iii_drone_interfaces/msg/maneuver_reason_code.hpp>
 
 using namespace iii_drone::control;
 using namespace iii_drone::adapters;
@@ -71,6 +72,7 @@ void TrajectoryGeneratorClient::Reset(const State & state) {
     reference_trajectory_adapter_history_ = std::move(history);
     last_request_success_ = true;
     last_error_message_ = std::string();
+    last_error_code_ = std::string();
     last_plan_summary_ = std::string();
     busy_ = false;
     done_ = false;
@@ -83,6 +85,7 @@ void TrajectoryGeneratorClient::Cancel() {
     ++trajectory_request_generation_;
     last_request_success_ = true;
     last_error_message_ = std::string();
+    last_error_code_ = std::string();
     busy_ = false;
     done_ = false;
 
@@ -138,6 +141,7 @@ Reference TrajectoryGeneratorClient::ComputeReference(
         reference_trajectory_adapter_history_ = std::move(history);
         last_request_success_ = true;
         last_error_message_ = std::string();
+        last_error_code_ = std::string();
         busy_ = false;
         done_ = false;
     }
@@ -192,6 +196,7 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
         done_ = false;
         last_request_success_ = true;
         last_error_message_ = "";
+        last_error_code_ = std::string();
         request_generation = ++trajectory_request_generation_;
     }
 
@@ -257,6 +262,7 @@ void TrajectoryGeneratorClient::ComputeReferenceTrajectoryAsync(
         done_ = false;
         last_request_success_ = true;
         last_error_message_ = "";
+        last_error_code_ = std::string();
         request_generation = ++trajectory_request_generation_;
     }
 
@@ -431,6 +437,10 @@ std::string TrajectoryGeneratorClient::lastErrorMessage() const {
 
 }
 
+std::string TrajectoryGeneratorClient::lastErrorCode() const {
+    return last_error_code_.Load();
+}
+
 // log: per-request (one trajectory request)
 void TrajectoryGeneratorClient::serviceResultCallback(
     rclcpp::Client<iii_drone_interfaces::srv::ComputeReferenceTrajectory>::SharedFuture future,
@@ -470,6 +480,9 @@ void TrajectoryGeneratorClient::serviceResultCallback(
         (!response_success && response->error_message.empty() ?
             "TrajectoryGeneratorClient::serviceResultCallback(): Trajectory generation failed." :
             response->error_message);
+    last_error_code_ = response_success ? std::string() :
+        (response->reason_code.empty() ? iii_drone_interfaces::msg::ManeuverReasonCode::PLANNER_FAILED
+                                       : response->reason_code);
     if (!response->plan_summary.empty()) {
         last_plan_summary_ = response->plan_summary;
     }

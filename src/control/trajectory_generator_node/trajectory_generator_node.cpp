@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/trajectory_generator_node/trajectory_generator_node.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 #include <iii_drone_core/control/trajectory_generator_node/trajectory_interpolator_configuration.hpp>
 
 #include <chrono>
@@ -411,9 +412,12 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
         nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
     }
     } catch (const std::exception & ex) {
+        const auto * coded = dynamic_cast<const iii_drone::control::maneuver::CodedFailure *>(&ex);
+        response->reason_code = coded ? coded->code() : iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED;
         RCLCPP_ERROR(
             this->get_logger(),
-            "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): Trajectory computation failed: %s",
+            "TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(): Trajectory computation failed [reason_code=%s]: %s",
+            response->reason_code.c_str(),
             ex.what()
         );
         ref_traj = ReferenceTrajectory({Reference(state_adapter.state())});
@@ -426,6 +430,7 @@ void TrajectoryGeneratorNode::computeReferenceTrajectoryCallback(
     if (type != "FailedFallback") {
         response->success = true;
         response->error_message = "";
+        response->reason_code = "";
     }
     response->plan_summary = plan_summary;
 

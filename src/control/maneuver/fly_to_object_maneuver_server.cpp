@@ -77,7 +77,7 @@ bool FlyToObjectManeuverServer::CanExecuteManeuver(
 
     if (maneuver.maneuver_type() != MANEUVER_TYPE_FLY_TO_OBJECT) {
         RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::CanExecuteManeuver(): Maneuver type is not MANEUVER_TYPE_FLY_TO_OBJECT, returning false.");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("maneuver type is not MANEUVER_TYPE_FLY_TO_OBJECT, returning false");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "maneuver type is not MANEUVER_TYPE_FLY_TO_OBJECT, returning false");
         return false;
     }
 
@@ -88,7 +88,7 @@ bool FlyToObjectManeuverServer::CanExecuteManeuver(
         params
     )) {
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer::CanExecuteManeuver(): awareness and parameters are not valid");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("awareness and parameters are not valid");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "awareness and parameters are not valid");
         return false;
     }
 
@@ -667,6 +667,8 @@ bool FlyToObjectManeuverServer::hasFailed(Maneuver & maneuver) {
     if (object_tracking_session_ && object_tracking_session_->failed()) {
         if (!object_tracking_session_->stopComplete() &&
             !object_tracking_session_->unrecoverable()) return false;
+        noteFailure(iii_drone::control::maneuver::ReasonCode::OBJECT_TRACKING_FAILED,
+            "object approach tracking failed: " + object_tracking_session_->failureReason());
         if (object_tracking_session_->stopComplete() && !object_failure_hold_) {
             try {
                 const Reference rest = object_tracking_session_->lastCommand();
@@ -695,6 +697,7 @@ bool FlyToObjectManeuverServer::hasFailed(Maneuver & maneuver) {
     );
 
     if (!location_allowed) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle is not in flight, not on the target cable and not flying on its own thrust");
         RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::hasFailed(): Drone is not in flight, not on the target cable and not flying on its own thrust, returning true.");
         return true;
     }
@@ -705,6 +708,7 @@ bool FlyToObjectManeuverServer::hasFailed(Maneuver & maneuver) {
     }
 
     if (!cda_handler->armed()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the vehicle was disarmed");
         RCLCPP_WARN(node()->get_logger(), "FlyToObjectManeuverServer::hasFailed(): Drone is not armed, returning true.");
         return true;
     }
@@ -815,6 +819,8 @@ void FlyToObjectManeuverServer::publishResultAndFinalize(
 ) {
 
     auto result = std::make_shared<iii_drone_interfaces::action::FlyToObject::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
     auto goal_handle = std::static_pointer_cast<GoalHandleFlyToObject>(maneuver.goal_handle());
     auto set_best_known_target_reference = [&]() {
         if (active_target_reference_valid_) {
@@ -1114,14 +1120,14 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
     // decision once (one decision, one line). The details here are DEBUG.
     if (params.target_adapter.target_type() != TARGET_TYPE_CABLE) {
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: target type is not a cable");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the target is not a cable");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the target is not a cable");
         return false;
     }
 
     // Only a drone-fixed frame (user decision 2026-12-11).
     if (const auto refusal = awareness_handler()->ObjectTargetFrameRefusal(params.target_adapter)) {
         RCLCPP_DEBUG(node()->get_logger(), "%s: %s", "FlyToObjectManeuverServer", refusal->c_str());
-        iii_drone::control::maneuver::NoteGoalRejectionReason("%s", refusal->c_str());
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "%s", refusal->c_str());
         return false;
     }
 
@@ -1130,7 +1136,7 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
             params.target_adapter.target_transform(),
             configuration_->GetParameter("/control/maneuver_controller/object_min_standoff_m").as_double())) {
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: %s", refusal->c_str());
-        iii_drone::control::maneuver::NoteGoalRejectionReason("%s", refusal->c_str());
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "%s", refusal->c_str());
         return false;
     }
 
@@ -1141,7 +1147,7 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
 
     if (!drone_awareness.armed()) {
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: the drone is not armed");
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the drone is not armed");
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY, "the drone is not armed");
         return false;
     }
 
@@ -1160,7 +1166,7 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
 
     if (!start_location_allowed) {
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: not in flight and not on the target cable");
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY,
             "the drone is neither in flight nor on the target cable %d, nor flying on its own thrust next to cable %d",
             params.target_adapter.target_id(), drone_awareness.on_cable() ? drone_awareness.on_cable_id() : -1);
         return false;
@@ -1175,7 +1181,7 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
     } catch (const std::runtime_error &e) {
 
         RCLCPP_DEBUG(node()->get_logger(), "FlyToObjectManeuverServer: no target transform: %s", e.what());
-        iii_drone::control::maneuver::NoteGoalRejectionReason("the target transform is unavailable: %s", e.what());
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "the target transform is unavailable: %s", e.what());
 
         return false;
 
@@ -1192,7 +1198,7 @@ bool FlyToObjectManeuverServer::validateAwarenessAndParameters(
     bool target_position_valid = target_position_in_world_frame[2] - cda_handler->ground_altitude_estimate() >= configuration_->GetParameter("/control/maneuver_controller/minimum_target_altitude").as_double();
 
     if (!target_position_valid) {
-        iii_drone::control::maneuver::NoteGoalRejectionReason(
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::BELOW_MINIMUM_ALTITUDE,
             "the target is below the minimum altitude after the clamp: target z %.3f m, ground %.3f m, minimum %.3f m; %s",
             target_position_in_world_frame[2],
             cda_handler->ground_altitude_estimate(),

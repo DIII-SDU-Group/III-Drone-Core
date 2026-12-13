@@ -283,7 +283,9 @@ TEST(ManeuverProfileRejection, UnavailableManeuverRejectsGoalsBeforeTheScheduler
     ASSERT_TRUE(landing_accepted.has_value()) << "no goal response from cable_landing";
     EXPECT_FALSE(*landing_accepted);
     EXPECT_EQ(registrations, 0);
-    EXPECT_TRUE(log.contains(RCUTILS_LOG_SEVERITY_ERROR, reason));
+    // One ERROR line with the stable reason code (ManeuverReasonCode) and the reason.
+    EXPECT_TRUE(log.contains(RCUTILS_LOG_SEVERITY_ERROR,
+        "cable_landing goal rejected [reason_code=SERVER_UNAVAILABLE]: " + reason));
 
     // The same hooks admit a goal of an available maneuver.
     const auto hover_accepted = goalAccepted<iii_drone_interfaces::action::Hover>(

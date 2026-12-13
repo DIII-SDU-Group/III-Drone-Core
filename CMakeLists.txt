@@ -208,6 +208,7 @@ set(III_DRONE_LIBRARY_SOURCES
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/cable_aware_fly_to_position_maneuver_server.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/terminal_tracking_hold.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/transit_following_error_guard.cpp"
+  "${PROJECT_SOURCE_DIR}/src/control/maneuver/goal_rejection_reason.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/object_tracking_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/fly_to_object_maneuver_server.cpp"
   "${PROJECT_SOURCE_DIR}/src/control/maneuver/cable_landing_maneuver_server.cpp"
@@ -709,6 +710,8 @@ if (BUILD_TESTING)
 
   if(TARGET iii_drone_core_goal_rejection_reason_test)
     target_include_directories(iii_drone_core_goal_rejection_reason_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_goal_rejection_reason_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_goal_rejection_reason_test ${dependencies})
   endif()
   if(TARGET iii_drone_core_consumer_release_description_test)
     target_include_directories(iii_drone_core_consumer_release_description_test PRIVATE ${III_DRONE_INCLUDE_DIRS})

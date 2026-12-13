@@ -607,6 +607,10 @@ namespace maneuver {
             bool prepared = false;
             bool committed_waiting_for_applied = false;
             bool abort_waiting_for_consumer_ready = false;
+            // The consumer's latest fault (ManeuverReasonCode CONTINUITY_REJECT
+            // or REFERENCE_LOSS) and its detail: an abort carries them.
+            std::string fault_code;
+            std::string fault_detail;
             bool ack_seen = false;
             std::string claimed_consumer_identity;
             bool claim_ack_pending = false;

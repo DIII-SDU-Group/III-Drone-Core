@@ -1,4 +1,5 @@
 #include <iii_drone_core/control/cable_aware_trajectory_planner.hpp>
+#include <iii_drone_core/control/maneuver/goal_rejection_reason.hpp>
 #include <iii_drone_core/control/cable_clearance.hpp>
 
 #include <iii_drone_core/utils/math.hpp>
@@ -304,7 +305,8 @@ void enforcePlanningDeadline(const char * phase) {
         "(/control/trajectory_generator/cable_aware_planning_time_limit_s) after %.3f s, during %s",
         t_planning_parameters->time_limit_s,
         std::chrono::duration<double>(now - t_planning_parameters->started).count(), phase);
-    throw std::runtime_error(buffer);
+    throw iii_drone::control::maneuver::CodedFailure(
+        iii_drone::control::maneuver::ReasonCode::PLANNING_TIME_LIMIT, buffer);
 }
 
 double pathLength(const std::vector<point_t> & waypoints) {
@@ -413,7 +415,12 @@ ReferenceTrajectory CableAwareTrajectoryPlanner::ComputeReferenceTrajectory(
             has_active_trajectory_ = false;
             summary_.path_description = path_description_;
             finishSummary(false);
-            throw std::runtime_error(std::string(error.what()) + " [" + summary_.Describe() + "]");
+            // The failure keeps its stable code (time limit, no path) for the
+            // maneuver's result; any other planner failure is PLANNER_FAILED.
+            const auto * coded = dynamic_cast<const iii_drone::control::maneuver::CodedFailure *>(&error);
+            throw iii_drone::control::maneuver::CodedFailure(
+                coded ? coded->code() : iii_drone::control::maneuver::ReasonCode::PLANNER_FAILED,
+                std::string(error.what()) + " [" + summary_.Describe() + "]");
         }
         finishSummary(true);
         goal_reference_ = goal_reference;
@@ -909,7 +916,8 @@ std::vector<point_t> CableAwareTrajectoryPlanner::planAStarPath(
         message += std::string("; ") + (side_sign < 0.0 ? "negative" : "positive") + "-side " +
             (use_top_detour ? "top " : "") + "detour: " + detour_refusals[{side_sign, use_top_detour}];
     }
-    throw std::runtime_error(message);
+    throw iii_drone::control::maneuver::CodedFailure(
+        iii_drone::control::maneuver::ReasonCode::PLANNER_NO_PATH, message);
 }
 
 std::optional<std::vector<point_t>> CableAwareTrajectoryPlanner::planSectionPath(

@@ -724,6 +724,9 @@ namespace maneuver {
         struct ReferenceLossStopStart {
             iii_drone::control::Reference reference;
             std::optional<ReferenceStreamIdentity> pause_identity;
+            // The fault (ManeuverReasonCode) and its reason, sent with the pause.
+            std::string fault_code;
+            std::string fault_reason;
         };
 
         struct ReferenceConsumption {
@@ -738,6 +741,8 @@ namespace maneuver {
             bool object_unrecoverable = false;
             std::optional<ReferenceStreamIdentity> applied_ack_identity;
             std::optional<ReferenceStreamIdentity> pause_identity;
+            std::string fault_code;
+            std::string fault_reason;
         };
         // A degraded terminal at a finite rest is the maneuver's own failure
         // (every server fails its action on it) after Core's committed stop:
@@ -851,10 +856,12 @@ namespace maneuver {
             const std::string & stream_id,
             uint64_t last_applied_sequence,
             uint8_t status,
-            const std::string & detail
+            const std::string & detail,
+            const std::string & reason_code = ""
         );
         void requestProducerPause(
             const ReferenceStreamIdentity & identity,
+            const std::string & reason_code,
             const std::string & reason
         );
         bool advanceReferenceRecovery(
@@ -887,6 +894,7 @@ namespace maneuver {
             reference_loss_below_threshold_since_;
         bool reference_loss_failure_reported_ = false;
         std::string reference_loss_reason_;
+        std::string reference_loss_code_;
         std::mutex reference_safety_mutex_;
 
         ManeuverReferenceSafetyConfig referenceSafetyConfig() const;
