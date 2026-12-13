@@ -2125,10 +2125,9 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
     // this branch cleared the flag whenever it was already set and set it
     // again on the next update, so it flipped on every status and every
     // odometry update while the location stayed ON_GROUND; the ground
-    // estimator, which samples only once a location has been found, then saw
-    // it cleared at every odometry sample when one status arrived per sample
-    // and never evaluated the rest. The flag is cleared only when the handler
-    // starts or stops.
+    // estimator then sampled only while it was set and, with one status per
+    // odometry sample, never evaluated such a rest (it no longer reads the
+    // flag). The flag is cleared only when the handler starts or stops.
     adapter.drone_location() = DRONE_LOCATION_ON_GROUND;
     adapter.on_cable_id() = -1;
     has_found_initial_location_ = true;
