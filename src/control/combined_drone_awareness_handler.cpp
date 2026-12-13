@@ -134,6 +134,8 @@ void CombinedDroneAwarenessHandler::Start() {
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*node_);
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Start(): Creating history and atomic member objects");
+    // A (re)start finds the vehicle's location afresh.
+    has_found_initial_location_ = false;
     vehicle_status_adapter_history_ = std::make_shared<VehicleStatusAdapterHistory>(1);
     vehicle_odometry_adapter_history_ = std::make_shared<VehicleOdometryAdapterHistory>(2);
     measured_odometry_.Store(std::nullopt);
@@ -496,6 +498,7 @@ void CombinedDroneAwarenessHandler::Stop() {
     register_offboard_mode_srv_ = nullptr;
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Stop(): Clearing histories and atomics");
+    has_found_initial_location_ = false;
     {
         std::lock_guard<std::mutex> lock(odometry_ingest_mutex_);
         latest_local_reset_.reset();
@@ -2113,21 +2116,22 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
         has_found_initial_location_ = true;
         return;
 
-    } else if (!has_found_initial_location_) {
-        // Drone is unarmed and initial location has not been found and drone is not on cable,
-        // assume drone is on ground
-
-        adapter.drone_location() = DRONE_LOCATION_ON_GROUND;
-        adapter.on_cable_id() = -1;
-        has_found_initial_location_ = true;
-        return;
-
     }
 
-    // Assume drone is on ground:
+    // Disarmed, off the cable and above the landed threshold over the ground
+    // estimate (resting on a conductor without a latch, on a structure, on
+    // higher terrain): assume on the ground. This is a valid location: the
+    // flag stays set, as it does for every location above. Until 2026-12-13
+    // this branch cleared the flag whenever it was already set and set it
+    // again on the next update, so it flipped on every status and every
+    // odometry update while the location stayed ON_GROUND; the ground
+    // estimator, which samples only once a location has been found, then saw
+    // it cleared at every odometry sample when one status arrived per sample
+    // and never evaluated the rest. The flag is cleared only when the handler
+    // starts or stops.
     adapter.drone_location() = DRONE_LOCATION_ON_GROUND;
     adapter.on_cable_id() = -1;
-    has_found_initial_location_ = false;
+    has_found_initial_location_ = true;
 
 }
 
