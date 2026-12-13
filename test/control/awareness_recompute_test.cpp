@@ -135,18 +135,24 @@ public:
 
     // One PX4 cycle in lock step with the handler: the status, then the
     // local position and odometry 10 ms of sample time later, each fed only
-    // after the handler has applied the one before (no wall-time pacing; a
-    // bounded wait for each step). The odometry's x carries a step counter, so
-    // the step is applied when the awareness state shows it.
+    // after the handler has applied the one before (no wall-time pacing). The
+    // odometry's x carries a step counter, so the step is applied when the
+    // awareness state shows it. A message the handler has not applied within
+    // 0.5 s is sent again, identical (best-effort DDS may drop one while the
+    // reader is still matching the writer, under load at start-up), up to 10
+    // times: wall time only decides when to resend, never what is fed.
     bool step(bool armed, double altitude_up, double reference_altitude_amsl = 488.25) {
         using Clock = std::chrono::steady_clock;
-        auto wait_for = [](auto predicate) {
-            const auto deadline = Clock::now() + 5s;
-            while (Clock::now() < deadline) {
-                if (predicate()) return true;
-                std::this_thread::sleep_for(1ms);
+        auto deliver = [](auto send, auto applied) {
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                send();
+                const auto deadline = Clock::now() + 500ms;
+                while (Clock::now() < deadline) {
+                    if (applied()) return true;
+                    std::this_thread::sleep_for(1ms);
+                }
             }
-            return predicate();
+            return applied();
         };
         sample_us_ += 10000;
         px4_msgs::msg::VehicleStatus status;
@@ -155,8 +161,16 @@ public:
             ? px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED
             : px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
         status.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
-        status_->publish(status);
-        if (!wait_for([&] { return awareness_->adapter().armed() == armed; })) return false;
+        status.nav_state_timestamp = 1000;  // the handler keeps a status with a valid nav-state time
+        // Applied when the handler holds this status (its sample time) and the
+        // awareness shows its arming state.
+        const uint64_t status_us = sample_us_;
+        if (!deliver([&] { status_->publish(status); },
+                     [&] {
+                         const auto evidence = awareness_->GetVehicleNavigationEvidence();
+                         return evidence.latest && evidence.latest->source_timestamp_us == status_us &&
+                             awareness_->adapter().armed() == armed;
+                     })) return false;
 
         ++steps_;
         const float x = static_cast<float>(steps_) * 1e-3F;
@@ -171,7 +185,6 @@ public:
         local.ref_alt = static_cast<float>(reference_altitude_amsl);
         local.x = x;
         local.z = static_cast<float>(-altitude_up);
-        local_position_->publish(local);
 
         px4_msgs::msg::VehicleOdometry odometry;
         odometry.timestamp = sample_us_;
@@ -180,10 +193,20 @@ public:
         odometry.velocity_frame = px4_msgs::msg::VehicleOdometry::VELOCITY_FRAME_NED;
         odometry.q = {1.0f, 0.0f, 0.0f, 0.0f};
         odometry.position = {x, 0.0f, static_cast<float>(-altitude_up)};
-        odometry_->publish(odometry);
-        return wait_for([&] {
-            return std::abs(awareness_->adapter().state().position().x() - x) < 1e-6F;
-        });
+        // The local position (the reference altitude and reset provenance) is
+        // sent with the first step only: afterwards every step is exactly one
+        // vehicle status and one odometry update, the interleaving in which the
+        // pre-2026-12-13 estimator never evaluated a disarmed rest above the
+        // landed threshold (its location flag toggled twice per step).
+        const bool with_local = !local_sent_;
+        const bool applied = deliver(
+            [&] {
+                if (with_local) local_position_->publish(local);
+                odometry_->publish(odometry);
+            },
+            [&] { return std::abs(awareness_->adapter().state().position().x() - x) < 1e-6F; });
+        local_sent_ = local_sent_ || applied;
+        return applied;
     }
 
     void publishGripper(bool open) {
@@ -225,6 +248,7 @@ private:
     rclcpp::Publisher<iii_drone_interfaces::msg::Powerline>::SharedPtr powerline_;
     uint64_t sample_us_ = 1000000;
     int steps_ = 0;
+    bool local_sent_ = false;
 };
 
 class RclcppScope {
@@ -262,19 +286,20 @@ TEST(AwarenessRecompute, GroundAmslIsTheEstimatePlusTheLocalReferenceAltitude) {
 // keeps the ground it rested on before (ground_estimate_max_rise_m, 1.0 m in
 // this test's configuration), and its description names the held rest.
 //
-// Fed in lock step (status, then odometry, each applied before the next), as
-// PX4 interleaves them. Before 2026-12-13 the estimator only sampled while the
-// location's has_found_initial_location_ held, which a disarmed vehicle above
-// the landed threshold toggles on each status and each odometry update: with
-// one status per odometry sample it was false at every odometry sample, and
-// the rest on the conductor was never evaluated (this test failed 3 of 6 runs
-// paced by wall time, and fails every run in lock step on that code).
+// Fed in lock step (status, then odometry, each applied before the next).
+// Before 2026-12-13 the estimator only sampled while the location's
+// has_found_initial_location_ held, which a disarmed vehicle above the landed
+// threshold toggles on each status and each odometry update: with exactly one
+// status per odometry sample it was false at every odometry sample and the rest
+// on the conductor was never evaluated (this test, paced by wall time with a
+// local position per cycle, failed 3 of 6 runs; in this lock step it fails
+// every run on that code).
 TEST(AwarenessRecompute, ARestOnAConductorAfterAFlightIsNotLearnedAsGround) {
     RclcppScope rclcpp_scope;
     GroundedAwareness grounded("awareness_ground_held_test");
     auto steps = [&](int count, bool armed, double altitude_up) {
         for (int i = 0; i < count; ++i) {
-            ASSERT_TRUE(grounded.step(armed, altitude_up)) << "step " << i << " not applied within 5 s";
+            ASSERT_TRUE(grounded.step(armed, altitude_up)) << "step " << i << " not applied after 10 sends";
         }
     };
     // 100 ms sample period (test configuration), 10 ms per step: 30 steps
@@ -307,7 +332,7 @@ TEST(AwarenessRecompute, ARestWithinTheRiseLimitIsLearnedAfterAFlight) {
     GroundedAwareness grounded("awareness_ground_rise_test");
     auto steps = [&](int count, bool armed, double altitude_up) {
         for (int i = 0; i < count; ++i) {
-            ASSERT_TRUE(grounded.step(armed, altitude_up)) << "step " << i << " not applied within 5 s";
+            ASSERT_TRUE(grounded.step(armed, altitude_up)) << "step " << i << " not applied after 10 sends";
         }
     };
     steps(60, false, 0.0);
