@@ -134,8 +134,6 @@ void CombinedDroneAwarenessHandler::Start() {
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*node_);
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Start(): Creating history and atomic member objects");
-    // A (re)start finds the vehicle's location afresh.
-    has_found_initial_location_ = false;
     vehicle_status_adapter_history_ = std::make_shared<VehicleStatusAdapterHistory>(1);
     vehicle_odometry_adapter_history_ = std::make_shared<VehicleOdometryAdapterHistory>(2);
     measured_odometry_.Store(std::nullopt);
@@ -498,7 +496,6 @@ void CombinedDroneAwarenessHandler::Stop() {
     register_offboard_mode_srv_ = nullptr;
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Stop(): Clearing histories and atomics");
-    has_found_initial_location_ = false;
     {
         std::lock_guard<std::mutex> lock(odometry_ingest_mutex_);
         latest_local_reset_.reset();
@@ -1944,10 +1941,9 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
     // status; a single CLOSED frame, an old or a missing status does not.
     const bool gripper_closed =
         use_gripper_status_condition && adapter.gripper_latched();
-    const auto mark_on_cable = [this, &adapter](int cable_id) {
+    const auto mark_on_cable = [&adapter](int cable_id) {
         adapter.drone_location() = DRONE_LOCATION_ON_CABLE;
         adapter.on_cable_id() = cable_id;
-        has_found_initial_location_ = true;
     };
     const auto active_target_cable_id = [&adapter]() {
         if (
@@ -1971,7 +1967,6 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
     ) {
         adapter.drone_location() = DRONE_LOCATION_ON_GROUND;
         adapter.on_cable_id() = -1;
-        has_found_initial_location_ = true;
         return;
     }
 
@@ -2113,24 +2108,18 @@ void CombinedDroneAwarenessHandler::updateDroneLocation(CombinedDroneAwarenessAd
     // Check if in flight:
     if (adapter.armed()) {
         adapter.drone_location() = DRONE_LOCATION_IN_FLIGHT;
-        has_found_initial_location_ = true;
         return;
 
     }
 
     // Disarmed, off the cable and above the landed threshold over the ground
     // estimate (resting on a conductor without a latch, on a structure, on
-    // higher terrain): assume on the ground. This is a valid location: the
-    // flag stays set, as it does for every location above. Until 2026-12-13
-    // this branch cleared the flag whenever it was already set and set it
-    // again on the next update, so it flipped on every status and every
-    // odometry update while the location stayed ON_GROUND; the ground
-    // estimator then sampled only while it was set and, with one status per
-    // odometry sample, never evaluated such a rest (it no longer reads the
-    // flag). The flag is cleared only when the handler starts or stops.
+    // higher terrain): on the ground. Until 2026-12-13 this branch also
+    // flipped a has_found_initial_location_ flag on every status and
+    // odometry update, which starved the ground estimator's sampling of such
+    // a rest; the estimator no longer reads it and the flag is gone.
     adapter.drone_location() = DRONE_LOCATION_ON_GROUND;
     adapter.on_cable_id() = -1;
-    has_found_initial_location_ = true;
 
 }
 
