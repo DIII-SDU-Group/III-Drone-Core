@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -435,4 +436,75 @@ TEST(LandingContextTest, DescribesThePhaseTheEstimateAndTheReference)
 
   LandingContext none;
   EXPECT_NE(DescribeLandingContext(none).find("conductor estimate none"), std::string::npos);
+}
+
+// The pre-failure CLOSED re-check judges the gripper only on a board frame
+// received after contact (cable-release-fresh-frame). S018's frame timing,
+// replayed on GripperEvidence (receive times, s, relative to the abort at
+// 532.667): an OPEN frame at -0.761, contact at -0.605, the physical latch
+// at -0.36, the failure at 0, the board's CLOSED frame at +0.239.
+TEST(CableLandingRecheck, S018FrameTimingWaitsForTheFrameAfterContactAndReentersTheHoldCheck)
+{
+  using iii_drone::control::GripperEvidence;
+  using iii_drone::control::maneuver::detail::RecheckAwaitsFreshFrame;
+  using iii_drone::control::maneuver::detail::RecheckWait;
+  using iii_drone::control::maneuver::detail::RecheckWaitDecision;
+  using iii_drone::control::maneuver::detail::kRecheckFreshFrameWaitS;
+  using Clock = GripperEvidence::Clock;
+  const Clock::time_point t0{std::chrono::hours(1)};
+  const auto at = [&t0](double s) {
+    return t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
+  };
+
+  GripperEvidence evidence;
+  for (double t = -10.761; t < -0.7; t += 1.0) evidence.OnStatus(false, at(t));
+  const auto contact = at(-0.605);
+  const auto since_contact = [&]() { return *evidence.LastStatusAt() > contact; };
+
+  // At the failure: the last frame (OPEN, 0.76 s old, fresh) predates contact.
+  ASSERT_TRUE(evidence.FreshOpen(at(0.0)));
+  EXPECT_FALSE(since_contact());
+  EXPECT_TRUE(RecheckAwaitsFreshFrame(since_contact(), evidence.ClosedFrameFresh(at(0.0))));
+  EXPECT_EQ(RecheckWaitDecision(since_contact(), 0.0, kRecheckFreshFrameWaitS), RecheckWait::kWait);
+  EXPECT_EQ(RecheckWaitDecision(since_contact(), 0.2, kRecheckFreshFrameWaitS), RecheckWait::kWait);
+
+  // The CLOSED frame 0.239 s later decides: CLOSED, re-enter the hold check.
+  evidence.OnStatus(true, at(0.239));
+  EXPECT_TRUE(since_contact());
+  EXPECT_EQ(RecheckWaitDecision(since_contact(), 0.239, kRecheckFreshFrameWaitS), RecheckWait::kDecide);
+  EXPECT_TRUE(evidence.ClosedFrameFresh(at(0.239)));
+}
+
+TEST(CableLandingRecheck, ASilentBoardIsNotKnownClosedAfterTheWait)
+{
+  using iii_drone::control::maneuver::detail::RecheckAwaitsFreshFrame;
+  using iii_drone::control::maneuver::detail::RecheckWait;
+  using iii_drone::control::maneuver::detail::RecheckWaitDecision;
+  using iii_drone::control::maneuver::detail::kRecheckFreshFrameWaitS;
+  EXPECT_DOUBLE_EQ(kRecheckFreshFrameWaitS, 1.5);
+  EXPECT_EQ(RecheckWaitDecision(false, 1.49, kRecheckFreshFrameWaitS), RecheckWait::kWait);
+  EXPECT_EQ(RecheckWaitDecision(false, 1.5, kRecheckFreshFrameWaitS), RecheckWait::kBoardSilent);
+  // A frame since contact, or a fresh CLOSED frame (the push began on it):
+  // no wait, the re-check decides at once.
+  EXPECT_FALSE(RecheckAwaitsFreshFrame(true, false));
+  EXPECT_FALSE(RecheckAwaitsFreshFrame(false, true));
+  EXPECT_TRUE(RecheckAwaitsFreshFrame(false, false));
+}
+
+// A V gate failure in the middle of the push (or any failure hasFailed
+// finds from contact on) goes through the push's ramp-down and the CLOSED
+// re-check, never a direct failure with the push still commanded.
+TEST(CableLandingRecheck, AFailureFromContactOnIsRoutedThroughTheLatchPhase)
+{
+  using iii_drone::control::maneuver::detail::LandingFailureRoute;
+  using iii_drone::control::maneuver::detail::RouteLandingFailure;
+  // The approach: fails at once.
+  EXPECT_EQ(RouteLandingFailure(false, false, 0.0, 1.0), LandingFailureRoute::kFailNow);
+  // The V gate mid-push: routed; while the reference loop takes it up, still routed.
+  EXPECT_EQ(RouteLandingFailure(true, false, 0.0, 1.0), LandingFailureRoute::kRoute);
+  EXPECT_EQ(RouteLandingFailure(true, false, 0.9, 1.0), LandingFailureRoute::kRoute);
+  // A re-check (or the failure ramp) is already under way: it decides.
+  EXPECT_EQ(RouteLandingFailure(true, true, 0.0, 1.0), LandingFailureRoute::kAlreadyHandled);
+  // Nobody took it up within the limit (no reference computed): fail now.
+  EXPECT_EQ(RouteLandingFailure(true, false, 1.1, 1.0), LandingFailureRoute::kFailNow);
 }
