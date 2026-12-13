@@ -190,16 +190,6 @@ void CombinedDroneAwarenessHandler::Start() {
         ground_estimator_ = GroundAltitudeEstimator();
     }
 
-    ground_altitude_update_timer_ = node_->create_wall_timer(
-        std::chrono::milliseconds(configuration_->GetParameter("/control/maneuver_controller/ground_estimate_update_period_ms").as_int()),
-        [this]() {
-            if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::ground_altitude_update_timer_: Updating ground altitude estimate");
-            ground_altitude_update_timer_->cancel();
-        }
-    );
-
-    ground_altitude_update_timer_->cancel();
-
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Start(): Creating combined_drone_awareness_");
     combined_drone_awareness_adapter_ = std::make_shared<Atomic<CombinedDroneAwarenessAdapter>>();
 
@@ -494,9 +484,6 @@ void CombinedDroneAwarenessHandler::Stop() {
     combined_drone_awareness_adapter_ = nullptr;
 
     if(debug_) RCLCPP_DEBUG(node_->get_logger(), "CombinedDroneAwarenessHandler::Stop(): Stopping ground altitude estimate");
-    ground_altitude_update_timer_->cancel();
-    ground_altitude_update_timer_.reset();
-    ground_altitude_update_timer_ = nullptr;
 
     {
         std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
@@ -1763,13 +1750,22 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
     const CombinedDroneAwarenessAdapter & adapter
 ) {
 
-    if (vehicle_odometry_adapter_history_->empty()) {
+    // Every odometry update offers its sample; the estimator takes one per
+    // ground_estimate_update_period_ms by the samples' own times. No gate on
+    // the drone location: until 2026-12-13 a sample was offered only while
+    // has_found_initial_location_ held, which a disarmed vehicle above the
+    // landed threshold toggles on every location update (vehicle status and
+    // odometry each run one), so a rest on a conductor or on higher terrain
+    // was evaluated or not depending on how the callbacks interleaved.
+    if (vehicle_odometry_adapter_history_->empty() || vehicle_status_adapter_history_->empty()) {
         return;
     }
 
+    const auto odometry = (*vehicle_odometry_adapter_history_)[0];
     GroundAltitudeObservation observation;
     observation.now = std::chrono::steady_clock::now();
-    observation.position = (*vehicle_odometry_adapter_history_)[0].position();
+    observation.sample_time_ns = odometry.stamp().nanoseconds();
+    observation.position = odometry.position();
     observation.armed = adapter.armed();
     observation.has_cable_target = adapter.has_target();
     observation.gripper_latched = adapter.gripper_latched();
@@ -1780,22 +1776,15 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
         configuration_->GetParameter("/control/maneuver_controller/ground_estimate_window_size").as_int()));
     // Read at use: a change from the Configuration view applies to the next sample.
     config.max_rise_m = configuration_->GetParameter("/control/maneuver_controller/ground_estimate_max_rise_m").as_double();
+    config.sample_period = std::chrono::milliseconds(
+        configuration_->GetParameter("/control/maneuver_controller/ground_estimate_update_period_ms").as_int());
 
     if (observation.armed) {
         // Every armed update marks the flight, so the next rest is compared
         // with the estimate however briefly the vehicle was armed.
-        ground_altitude_update_timer_->cancel();
         std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
         // iii-parameter-snapshot: /control/maneuver_controller/ground_estimate_max_rise_m read at every sample above; the estimator keeps only this sample's outcome
         ground_estimator_.Observe(observation, config);
-        return;
-    }
-
-    if (!has_found_initial_location_) {
-        return;
-    }
-
-    if (!ground_altitude_update_timer_->is_canceled()) {
         return;
     }
 
@@ -1809,6 +1798,7 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
         std::lock_guard<std::mutex> lock(ground_estimator_mutex_);
         const double previous = ground_estimator_.estimate();
         outcome = ground_estimator_.Observe(observation, config);
+        if (outcome == GroundAltitudeOutcome::Skipped) return;
         outcome_changed = ground_estimator_.outcome_changed();
         ground_altitude_estimate = ground_estimator_.estimate();
         if (outcome_changed) {
@@ -1818,8 +1808,6 @@ void CombinedDroneAwarenessHandler::updateGroundAltitudeEstimate(
             description = prefix + description;
         }
     }
-
-    ground_altitude_update_timer_->reset();
 
     if (outcome_changed) {
         const point_t & p = observation.position;

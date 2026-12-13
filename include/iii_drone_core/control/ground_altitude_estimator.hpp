@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <optional>
 #include <string>
@@ -15,7 +16,13 @@ namespace iii_drone::control {
  * is and what says it is (not) resting on the ground.
  */
 struct GroundAltitudeObservation {
+    /** Receipt time, for the age of the estimate in its description. */
     std::chrono::steady_clock::time_point now{};
+    /**
+     * The odometry sample's own time (PX4's clock), nanoseconds; 0 when
+     * unknown (then the receipt time paces the samples).
+     */
+    int64_t sample_time_ns = 0;
     /** World-frame position, z up [m]. */
     iii_drone::types::point_t position = iii_drone::types::point_t::Zero();
     bool armed = false;
@@ -33,6 +40,11 @@ struct GroundAltitudeObservation {
 enum class GroundAltitudeOutcome {
     /** Armed: not resting, nothing learned; the next rest follows a flight. */
     Flying,
+    /**
+     * Disarmed, but within sample_period of the last disarmed sample taken:
+     * nothing changes (the estimate takes one sample per period).
+     */
+    Skipped,
     /** Resting on the ground: the altitude went into the estimate. */
     Learned,
     /** Resting on a cable (target, latch or on-cable location): not ground. */
@@ -81,6 +93,12 @@ public:
         std::size_t window_size = 10;
         /** 0 or less: every rest off the cable is learned (the old rule). */
         double max_rise_m = 1.0;
+        /**
+         * One disarmed sample per period (ground_estimate_update_period_ms),
+         * paced by the samples' own times: every disarmed odometry sample is
+         * offered and none depends on when a callback or a timer ran.
+         */
+        std::chrono::nanoseconds sample_period{std::chrono::milliseconds(50)};
     };
 
     GroundAltitudeOutcome Observe(const GroundAltitudeObservation & observation, const Config & config);
@@ -113,6 +131,8 @@ private:
     iii_drone::types::point_t learned_position_ = iii_drone::types::point_t::Zero();
     // An arming since the last learned rest: the next rest follows a flight.
     bool flown_since_learned_ = false;
+    // The time of the last disarmed sample taken (sample or receipt clock).
+    std::optional<int64_t> last_disarmed_sample_ns_;
     std::optional<GroundAltitudeOutcome> last_outcome_;
     bool outcome_changed_ = false;
     iii_drone::types::point_t held_position_ = iii_drone::types::point_t::Zero();

@@ -8,6 +8,7 @@ namespace iii_drone::control {
 const char * GroundAltitudeOutcomeName(GroundAltitudeOutcome outcome) {
     switch (outcome) {
         case GroundAltitudeOutcome::Flying: return "flying";
+        case GroundAltitudeOutcome::Skipped: return "skipped";
         case GroundAltitudeOutcome::Learned: return "learned";
         case GroundAltitudeOutcome::HeldOnCable: return "held on the cable";
         case GroundAltitudeOutcome::HeldElevated: return "held elevated";
@@ -22,16 +23,31 @@ GroundAltitudeOutcome GroundAltitudeEstimator::Observe(
     GroundAltitudeOutcome outcome;
     if (observation.armed) {
         flown_since_learned_ = true;
+        // The first disarmed sample after a flight is taken at once.
+        last_disarmed_sample_ns_.reset();
         outcome = GroundAltitudeOutcome::Flying;
-    } else if (observation.has_cable_target || observation.gripper_latched || observation.on_cable) {
-        outcome = GroundAltitudeOutcome::HeldOnCable;
     } else {
-        const double z = observation.position.z();
-        const double rise = z - estimate_;
-        if (learned() && flown_since_learned_ && config.max_rise_m > 0.0 && rise > config.max_rise_m) {
-            outcome = GroundAltitudeOutcome::HeldElevated;
+        // One sample per period, paced by the samples' own times: the outcome
+        // depends only on the sequence of samples, never on callback timing.
+        const int64_t time_ns = observation.sample_time_ns > 0
+            ? observation.sample_time_ns
+            : std::chrono::duration_cast<std::chrono::nanoseconds>(
+                observation.now.time_since_epoch()).count();
+        if (last_disarmed_sample_ns_ && time_ns >= *last_disarmed_sample_ns_ &&
+            time_ns - *last_disarmed_sample_ns_ < config.sample_period.count()) {
+            outcome_changed_ = false;
+            return GroundAltitudeOutcome::Skipped;
+        }
+        last_disarmed_sample_ns_ = time_ns;
+        if (observation.has_cable_target || observation.gripper_latched || observation.on_cable) {
+            outcome = GroundAltitudeOutcome::HeldOnCable;
         } else {
-            outcome = GroundAltitudeOutcome::Learned;
+            const double rise = observation.position.z() - estimate_;
+            if (learned() && flown_since_learned_ && config.max_rise_m > 0.0 && rise > config.max_rise_m) {
+                outcome = GroundAltitudeOutcome::HeldElevated;
+            } else {
+                outcome = GroundAltitudeOutcome::Learned;
+            }
         }
     }
 

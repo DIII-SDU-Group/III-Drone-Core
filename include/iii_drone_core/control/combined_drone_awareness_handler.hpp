@@ -1020,10 +1020,6 @@ namespace control {
         GroundAltitudeEstimator ground_estimator_;
         mutable std::mutex ground_estimator_mutex_;
 
-        /**
-         * @brief Timer for updating the ground altitude estimate.
-         */
-        rclcpp::TimerBase::SharedPtr ground_altitude_update_timer_;
 
         // Last published ground frame (only rviz shows it): published when it
         // moves or once a second, not at the 20 Hz estimate rate, since every
@@ -1033,9 +1029,10 @@ namespace control {
 
         /**
          * @brief Feeds the ground altitude estimator (GroundAltitudeEstimator)
-         * from the current awareness: every update while armed (the next
-         * rest follows a flight), one sample per
-         * ground_estimate_update_period_ms while disarmed. Logs the edges: a
+         * from the current awareness: every odometry update offers its
+         * sample (armed: the next rest follows a flight; disarmed: one sample
+         * per ground_estimate_update_period_ms of the samples' own times),
+         * whatever the drone location. Logs the edges: a
          * rest learned as ground (INFO), a rest held on the cable (INFO) or
          * held elevated after a flight (WARN).
          *
