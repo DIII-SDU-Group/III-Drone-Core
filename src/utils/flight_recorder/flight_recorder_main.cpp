@@ -159,6 +159,12 @@ int main(int argc, char ** argv)
 
     int status = 0;
     try {
+        // rclcpp 28.1.x's events executor never services an entity created
+        // at the address of one destroyed since its last refresh. The
+        // recorder only adds subscriptions while it spins (rosbag2's
+        // discovery thread) and destroys none until it stops, so it is not
+        // exposed (docs/runtime-launch-and-node-graph.md section 5,
+        // test/test_executor_rules.py).
         auto executor = std::make_shared<rclcpp::experimental::executors::EventsExecutor>();
 
         // Detached: it may still wait in sigwait() when the process ends
