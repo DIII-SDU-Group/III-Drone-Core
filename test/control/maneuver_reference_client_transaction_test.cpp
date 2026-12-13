@@ -11089,6 +11089,7 @@ TEST(CableLandingLatchFailure, AfterAConfirmedLatchTheConductorOutOfViewDoesNotF
         std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
         ASSERT_TRUE(landing.routed_failure_.has_value()) << "pushing without a latch: the unseen target is routed";
         EXPECT_NE(landing.routed_failure_->find("not known"), std::string::npos) << *landing.routed_failure_;
+        EXPECT_EQ(landing.routed_failure_code_, iii_drone::control::maneuver::ReasonCode::TARGET_INVALID) << "a routed failure keeps its code";
         landing.routed_failure_.reset();
     }
 
@@ -11656,6 +11657,8 @@ TEST(CableLandingLatchFailure, AVGateFailureMidPushWithASilentBoardFailsAfterThe
     EXPECT_NE(landing.latch_phase_failure_.find("silent board"), std::string::npos) << landing.latch_phase_failure_;
     EXPECT_NE(landing.latch_phase_failure_.find("does not report CLOSED"), std::string::npos)
         << landing.latch_phase_failure_;
+    EXPECT_EQ(landing.latch_phase_failure_code_, iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED)
+        << "the routed V gate failure ends the landing with its own code";
     EXPECT_TRUE(landing.latch_failure_ramping_) << "the ramp down to hover continues before the position hold";
     landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
 }
@@ -11675,6 +11678,35 @@ TEST(CableLandingLatchFailure, AVGateFailureInTheApproachFailsAtOnce) {
         landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
     }
     EXPECT_TRUE(landing.hasFailed(maneuver));
+    EXPECT_EQ(landing.noted_failure().code, iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED);
     std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
     EXPECT_FALSE(landing.routed_failure_.has_value());
+}
+
+// A push failure of the latch phase itself (the rise guard without a latch)
+// with a board silent since contact: the gripper's state is unknown, the
+// landing fails with GRIPPER_NOT_READY after the wait. A routed failure
+// (above) keeps its own code instead.
+TEST(CableLandingLatchFailure, APushFailureWithASilentBoardEndsWithGripperNotReady) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("push_failure_silent_board");
+    auto & landing = *harness.landing;
+    const iii_drone::control::State state(
+        point_t(1.0F, 2.0F, 3.0F), vector_t::Zero(), 0.3, vector_t::Zero(), rclcpp::Time(0));
+    const auto now = std::chrono::steady_clock::now();
+    boardFrames(harness, now, {{-1.761, false}, {-0.761, false}});
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    landing.landing_params_ = CableLandingManeuverServer::LandingParams{};
+    landing.hold_check_reentries_.Reset(landing.landing_params_.hold_check_max_reentries);
+    landing.landing_hover_thrust_ = 0.5;
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kPush;
+    landing.latch_push_started_at_ = After(now, -0.4);
+    landing.latch_push_acceleration_ = 2.5;
+    landing.recheckOrFail(state, now, 2.5, "the rise guard ended the latch push without a latch (test)");
+    ASSERT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
+    landing.latchPhaseReference(state, iii_drone::control::Reference(), After(now, 1.6));
+    EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kFailed);
+    EXPECT_EQ(landing.latch_phase_failure_code_, iii_drone::control::maneuver::ReasonCode::GRIPPER_NOT_READY) << landing.latch_phase_failure_;
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
 }
