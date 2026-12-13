@@ -551,6 +551,7 @@ bool CableAwareFlyToPositionManeuverServer::hasFailed(Maneuver &) {
         return true;
     }
     if (!cda_handler->offboard()) {
+        noteNotInControl();
         logNotOffboard("CableAwareFlyToPositionManeuverServer::hasFailed(): Drone is not in offboard mode");
         return true;
     }

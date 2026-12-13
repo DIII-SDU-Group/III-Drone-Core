@@ -188,6 +188,13 @@ void ManeuverServer::noteAndPublishFailure(const std::string & code, const std::
     publishGoalRejection(current_maneuver_.Load().requestIdentity(), code, reason, false);
 }
 
+void ManeuverServer::noteNotInControl() const {
+    noteFailure(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL,
+        operatorNativeControl()
+            ? "the operator selected a PX4-native mode (the stack is no longer in control of the aircraft)"
+            : "the stack is not in control of the aircraft (offboard / CustomOperation mode is not active)");
+}
+
 ReasonNote ManeuverServer::noted_failure() const {
     std::lock_guard<std::mutex> lock(reason_note_mutex_);
     return failure_note_;
@@ -458,11 +465,11 @@ bool ManeuverServer::operatorNativeControl() const {
 }
 
 void ManeuverServer::logNotOffboard(const char * message) const {
-    // At admission the goal's refusal; while running the execution's failure.
-    noteFailure(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL,
-        operatorNativeControl()
-            ? "the operator selected a PX4-native mode (the stack is no longer in control of the aircraft)"
-            : "the stack is not in control of the aircraft (offboard / CustomOperation mode is not active)");
+    // The refusal of a goal being admitted (a thread-local note). A running
+    // maneuver's hasFailed notes its failure itself (noteNotInControl): the
+    // scheduler also checks queued goals on its own thread.
+    iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::NOT_IN_CONTROL,
+        "the stack is not in control of the aircraft (offboard / CustomOperation mode is not active)");
     if (operatorNativeControl()) {
         RCLCPP_INFO(node_->get_logger(),
             "%s (operator selected a PX4-native mode)", message);
