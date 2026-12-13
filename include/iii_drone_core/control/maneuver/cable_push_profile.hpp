@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 /*****************************************************************************/
 // Class
@@ -60,6 +62,48 @@ namespace maneuver {
         static Px4 Classify(bool evidence_fresh, bool airborne, double thrust_up) {
             if (!evidence_fresh) return Px4::kUnknown;
             return airborne && thrust_up >= kMinPushingThrust ? Px4::kPushing : Px4::kNotPushing;
+        }
+
+        /**
+         * @brief PX4's acceleration setpoint (up) at or below which its
+         * position controller holds the not-taken-off idle setpoint: PX4
+         * commands 100 m/s^2 down (zero thrust) until its take-off logic
+         * accepts an upward setpoint.
+         */
+        static constexpr double kNotTakenOffAccelerationUp = -50.0;
+
+        /**
+         * @brief What PX4 reported about a push, for its failure line: the
+         * land detector (age in s) and the position controller's thrust and
+         * acceleration setpoint; names PX4's not-taken-off idle setpoint.
+         * A negative age means no sample.
+         */
+        static std::string DescribePx4(
+            double land_age_s, bool landed, bool maybe_landed, bool ground_contact,
+            double setpoint_age_s, double thrust_up, double acceleration_up
+        ) {
+            char land[128];
+            if (land_age_s < 0.0) {
+                std::snprintf(land, sizeof(land), "PX4 land detector: no sample");
+            } else {
+                std::snprintf(land, sizeof(land),
+                    "PX4 land detector: landed %d, maybe landed %d, ground contact %d (%.1f s old)",
+                    landed ? 1 : 0, maybe_landed ? 1 : 0, ground_contact ? 1 : 0, land_age_s);
+            }
+            char setpoint[320];
+            if (setpoint_age_s < 0.0) {
+                std::snprintf(setpoint, sizeof(setpoint), "PX4 thrust setpoint: no fresh sample");
+            } else {
+                std::snprintf(setpoint, sizeof(setpoint),
+                    "PX4 thrust %.3f, acceleration setpoint %.1f m/s^2 up (%.1f s old)%s",
+                    thrust_up, acceleration_up, setpoint_age_s,
+                    acceleration_up <= kNotTakenOffAccelerationUp
+                        ? ": PX4's not-taken-off idle (zero thrust); its take-off logic did not accept the "
+                          "upward setpoint (an external mode without PX4's offboard control flag never does; "
+                          "see the mission executor's ControlModeConfigGuard)"
+                        : "");
+            }
+            return std::string(land) + "; " + setpoint;
         }
 
         struct Limits {

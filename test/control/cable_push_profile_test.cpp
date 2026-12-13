@@ -112,3 +112,42 @@ TEST(CablePushProfile, RejectsInvalidTargetsAndLimits) {
     no_jerk.jerk_m_s3 = 0.0;
     EXPECT_THROW(CablePushProfile(3.0, no_jerk, t0), std::invalid_argument);
 }
+
+// Soak-5 S014 (2026-12-13, Leave Cable's pre-release push on the cable):
+// PX4 armed on the cable but ran the mode without its offboard control flag,
+// so its take-off logic never accepted the push's upward setpoint. Its land
+// detector kept landed, maybe landed and ground contact, and its position
+// controller held the not-taken-off idle (thrust 0, 100 m/s^2 down) for the
+// whole 8 s start timeout: the push only requested takeoff and failed.
+TEST(CablePushProfile, S014Px4NeverTakesOffFailsAfterTheStartTimeout) {
+    const auto t0 = CablePushProfile::Clock::time_point{};
+    CablePushProfile push(3.0, limits(), t0);
+
+    for (auto t = t0; t <= t0 + 8s; t += 100ms) {
+        const bool airborne = false;  // landed 1, maybe landed 1, ground contact 1
+        const double thrust = 0.001;
+        EXPECT_DOUBLE_EQ(push.Update(t, CablePushProfile::Classify(true, airborne, thrust)), 0.2);
+        EXPECT_FALSE(push.failed(t));
+        EXPECT_FALSE(push.established());
+    }
+    EXPECT_TRUE(push.failed(t0 + 8100ms));
+    EXPECT_FALSE(push.pushingLost());
+}
+
+// The failure line carries PX4's state, so the record shows why PX4 did not
+// push without its bag or ULog.
+TEST(CablePushProfile, DescribePx4NamesTheNotTakenOffIdle) {
+    const std::string idle = CablePushProfile::DescribePx4(0.4, true, true, true, 0.02, 0.001, -100.0);
+    EXPECT_NE(idle.find("landed 1, maybe landed 1, ground contact 1 (0.4 s old)"), std::string::npos);
+    EXPECT_NE(idle.find("PX4 thrust 0.001, acceleration setpoint -100.0 m/s^2 up"), std::string::npos);
+    EXPECT_NE(idle.find("not-taken-off idle"), std::string::npos);
+    EXPECT_NE(idle.find("offboard control flag"), std::string::npos);
+
+    const std::string flying = CablePushProfile::DescribePx4(0.1, false, false, false, 0.02, 0.69, 0.2);
+    EXPECT_NE(flying.find("landed 0, maybe landed 0, ground contact 0"), std::string::npos);
+    EXPECT_EQ(flying.find("not-taken-off idle"), std::string::npos);
+
+    const std::string none = CablePushProfile::DescribePx4(-1.0, false, false, false, -1.0, 0.0, 0.0);
+    EXPECT_NE(none.find("PX4 land detector: no sample"), std::string::npos);
+    EXPECT_NE(none.find("PX4 thrust setpoint: no fresh sample"), std::string::npos);
+}

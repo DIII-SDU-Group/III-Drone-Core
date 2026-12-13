@@ -555,15 +555,27 @@ bool HoverOnCableManeuverServer::hasFailed(Maneuver &) {
         );
         return true;
     }
-    if (push_ && push_->failed(vehicle_now())) {
+    const auto now = vehicle_now();
+    if (push_ && push_->failed(now)) {
+        // The record must show why PX4 did not push (soak-5 S014): its land
+        // detector and its position controller's output at the failure.
+        const auto land = awareness_handler()->px4_land_state();
+        const auto setpoint = awareness_handler()->px4_thrust_setpoint(now);
+        const std::string px4 = CablePushProfile::DescribePx4(
+            land ? std::chrono::duration<double>(now - land->received_at).count() : -1.0,
+            land && land->landed, land && land->maybe_landed, land && land->ground_contact,
+            setpoint ? std::chrono::duration<double>(now - setpoint->received_at).count() : -1.0,
+            setpoint ? setpoint->thrust_up : 0.0,
+            setpoint ? setpoint->acceleration_up : 0.0);
         RCLCPP_ERROR(
             node()->get_logger(),
-            "HoverOnCableManeuverServer::hasFailed(): push failed: %s (acceleration %.2f of %.2f m/s^2).",
+            "HoverOnCableManeuverServer::hasFailed(): push failed: %s (acceleration %.2f of %.2f m/s^2); %s.",
             push_->pushingLost()
                 ? "PX4 stopped applying it (landed, maybe landed, ground contact or no thrust)"
                 : "PX4 did not apply it (airborne with thrust) within the timeout",
             push_->acceleration(),
-            push_->target()
+            push_->target(),
+            px4.c_str()
         );
         return true;
     }
