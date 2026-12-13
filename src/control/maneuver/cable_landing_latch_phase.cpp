@@ -218,6 +218,7 @@ void CableLandingManeuverServer::startLatchPush(
         ? params.latch_criteria.min_span_s + kPushConfirmationGraceS : 0.0;
     latch_push_sequence_.Start(now, sequence);
     latch_push_started_at_ = now;
+    latch_push_cause_ = cause;
     latch_phase_ = LatchPhase::kPush;
     cda_handler->SetCableContact(true);
 
@@ -225,7 +226,8 @@ void CableLandingManeuverServer::startLatchPush(
         node()->get_logger(),
         "CableLandingManeuverServer: contact (%s) at z=%.3f: pushing up at %.2f m/s^2 (%.2f x hover thrust %s, "
         "cap %.2f, ramped at %.2f m/s^3); on a latch (%s) for at least %.1f s after the first CLOSED frame, at most "
-        "%.1f s without one; %s.",
+        "%.1f s without one; %s; from here the V gate, the rise guard and the latch decide (the approach's motion "
+        "margins no longer apply).",
         cause, state.position()(2), target, ratio,
         landing_hover_thrust_ ? std::to_string(*landing_hover_thrust_).c_str() : "not measured",
         max_thrust, limits.jerk_m_s3,

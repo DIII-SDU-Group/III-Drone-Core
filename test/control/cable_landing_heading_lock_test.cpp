@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -324,4 +325,114 @@ TEST(CableTargetAlignedWithGripperTest, RejectsATargetThatIgnoresTheGripperYaw)
 
   EXPECT_FALSE(CableTargetAlignedWithGripper(
     iii_drone::types::quaternionFromQuaternionMsg(target_in_gripper.quaternion), kMaxInitialYawError));
+}
+
+// Soak-4b cycle 105 (S018, 2026-12-13): the abort line's own numbers. The
+// conductor's world yaw -0.2427 (cable_dir_xy [0.9707, -0.2403]) and the
+// vehicle's velocity [0.2029, 0.4674, -0.0416] give 0.5025 m/s across the
+// conductor and 0.0846 m/s along it.
+TEST(ApproachMotionMarginsTest, PerpendicularVelocityIsTheVelocityAcrossTheConductor)
+{
+  using iii_drone::control::maneuver::detail::PerpendicularVelocity;
+  using iii_drone::types::vector_t;
+  const double yaw = std::atan2(-0.2403, 0.9707);
+  EXPECT_NEAR(PerpendicularVelocity(vector_t(0.2029, 0.4674, -0.0416), yaw), 0.5025, 5e-4);
+  // Along the conductor, vertical: none across it; the sign does not matter.
+  EXPECT_NEAR(PerpendicularVelocity(vector_t(0.9707, -0.2403, 0.0), yaw), 0.0, 1e-6);
+  EXPECT_NEAR(PerpendicularVelocity(vector_t(0.0, 0.0, 0.8), yaw), 0.0, 1e-9);
+  EXPECT_NEAR(PerpendicularVelocity(vector_t(-0.2029, -0.4674, 0.0), yaw), 0.5025, 5e-4);
+  // A cable axis is the same under a half turn.
+  EXPECT_NEAR(PerpendicularVelocity(vector_t(0.2029, 0.4674, 0.0), yaw + M_PI), 0.5025, 5e-4);
+}
+
+// S018: the gripper latched 0.25 s after contact (the gripper at capture
+// height); the aircraft then swung on the conductor under the push, 0.50 m/s
+// across it, and the approach's 0.5 m/s margin failed the landing 0.24 s
+// before the board's CLOSED frame arrived. 402 SIM landings: at most
+// 0.042 m/s across the conductor before the latch (the approach and contact),
+// up to 0.57 m/s between the latch and its first CLOSED frame.
+TEST(ApproachMotionMarginsTest, TheMotionMarginsJudgeTheApproachOnly)
+{
+  using iii_drone::control::maneuver::detail::ApproachMotionLimits;
+  using iii_drone::control::maneuver::detail::ApproachMotionMarginViolated;
+  using iii_drone::control::maneuver::detail::ApproachMotionViolation;
+  const ApproachMotionLimits limits{0.5, 0.314159265, 1.570796327};
+
+  // The S018 sample: a violation in the approach, none from contact on.
+  EXPECT_EQ(ApproachMotionMarginViolated(0.5025, 0.01, 0.02, limits, false),
+            ApproachMotionViolation::kPerpendicularVelocity);
+  EXPECT_EQ(ApproachMotionMarginViolated(0.5025, 0.01, 0.02, limits, true), ApproachMotionViolation::kNone);
+  // The largest swing seen before a CLOSED frame (a W7 run, 2026-12-11).
+  EXPECT_EQ(ApproachMotionMarginViolated(0.57, 0.0, 0.0, limits, true), ApproachMotionViolation::kNone);
+
+  // The yaw margins: the same rule.
+  EXPECT_EQ(ApproachMotionMarginViolated(0.0, -0.40, 0.0, limits, false), ApproachMotionViolation::kYawError);
+  EXPECT_EQ(ApproachMotionMarginViolated(0.0, -0.40, 0.0, limits, true), ApproachMotionViolation::kNone);
+  EXPECT_EQ(ApproachMotionMarginViolated(0.0, 0.0, -1.6, limits, false), ApproachMotionViolation::kYawRate);
+  EXPECT_EQ(ApproachMotionMarginViolated(0.0, 0.0, -1.6, limits, true), ApproachMotionViolation::kNone);
+
+  // At a limit is no violation; the approach's largest SIM sample and the
+  // windy 12-08 field approaches (at most 0.18 m/s) are well inside it.
+  EXPECT_EQ(ApproachMotionMarginViolated(0.5, 0.314159265, 1.570796327, limits, false),
+            ApproachMotionViolation::kNone);
+  EXPECT_EQ(ApproachMotionMarginViolated(0.042, 0.0, 0.0, limits, false), ApproachMotionViolation::kNone);
+  EXPECT_EQ(ApproachMotionMarginViolated(0.18, 0.0, 0.0, limits, false), ApproachMotionViolation::kNone);
+}
+
+TEST(LandingContextTest, ConductorEstimateJumpIsAcrossTheConductor)
+{
+  using iii_drone::control::maneuver::detail::ConductorEstimateJump;
+  using iii_drone::types::vector_t;
+  const vector_t axis(1.0, 0.0, 0.0);
+  // Along the conductor a line's point is arbitrary: no jump.
+  EXPECT_NEAR(ConductorEstimateJump(vector_t(0.30, 0.0, 0.0), axis), 0.0, 1e-9);
+  EXPECT_NEAR(ConductorEstimateJump(vector_t(0.30, 0.03, -0.04), axis), 0.05, 1e-6);
+  // Unknown direction: the full distance.
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_NEAR(ConductorEstimateJump(vector_t(0.30, 0.0, 0.40), vector_t(nan, nan, nan)), 0.5, 1e-6);
+  EXPECT_NEAR(ConductorEstimateJump(vector_t(0.30, 0.0, 0.40), vector_t(0.0, 0.0, 0.0)), 0.5, 1e-6);
+  EXPECT_TRUE(std::isnan(ConductorEstimateJump(vector_t(nan, 0.0, 0.0), axis)));
+}
+
+// The margin failure lines state the phase, the conductor estimate and the
+// reference, so a record alone tells a contact's motion from an estimate jump
+// or a reference kink (S018 needed the board log and the bag to place the
+// abort 0.61 s into the push).
+TEST(LandingContextTest, DescribesThePhaseTheEstimateAndTheReference)
+{
+  using iii_drone::control::maneuver::detail::DescribeLandingContext;
+  using iii_drone::control::maneuver::detail::LandingContext;
+  using iii_drone::types::vector_t;
+
+  LandingContext approach;
+  approach.board = "reports OPEN (5 consecutive frame(s)), last frame 0.4 s old";
+  approach.estimate_known = true;
+  approach.estimate_age_s = 0.05;
+  approach.estimate_last_jump_m = 0.012;
+  approach.estimate_largest_jump_m = 0.031;
+  approach.reference_velocity = vector_t(0.003, -0.010, 0.200);
+  const std::string a = DescribeLandingContext(approach);
+  EXPECT_NE(a.find("phase approach"), std::string::npos) << a;
+  EXPECT_NE(a.find("board reports OPEN"), std::string::npos) << a;
+  EXPECT_NE(a.find("conductor estimate live, updated 0.05 s ago, last update moved it 0.012 m"), std::string::npos) << a;
+  EXPECT_NE(a.find("largest 0.031 m"), std::string::npos) << a;
+  EXPECT_NE(a.find("reference velocity [0.003, -0.010, 0.200] m/s"), std::string::npos) << a;
+
+  LandingContext push = approach;
+  push.contact = true;
+  push.since_contact_s = 0.61;
+  push.contact_cause = "the gripper reached capture height";
+  push.estimate_frozen = true;
+  push.frozen_for_s = 0.80;
+  push.estimate_age_s = 0.85;
+  push.reference_acceleration_z = 0.74;
+  const std::string p = DescribeLandingContext(push);
+  EXPECT_NE(p.find("phase push, 0.61 s after contact (the gripper reached capture height), no latch confirmed yet"),
+            std::string::npos) << p;
+  EXPECT_NE(p.find("conductor estimate frozen, updated 0.85 s ago"), std::string::npos) << p;
+  EXPECT_NE(p.find("frozen 0.80 s ago"), std::string::npos) << p;
+  EXPECT_NE(p.find("reference: horizontal velocity 0, vertical acceleration 0.74 m/s^2"), std::string::npos) << p;
+
+  LandingContext none;
+  EXPECT_NE(DescribeLandingContext(none).find("conductor estimate none"), std::string::npos);
 }

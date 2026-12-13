@@ -19,9 +19,11 @@
 #include <geometry_msgs/msg/quaternion_stamped.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <mutex>
+#include <string>
 
 #include <eigen3/Eigen/Geometry>
 
@@ -149,6 +151,160 @@ namespace maneuver {
          */
         inline bool AboveTargetBoundViolated(double z_distance, double max_above_m, bool latch_phase_started) {
             return !latch_phase_started && z_distance > max_above_m;
+        }
+
+        /**
+         * @brief The horizontal velocity across the conductor (world frame,
+         * cable_yaw the conductor's world yaw): the vehicle's world velocity
+         * without its vertical and along-conductor parts.
+         */
+        inline double PerpendicularVelocity(const iii_drone::types::vector_t & velocity_world, double cable_yaw) {
+            const double cx = std::cos(cable_yaw);
+            const double cy = std::sin(cable_yaw);
+            return std::abs(-static_cast<double>(velocity_world(0)) * cy + static_cast<double>(velocity_world(1)) * cx);
+        }
+
+        /** The approach's limits on the vehicle's motion near the conductor. */
+        struct ApproachMotionLimits {
+            double max_perpendicular_velocity = 0.5;
+            double max_yaw_error = 0.314159265;
+            double max_yaw_rate = 1.570796327;
+        };
+
+        enum class ApproachMotionViolation { kNone, kPerpendicularVelocity, kYawError, kYawRate };
+
+        /**
+         * @brief Which of the approach's motion margins the vehicle violates
+         * near the conductor: the velocity across the conductor, the yaw error
+         * to the conductor's axis and the yaw rate. They judge the approach
+         * only: they keep the gripper from meeting the conductor sideways or
+         * twisted. From contact on (the latch phase: the gripper at capture
+         * height, the climb stalled, or a CLOSED frame) the vehicle's motion
+         * is the contact's: the gripper's V centres the conductor, and once
+         * the gripper has latched the aircraft swings on the conductor while
+         * the push presses up. The board reports the latch about once a
+         * second, so Core learns of it 0.1 to 1 s after the fact (soak-4b
+         * cycle 105, S018: latched 0.25 s after contact, the swing reached
+         * 0.50 m/s across the conductor 0.36 s later and failed the landing
+         * 0.24 s before the CLOSED frame arrived; 402 SIM landings: at most
+         * 0.042 m/s before the latch, up to 0.57 m/s between the latch and
+         * its first CLOSED frame). The V gate (the conductor inside the
+         * gripper), the rise guard, the push timeout and the CLOSED re-check
+         * bound the push instead.
+         */
+        inline ApproachMotionViolation ApproachMotionMarginViolated(
+            double perpendicular_velocity,
+            double yaw_error,
+            double yaw_rate,
+            const ApproachMotionLimits & limits,
+            bool latch_phase_started
+        ) {
+            if (latch_phase_started) {
+                return ApproachMotionViolation::kNone;
+            }
+            if (perpendicular_velocity > limits.max_perpendicular_velocity) {
+                return ApproachMotionViolation::kPerpendicularVelocity;
+            }
+            if (std::abs(yaw_error) > limits.max_yaw_error) {
+                return ApproachMotionViolation::kYawError;
+            }
+            if (std::abs(yaw_rate) > limits.max_yaw_rate) {
+                return ApproachMotionViolation::kYawRate;
+            }
+            return ApproachMotionViolation::kNone;
+        }
+
+        /**
+         * @brief How far a new conductor estimate moved from the previous one
+         * across the conductor (along it a line's point is arbitrary):
+         * delta's part orthogonal to direction, or its full length when the
+         * direction is unknown.
+         */
+        inline double ConductorEstimateJump(
+            const iii_drone::types::vector_t & delta,
+            const iii_drone::types::vector_t & direction
+        ) {
+            const Eigen::Vector3d d = delta.cast<double>();
+            Eigen::Vector3d axis = direction.cast<double>();
+            if (!d.allFinite()) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            if (!axis.allFinite() || axis.norm() < 1e-6) {
+                return d.norm();
+            }
+            axis.normalize();
+            return (d - d.dot(axis) * axis).norm();
+        }
+
+        /**
+         * @brief What a safety-margin failure line states about the landing:
+         * its phase, the conductor estimate it steers to and the reference,
+         * so the cause is clear from the flight record alone (a jump in the
+         * estimate, a reference kink, or the contact's own motion).
+         */
+        struct LandingContext {
+            /** From contact on (the latch phase). */
+            bool contact = false;
+            double since_contact_s = std::numeric_limits<double>::quiet_NaN();
+            std::string contact_cause;
+            /** The latch phase confirmed the latch (a CLOSED frame). */
+            bool latch_confirmed = false;
+            /** The board's state as the gripper evidence describes it. */
+            std::string board;
+            /** A conductor estimate exists; frozen once out of the sensor's view at the gripper. */
+            bool estimate_known = false;
+            bool estimate_frozen = false;
+            double estimate_age_s = std::numeric_limits<double>::quiet_NaN();
+            double frozen_for_s = std::numeric_limits<double>::quiet_NaN();
+            double estimate_last_jump_m = std::numeric_limits<double>::quiet_NaN();
+            double estimate_largest_jump_m = std::numeric_limits<double>::quiet_NaN();
+            /** The approach's last horizontal + vertical reference velocity (world). */
+            iii_drone::types::vector_t reference_velocity = iii_drone::types::vector_t::Constant(
+                std::numeric_limits<float>::quiet_NaN());
+            /** The push's vertical acceleration reference (from contact on). */
+            double reference_acceleration_z = std::numeric_limits<double>::quiet_NaN();
+        };
+
+        inline std::string DescribeLandingContext(const LandingContext & context) {
+            char text[768];
+            std::string phase;
+            if (!context.contact) {
+                phase = "phase approach";
+            } else {
+                std::snprintf(text, sizeof(text), "phase push, %.2f s after contact (%s), %s",
+                    context.since_contact_s, context.contact_cause.c_str(),
+                    context.latch_confirmed ? "latch confirmed" : "no latch confirmed yet");
+                phase = text;
+            }
+            if (!context.board.empty()) {
+                phase += "; board " + context.board;
+            }
+            std::string estimate;
+            if (!context.estimate_known) {
+                estimate = "conductor estimate none";
+            } else {
+                std::snprintf(text, sizeof(text),
+                    "conductor estimate %s, updated %.2f s ago, last update moved it %.3f m across the conductor "
+                    "(largest %.3f m this landing)",
+                    context.estimate_frozen ? "frozen" : "live", context.estimate_age_s,
+                    context.estimate_last_jump_m, context.estimate_largest_jump_m);
+                estimate = text;
+                if (context.estimate_frozen) {
+                    std::snprintf(text, sizeof(text), ", frozen %.2f s ago", context.frozen_for_s);
+                    estimate += text;
+                }
+            }
+            std::string reference;
+            if (context.contact) {
+                std::snprintf(text, sizeof(text),
+                    "reference: horizontal velocity 0, vertical acceleration %.2f m/s^2",
+                    context.reference_acceleration_z);
+            } else {
+                std::snprintf(text, sizeof(text), "reference velocity [%.3f, %.3f, %.3f] m/s",
+                    context.reference_velocity(0), context.reference_velocity(1), context.reference_velocity(2));
+            }
+            reference = text;
+            return phase + "; " + estimate + "; " + reference;
         }
 
         /** Fraction of the V-gate opening at which the line PID stops ascending. */
@@ -573,6 +729,30 @@ namespace maneuver {
         CableLatchPush latch_push_sequence_;
         CableHoldCheckReentries hold_check_reentries_;
         std::chrono::steady_clock::time_point latch_push_started_at_{};
+        // Why the latch phase began (the contact cause), for the margin lines.
+        std::string latch_push_cause_;
+
+        /**
+         * @brief What the safety-margin failure lines report about the
+         * conductor estimate and the reference (diagnosable from the flight
+         * record alone, soak-4b S018): when the estimate was last updated,
+         * how far each update moved it, when it froze, and the approach's
+         * last reference velocity. Guarded by landing_diagnostics_mutex_.
+         */
+        mutable std::mutex landing_diagnostics_mutex_;
+        std::optional<std::chrono::steady_clock::time_point> cable_estimate_updated_at_;
+        std::optional<std::chrono::steady_clock::time_point> conductor_frozen_at_;
+        double cable_estimate_last_jump_m_ = 0.0;
+        double cable_estimate_largest_jump_m_ = 0.0;
+        iii_drone::types::vector_t approach_reference_velocity_ = iii_drone::types::vector_t::Constant(
+            std::numeric_limits<float>::quiet_NaN());
+        /** Records a new conductor estimate (from perception) and how far it moved. */
+        void noteCableEstimate(const iii_drone::types::pose_t & previous, bool had_previous,
+            const iii_drone::types::pose_t & estimate);
+        /** Records that the conductor estimate froze now. */
+        void noteConductorFrozen();
+        /** The landing's phase, conductor estimate and reference for a margin failure line. */
+        std::string describeLandingContext() const;
         CableLandingStall latch_stall_;
         CableHoldCheck hold_check_;
         // The acceleration the push commanded last, the ramp from it to the
@@ -671,7 +851,10 @@ namespace maneuver {
          * @param state The state.
          * @param target_reference The target reference.
          * @param latch_phase_started From contact on the latch phase bounds the
-         * vertical rise itself (detail::AboveTargetBoundViolated).
+         * vertical rise itself (detail::AboveTargetBoundViolated), and the
+         * approach's motion margins (perpendicular velocity, yaw error, yaw
+         * rate) no longer apply (detail::ApproachMotionMarginViolated); the V
+         * gate still does.
          * 
          * @return bool Whether the drone is within the safety margins.
          */
