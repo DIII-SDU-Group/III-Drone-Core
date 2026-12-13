@@ -7,6 +7,8 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <iterator>
+#include <regex>
 #include <vector>
 
 #include <eigen3/Eigen/Core>
@@ -944,6 +946,35 @@ struct FakePlanningClock {
 
 }  // namespace
 
+// The plan summary's thread CPU time ("CPU 0.002 s") is measured, not driven
+// by the injected planning clock: it differs between runs (soak-p25-q,
+// b7f40b3). Everything else in a failure message is deterministic under the
+// fake clock, the wall time included. Replaces the one CPU figure; the count
+// says whether it was there.
+static std::string WithoutMeasuredCpuTime(const std::string & message, int * replaced = nullptr)
+{
+  static const std::regex cpu_time(R"(CPU -?[0-9]+\.[0-9]+ s)");
+  if (replaced) {
+    *replaced = static_cast<int>(std::distance(
+      std::sregex_iterator(message.begin(), message.end(), cpu_time), std::sregex_iterator()));
+  }
+  return std::regex_replace(message, cpu_time, "CPU <measured> s");
+}
+
+TEST(CableAwareTrajectoryPlannerTest, TheMeasuredCpuTimeIsTheOnlyFieldTheDeterminismCheckIgnores)
+{
+  int replaced = 0;
+  const std::string message =
+    "planning exceeded its 0.002 s time limit [failed: A*, planned in 0.003 s (CPU 0.004 s, limit 0.0 s)]";
+  EXPECT_EQ(WithoutMeasuredCpuTime(message, &replaced),
+    "planning exceeded its 0.002 s time limit [failed: A*, planned in 0.003 s (CPU <measured> s, limit 0.0 s)]");
+  EXPECT_EQ(replaced, 1);
+  // A different wall time (fake-clock driven) still differs after normalising.
+  EXPECT_NE(WithoutMeasuredCpuTime(message),
+    WithoutMeasuredCpuTime("planning exceeded its 0.002 s time limit [failed: A*, planned in 0.004 s "
+                           "(CPU 0.004 s, limit 0.0 s)]"));
+}
+
 // A plan that cannot finish within the planning time limit fails, naming the
 // limit, its duration and where it was, instead of holding the vehicle for
 // as long as the search takes. The clock is injected: every reading advances
@@ -981,7 +1012,12 @@ TEST(CableAwareTrajectoryPlannerTest, APlanBeyondItsTimeLimitFailsWithItsDuratio
         EXPECT_EQ(coded->code(), iii_drone::control::maneuver::ReasonCode::PLANNING_TIME_LIMIT);
         EXPECT_NE(what.find("after 0.002 s, during "), std::string::npos) << what;
         EXPECT_NE(what.find("failed:"), std::string::npos) << "the summary follows: " << what;
-        if (run == 0) first_failure = what; else EXPECT_EQ(what, first_failure) << "deterministic";
+        // Deterministic but for the measured CPU time (the fake clock drives
+        // the rest, the wall time and where the limit was passed included).
+        int cpu_fields = 0;
+        const std::string normalised = WithoutMeasuredCpuTime(what, &cpu_fields);
+        EXPECT_EQ(cpu_fields, 1) << "the summary names its CPU time once: " << what;
+        if (run == 0) first_failure = normalised; else EXPECT_EQ(normalised, first_failure) << "deterministic";
       }
       EXPECT_FALSE(planner.LastPlanSummary().succeeded);
       EXPECT_NEAR(planner.LastPlanSummary().wall_s, 0.003, 1.0e-9);
