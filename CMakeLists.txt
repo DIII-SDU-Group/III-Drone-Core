@@ -583,6 +583,9 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_awareness_recompute_test
     test/control/awareness_recompute_test.cpp
   )
+  iii_drone_core_add_isolated_gtest(iii_drone_core_drone_location_flag_test
+    test/control/drone_location_flag_test.cpp
+  )
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_radar_extrinsic_test
     test/perception/radar_extrinsic_test.cpp
@@ -797,6 +800,11 @@ if (BUILD_TESTING)
       set_property(TEST ${timing_test} APPEND PROPERTY LABELS timing)
     endif()
   endforeach()
+  if(TARGET iii_drone_core_drone_location_flag_test)
+    target_include_directories(iii_drone_core_drone_location_flag_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    target_link_libraries(iii_drone_core_drone_location_flag_test iii_drone_lib)
+    ament_target_dependencies(iii_drone_core_drone_location_flag_test ${dependencies})
+  endif()
   if(TARGET iii_drone_core_awareness_recompute_test)
     target_include_directories(iii_drone_core_awareness_recompute_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_awareness_recompute_test iii_drone_lib)

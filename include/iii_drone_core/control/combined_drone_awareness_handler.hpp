@@ -713,7 +713,10 @@ namespace control {
         rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_drone_pose_pub_;
 
         /**
-         * @brief Has found initial location flag.
+         * @brief Set by the first update that determines a location (on the
+         * ground, on the cable or in flight; a disarmed vehicle off the cable
+         * counts as on the ground) and kept; cleared only by Start() and
+         * Stop(). The ground estimator samples only once it is set.
          */
         iii_drone::utils::Atomic<bool> has_found_initial_location_ = false;
 
