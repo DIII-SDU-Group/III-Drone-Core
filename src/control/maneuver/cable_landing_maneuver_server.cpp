@@ -478,6 +478,18 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
     conductor_estimate_frozen_ = false;
     conductor_freeze_z_gripper_ = std::numeric_limits<double>::quiet_NaN();
 
+    {
+        // A retry keeps the locked estimate, and with it the estimate's age.
+        std::lock_guard<std::mutex> lock(landing_diagnostics_mutex_);
+        if (!had_locked_pose) {
+            cable_estimate_updated_at_.reset();
+        }
+        conductor_frozen_at_.reset();
+        cable_estimate_last_jump_m_ = 0.0;
+        cable_estimate_largest_jump_m_ = 0.0;
+        approach_reference_velocity_ = vector_t::Constant(std::numeric_limits<float>::quiet_NaN());
+    }
+
     if (had_locked_pose) {
         line_pid_last_cable_pose_world_ = previous_locked_pose;
         line_pid_has_last_cable_pose_ = true;
@@ -819,6 +831,10 @@ Reference CableLandingManeuverServer::computeLinePidReference(const State & stat
         static_cast<float>(ascent_velocity) * world_up;
 
     line_pid_position_reference_world_ += static_cast<float>(dt) * velocity_world;
+    {
+        std::lock_guard<std::mutex> lock(landing_diagnostics_mutex_);
+        approach_reference_velocity_ = velocity_world;
+    }
 
     point_t position_reference = line_pid_position_reference_world_;
     position_reference(2) = std::numeric_limits<float>::quiet_NaN();
@@ -986,6 +1002,7 @@ bool CableLandingManeuverServer::getStableCablePose(
     if (detail::FreezeConductorEstimateOnLossOfView(
             conductor_estimate_frozen_, near_contact, line_pid_has_last_cable_pose_, targetLineInView())) {
         conductor_estimate_frozen_ = true;
+        noteConductorFrozen();
         vector_t frozen_in_gripper;
         if (getTargetPointInCableGripperFrame(frozen_in_gripper)) {
             conductor_freeze_z_gripper_ = frozen_in_gripper(2);
@@ -1008,6 +1025,7 @@ bool CableLandingManeuverServer::getStableCablePose(
         pose_t candidate_pose = cda_handler->GetPoseOfTarget(target_adapter_);
         if (isCablePoseConsistentWithLock(candidate_pose.position, orthogonal_distance)) {
             cable_pose_world = candidate_pose;
+            noteCableEstimate(line_pid_last_cable_pose_world_, line_pid_has_last_cable_pose_, candidate_pose);
             line_pid_last_cable_pose_world_ = candidate_pose;
             line_pid_has_last_cable_pose_ = true;
             return true;
@@ -1080,6 +1098,7 @@ bool CableLandingManeuverServer::getStableCablePose(
                 }
 
                 cable_pose_world = poseFromPose(best_line.position(), best_line.quaternion());
+                noteCableEstimate(line_pid_last_cable_pose_world_, line_pid_has_last_cable_pose_, cable_pose_world);
                 line_pid_last_cable_pose_world_ = cable_pose_world;
                 line_pid_has_last_cable_pose_ = true;
                 return true;
@@ -1707,11 +1726,12 @@ bool CableLandingManeuverServer::isWithinSafetyMargins(
             node()->get_logger(),
             *node()->get_clock(),
             1000,
-            "CableLandingManeuverServer::isWithinSafetyMargins(): Above-target distance violated: z_distance=%.4f threshold=%.4f drone_z=%.4f target_z=%.4f",
+            "CableLandingManeuverServer::isWithinSafetyMargins(): Above-target distance violated: z_distance=%.4f threshold=%.4f drone_z=%.4f target_z=%.4f; %s",
             z_distance,
             cable_landing_safety_margin_max_negative_vertical_distance,
             drone_pos(2),
-            target_pos(2)
+            target_pos(2),
+            describeLandingContext().c_str()
         );
         return false;
 
@@ -1751,33 +1771,9 @@ bool CableLandingManeuverServer::isWithinSafetyMargins(
     // Safety cone replaced by the cable-gripper-frame V gate.
 
     vector_t drone_vel = state.velocity();
-
-    vector_t drone_vel_xy = drone_vel;
-    drone_vel_xy(2) = 0;
-
-    const double along_cable_velocity = drone_vel_xy.dot(cable_direction_xy);
-    vector_t perpendicular_velocity_vector = drone_vel_xy - along_cable_velocity * cable_direction_xy;
-    const double perpendicular_velocity = perpendicular_velocity_vector.norm();
-
-    if (perpendicular_velocity > cable_landing_safety_margin_max_xy_velocity) {
-
-        RCLCPP_WARN_THROTTLE(
-            node()->get_logger(),
-            *node()->get_clock(),
-            1000,
-            "CableLandingManeuverServer::isWithinSafetyMargins(): Perpendicular velocity violated: perp_velocity=%.4f along_velocity=%.4f threshold=%.4f velocity=[%.4f, %.4f, %.4f] cable_dir_xy=[%.4f, %.4f]",
-            perpendicular_velocity,
-            along_cable_velocity,
-            cable_landing_safety_margin_max_xy_velocity,
-            drone_vel(0),
-            drone_vel(1),
-            drone_vel(2),
-            cable_direction_xy(0),
-            cable_direction_xy(1)
-        );
-        return false;
-
-    }
+    const double perpendicular_velocity = detail::PerpendicularVelocity(drone_vel, target_reference.yaw());
+    const double along_cable_velocity =
+        static_cast<double>(drone_vel(0)) * cable_direction_xy(0) + static_cast<double>(drone_vel(1)) * cable_direction_xy(1);
 
     quaternion_t drone_quat = state.quaternion();
     quaternion_t target_quat = eulToQuat(
@@ -1793,48 +1789,138 @@ bool CableLandingManeuverServer::isWithinSafetyMargins(
         target_quat
     );
     euler_angles_t eul_error = quatToEul(quat_error);
-    double yaw_error = shortestCableAxisYawError(0.0, eul_error(2));
-
-    if (abs(yaw_error) > cable_landing_safety_margin_max_yaw_error) {
-
-        RCLCPP_WARN_THROTTLE(
-            node()->get_logger(),
-            *node()->get_clock(),
-            1000,
-            "CableLandingManeuverServer::isWithinSafetyMargins(): Yaw axis error violated: raw_yaw_error=%.4f axis_yaw_error=%.4f threshold=%.4f target_yaw=%.4f",
-            eul_error(2),
-            yaw_error,
-            cable_landing_safety_margin_max_yaw_error,
-            target_reference.yaw()
-        );
-        return false;
-
-    }
+    const double yaw_error = shortestCableAxisYawError(0.0, eul_error(2));
 
     vector_t drone_angular_vel = state.angular_velocity();
-
     const double yaw_rate = drone_angular_vel(2);
 
-    if (abs(yaw_rate) > cable_landing_safety_margin_max_yaw_rate) {
+    detail::ApproachMotionLimits limits;
+    limits.max_perpendicular_velocity = cable_landing_safety_margin_max_xy_velocity;
+    limits.max_yaw_error = cable_landing_safety_margin_max_yaw_error;
+    limits.max_yaw_rate = cable_landing_safety_margin_max_yaw_rate;
 
-        RCLCPP_WARN_THROTTLE(
-            node()->get_logger(),
-            *node()->get_clock(),
-            1000,
-            "CableLandingManeuverServer::isWithinSafetyMargins(): Yaw rate violated: yaw_rate=%.4f threshold=%.4f angular_velocity=[%.4f, %.4f, %.4f]",
-            yaw_rate,
-            cable_landing_safety_margin_max_yaw_rate,
-            drone_angular_vel(0),
-            drone_angular_vel(1),
-            drone_angular_vel(2)
-        );
-        return false;
-
+    // The approach's motion margins judge the approach only; from contact on
+    // the motion is the contact's (detail::ApproachMotionMarginViolated).
+    switch (detail::ApproachMotionMarginViolated(
+        perpendicular_velocity, yaw_error, yaw_rate, limits, latch_phase_started)) {
+        case detail::ApproachMotionViolation::kPerpendicularVelocity:
+            RCLCPP_WARN_THROTTLE(
+                node()->get_logger(),
+                *node()->get_clock(),
+                1000,
+                "CableLandingManeuverServer::isWithinSafetyMargins(): Perpendicular velocity violated: perp_velocity=%.4f along_velocity=%.4f threshold=%.4f velocity=[%.4f, %.4f, %.4f] cable_dir_xy=[%.4f, %.4f]; %s",
+                perpendicular_velocity,
+                along_cable_velocity,
+                cable_landing_safety_margin_max_xy_velocity,
+                drone_vel(0),
+                drone_vel(1),
+                drone_vel(2),
+                cable_direction_xy(0),
+                cable_direction_xy(1),
+                describeLandingContext().c_str()
+            );
+            return false;
+        case detail::ApproachMotionViolation::kYawError:
+            RCLCPP_WARN_THROTTLE(
+                node()->get_logger(),
+                *node()->get_clock(),
+                1000,
+                "CableLandingManeuverServer::isWithinSafetyMargins(): Yaw axis error violated: raw_yaw_error=%.4f axis_yaw_error=%.4f threshold=%.4f target_yaw=%.4f; %s",
+                eul_error(2),
+                yaw_error,
+                cable_landing_safety_margin_max_yaw_error,
+                target_reference.yaw(),
+                describeLandingContext().c_str()
+            );
+            return false;
+        case detail::ApproachMotionViolation::kYawRate:
+            RCLCPP_WARN_THROTTLE(
+                node()->get_logger(),
+                *node()->get_clock(),
+                1000,
+                "CableLandingManeuverServer::isWithinSafetyMargins(): Yaw rate violated: yaw_rate=%.4f threshold=%.4f angular_velocity=[%.4f, %.4f, %.4f]; %s",
+                yaw_rate,
+                cable_landing_safety_margin_max_yaw_rate,
+                drone_angular_vel(0),
+                drone_angular_vel(1),
+                drone_angular_vel(2),
+                describeLandingContext().c_str()
+            );
+            return false;
+        case detail::ApproachMotionViolation::kNone:
+        default:
+            break;
     }
 
     return true;
 
 }
+
+void CableLandingManeuverServer::noteCableEstimate(
+    const pose_t & previous,
+    bool had_previous,
+    const pose_t & estimate
+) {
+
+    double jump = 0.0;
+    if (had_previous) {
+        const vector_t direction = line_pid_heading_lock_.locked()
+            ? line_pid_heading_lock_.directionWorld()
+            : vector_t(vector_t::Constant(std::numeric_limits<float>::quiet_NaN()));
+        jump = detail::ConductorEstimateJump(estimate.position - previous.position, direction);
+    }
+    std::lock_guard<std::mutex> lock(landing_diagnostics_mutex_);
+    cable_estimate_updated_at_ = vehicle_now();
+    cable_estimate_last_jump_m_ = jump;
+    if (std::isfinite(jump)) {
+        cable_estimate_largest_jump_m_ = std::max(cable_estimate_largest_jump_m_, jump);
+    }
+
+}
+
+void CableLandingManeuverServer::noteConductorFrozen() {
+    std::lock_guard<std::mutex> lock(landing_diagnostics_mutex_);
+    conductor_frozen_at_ = vehicle_now();
+}
+
+std::string CableLandingManeuverServer::describeLandingContext() const {
+
+    const auto now = vehicle_now();
+    const auto seconds_since = [&now](std::chrono::steady_clock::time_point then) {
+        return std::chrono::duration<double>(now - then).count();
+    };
+
+    detail::LandingContext context;
+    {
+        std::lock_guard<std::mutex> lock(latch_phase_mutex_);
+        context.contact = latch_phase_ != LatchPhase::kApproach;
+        if (context.contact) {
+            context.since_contact_s = seconds_since(latch_push_started_at_);
+            context.contact_cause = latch_push_cause_;
+            context.latch_confirmed = latch_push_sequence_.latched() ||
+                latch_phase_ == LatchPhase::kHoldCheck || latch_phase_ == LatchPhase::kPassed;
+            context.reference_acceleration_z = latchPhaseAcceleration();
+        }
+    }
+    context.board = awareness_handler()->gripper_evidence().DescribeStatus(now);
+    {
+        std::lock_guard<std::mutex> lock(landing_diagnostics_mutex_);
+        context.estimate_known = cable_estimate_updated_at_.has_value();
+        if (context.estimate_known) {
+            context.estimate_age_s = seconds_since(*cable_estimate_updated_at_);
+        }
+        context.estimate_frozen = conductor_frozen_at_.has_value();
+        if (context.estimate_frozen) {
+            context.frozen_for_s = seconds_since(*conductor_frozen_at_);
+        }
+        context.estimate_last_jump_m = cable_estimate_last_jump_m_;
+        context.estimate_largest_jump_m = cable_estimate_largest_jump_m_;
+        context.reference_velocity = approach_reference_velocity_;
+    }
+    return detail::DescribeLandingContext(context);
+
+}
+
 
 bool CableLandingManeuverServer::getTargetPointInCableGripperFrame(
     iii_drone::types::vector_t & target_point_gripper
@@ -1927,6 +2013,7 @@ bool CableLandingManeuverServer::conductorEstimateFrozen() {
     if (!detail::ConductorEstimateShouldFreeze(target_point_gripper, landingParams().capture_z)) return false;
 
     conductor_estimate_frozen_ = true;
+    noteConductorFrozen();
     conductor_freeze_z_gripper_ = target_point_gripper(2);
     const auto & frozen = line_pid_last_cable_pose_world_.position;
     RCLCPP_INFO(
@@ -2018,7 +2105,7 @@ bool CableLandingManeuverServer::isTargetWithinGripperVGate(
             node()->get_logger(),
             *node()->get_clock(),
             1000,
-            "CableLandingManeuverServer::isTargetWithinGripperVGate(): Gripper V gate violated: target_gripper=[%.4f, %.4f, %.4f] apex_z=%.4f center_y=%.4f reference_z=%.4f half_width_at_reference_z=%.4f z_above_apex=%.4f lateral_y=%.4f allowed_lateral_y=%.4f grace=%.3f",
+            "CableLandingManeuverServer::isTargetWithinGripperVGate(): Gripper V gate violated: target_gripper=[%.4f, %.4f, %.4f] apex_z=%.4f center_y=%.4f reference_z=%.4f half_width_at_reference_z=%.4f z_above_apex=%.4f lateral_y=%.4f allowed_lateral_y=%.4f grace=%.3f; %s",
             target_point_gripper(0),
             target_point_gripper(1),
             target_point_gripper(2),
@@ -2029,7 +2116,8 @@ bool CableLandingManeuverServer::isTargetWithinGripperVGate(
             z_above_apex,
             lateral_y,
             allowed_lateral_y,
-            violation_grace_s
+            violation_grace_s,
+            describeLandingContext().c_str()
         );
         return false;
     }
