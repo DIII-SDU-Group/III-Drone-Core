@@ -54,6 +54,7 @@
 
 #include "iii_drone_core/utils/flight_recorder/message_definitions.hpp"
 #include "iii_drone_core/utils/flight_recorder/transport_loss.hpp"
+#include "iii_drone_core/utils/executor_thread.hpp"
 
 namespace {
 
@@ -161,11 +162,17 @@ int main(int argc, char ** argv)
         auto executor = std::make_shared<rclcpp::experimental::executors::EventsExecutor>();
 
         // Detached: it may still wait in sigwait() when the process ends
-        // without a signal (a failed start).
-        std::thread([executor, stop_signals]() {
+        // without a signal (a failed start). A stop signal during the
+        // recorder's setup below comes before spin(), and rclcpp loses a
+        // cancel() made before spin() (N94): the cancel is re-sent until
+        // spin() has returned, so the bag is closed instead of the recorder
+        // running on until Supervision kills it.
+        auto spin_ended = std::make_shared<iii_drone::utils::ExecutorSpinSignal>();
+        std::thread([executor, stop_signals, spin_ended]() {
             int signal_number = 0;
             sigwait(&stop_signals, &signal_number);
-            executor->cancel();
+            iii_drone::utils::CancelUntilSpinEnds(
+                *executor, *spin_ended, rclcpp::get_logger("rosbag2_recorder"), "flight_recorder", "recorder");
         }).detach();
 
         // The recording's options from the node parameters (record.*, storage.*),
@@ -188,6 +195,7 @@ int main(int argc, char ** argv)
             std::chrono::seconds(1), [&recorder, &losses]() { ObserveTransportLosses(*recorder, losses); });
         executor->add_node(recorder);
         executor->spin();
+        spin_ended->MarkSpinEnded();
 
         loss_timer->cancel();
         ObserveTransportLosses(*recorder, losses);

@@ -10,6 +10,7 @@
 #include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
 #include <iii_drone_core/utils/multi_threaded_executor.hpp>
 #include <iii_drone_core/utils/runtime_profile.hpp>
+#include <iii_drone_core/utils/transition_watch.hpp>
 
 using namespace iii_drone::control::maneuver_controller_node;
 using namespace iii_drone::control::maneuver;
@@ -333,6 +334,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
 ManeuverControllerNode::on_configure(const rclcpp_lifecycle::State & state) {
 
     RCLCPP_INFO(get_logger(), "ManeuverControllerNode::on_configure()");
+    iii_drone::utils::TransitionWatch watch(get_logger(), "ManeuverControllerNode::on_configure()");
 
     CallbackReturn parent_return = rclcpp_lifecycle::LifecycleNode::on_configure(state);
 
@@ -349,6 +351,7 @@ ManeuverControllerNode::on_configure(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_configure(): Initializing configurator"
     );
 
+    watch.Step("loading the configuration");
     configurator_ = std::make_shared<iii_drone::configuration::Configurator<rclcpp_lifecycle::LifecycleNode>>(
         this,
         "maneuver_controller"
@@ -379,6 +382,7 @@ ManeuverControllerNode::on_configure(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_configure(): Initializing tf"
     );
 
+    watch.Step("creating the tf listener, the awareness handler, the trajectory generator client and the scheduler");
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
@@ -416,6 +420,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
 ManeuverControllerNode::on_cleanup(const rclcpp_lifecycle::State & state) {
 
     RCLCPP_INFO(get_logger(), "ManeuverControllerNode::on_cleanup()");
+    iii_drone::utils::TransitionWatch watch(get_logger(), "ManeuverControllerNode::on_cleanup()");
 
     CallbackReturn parent_return = rclcpp_lifecycle::LifecycleNode::on_cleanup(state);
 
@@ -432,6 +437,7 @@ ManeuverControllerNode::on_cleanup(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_cleanup(): Cleaning up maneuver scheduler"
     );
 
+    watch.Step("destroying the maneuver scheduler");
     maneuver_scheduler_.reset();
     maneuver_scheduler_ = nullptr;
 
@@ -440,6 +446,7 @@ ManeuverControllerNode::on_cleanup(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_cleanup(): Cleaning up trajectory generator client"
     );
 
+    watch.Step("destroying the trajectory generator client");
     trajectory_generator_client_.reset();
     trajectory_generator_client_ = nullptr;
 
@@ -448,6 +455,7 @@ ManeuverControllerNode::on_cleanup(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_cleanup(): Cleaning up combined drone awareness handler"
     );
 
+    watch.Step("destroying the combined drone awareness handler");
     combined_drone_awareness_handler_.reset();
     combined_drone_awareness_handler_ = nullptr;
 
@@ -456,6 +464,7 @@ ManeuverControllerNode::on_cleanup(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_cleanup(): Cleaning up tf"
     );
 
+    watch.Step("destroying the tf listener and the configurator");
     tf_listener_.reset();
     tf_listener_ = nullptr;
 
@@ -478,6 +487,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
 ManeuverControllerNode::on_activate(const rclcpp_lifecycle::State & state) {
 
     RCLCPP_INFO(get_logger(), "ManeuverControllerNode::on_activate()");
+    iii_drone::utils::TransitionWatch watch(get_logger(), "ManeuverControllerNode::on_activate()");
 
     CallbackReturn parent_return = rclcpp_lifecycle::LifecycleNode::on_activate(state);
 
@@ -494,6 +504,7 @@ ManeuverControllerNode::on_activate(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_activate(): Starting combined drone awareness handler"
     );
 
+    watch.Step("starting the combined drone awareness handler");
     combined_drone_awareness_handler_->Start();
 
     RCLCPP_DEBUG(
@@ -501,10 +512,12 @@ ManeuverControllerNode::on_activate(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_activate(): Starting maneuver scheduler"
     );
 
+    watch.Step("starting the maneuver scheduler");
     maneuver_scheduler_->Start();
 
     RCLCPP_DEBUG(get_logger(), "ManeuverControllerNode::on_activate(): Registering maneuver servers");
 
+    watch.Step("creating and registering the maneuver servers");
     registerManeuverServers();
 
     return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS;
@@ -515,6 +528,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn
 ManeuverControllerNode::on_deactivate(const rclcpp_lifecycle::State & state) {
 
     RCLCPP_INFO(get_logger(), "ManeuverControllerNode::on_deactivate()");
+    iii_drone::utils::TransitionWatch watch(get_logger(), "ManeuverControllerNode::on_deactivate()");
 
     CallbackReturn parent_return = rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
 
@@ -529,6 +543,7 @@ ManeuverControllerNode::on_deactivate(const rclcpp_lifecycle::State & state) {
 
     RCLCPP_DEBUG(get_logger(), "ManeuverControllerNode::on_deactivate(): Unregistering maneuver servers");
 
+    watch.Step("unregistering the maneuver servers (each waits for its execution workers)");
     unregisterManeuverServers();
 
     RCLCPP_DEBUG(
@@ -536,6 +551,7 @@ ManeuverControllerNode::on_deactivate(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_deactivate(): Stopping maneuver scheduler"
     );
 
+    watch.Step("stopping the maneuver scheduler");
     maneuver_scheduler_->Stop();
 
     RCLCPP_DEBUG(
@@ -543,6 +559,7 @@ ManeuverControllerNode::on_deactivate(const rclcpp_lifecycle::State & state) {
         "ManeuverControllerNode::on_deactivate(): Stopping combined drone awareness handler"
     );
 
+    watch.Step("stopping the combined drone awareness handler (joins its odometry ingress thread)");
     combined_drone_awareness_handler_->Stop();
 
     return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS;

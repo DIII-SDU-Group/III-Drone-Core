@@ -584,6 +584,15 @@ if (BUILD_TESTING)
     test/control/awareness_recompute_test.cpp
   )
 
+  # N94: Start/Stop cycles of the maneuver controller's components under CPU
+  # load (no hang, no thread left), and the executor-thread stop they use.
+  iii_drone_core_add_isolated_gtest(iii_drone_core_lifecycle_restart_test TIMEOUT 600
+    test/control/lifecycle_restart_test.cpp
+  )
+  iii_drone_core_add_isolated_gtest(iii_drone_core_executor_thread_test TIMEOUT 400
+    test/utils/executor_thread_test.cpp
+  )
+
   iii_drone_core_add_isolated_gtest(iii_drone_core_radar_extrinsic_test
     test/perception/radar_extrinsic_test.cpp
   )
@@ -792,7 +801,10 @@ if (BUILD_TESTING)
   foreach(timing_test
       iii_drone_core_odometry_ingress_starvation_test
       iii_drone_core_maneuver_reference_client_transaction_test
-      iii_drone_core_cable_aware_planning_start_test)
+      iii_drone_core_cable_aware_planning_start_test
+      # These two load every CPU themselves (N94): run alone, after the rest.
+      iii_drone_core_lifecycle_restart_test
+      iii_drone_core_executor_thread_test)
     if(TEST ${timing_test})
       set_property(TEST ${timing_test} APPEND PROPERTY LABELS timing)
     endif()
@@ -802,6 +814,13 @@ if (BUILD_TESTING)
     target_link_libraries(iii_drone_core_awareness_recompute_test iii_drone_lib)
     ament_target_dependencies(iii_drone_core_awareness_recompute_test ${dependencies})
   endif()
+  foreach(lifecycle_test iii_drone_core_lifecycle_restart_test iii_drone_core_executor_thread_test)
+    if(TARGET ${lifecycle_test})
+      target_include_directories(${lifecycle_test} PRIVATE ${III_DRONE_INCLUDE_DIRS})
+      target_link_libraries(${lifecycle_test} iii_drone_lib)
+      ament_target_dependencies(${lifecycle_test} ${dependencies})
+    endif()
+  endforeach()
   if(TARGET iii_drone_core_radar_extrinsic_test)
     target_include_directories(iii_drone_core_radar_extrinsic_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_radar_extrinsic_test iii_drone_lib)

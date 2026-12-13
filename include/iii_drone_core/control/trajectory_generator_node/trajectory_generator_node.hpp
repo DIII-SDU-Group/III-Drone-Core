@@ -185,7 +185,13 @@ namespace trajectory_generator_node {
 
         void publishTrajectoryPath(const iii_drone::adapters::ReferenceTrajectoryAdapter & reference_trajectory_adapter);
         void publishTargetPose(const iii_drone::adapters::ReferenceAdapter & reference_adapter);
-        iii_drone::adapters::PowerlineAdapter getStoredPowerlineOverview();
+        iii_drone::adapters::PowerlineAdapter getStoredPowerlineOverview(
+            const rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr & client);
+
+        // Guards the planners and the overview client against a deactivation
+        // that runs while a request (reentrant group) reads them: requests
+        // copy them under it, on_deactivate takes them out under it.
+        std::mutex active_members_mutex_;
 
         rclcpp_lifecycle::LifecyclePublisher<iii_drone_interfaces::msg::TrajectoryComputeTime>::SharedPtr trajectory_compute_time_publisher_;
 
