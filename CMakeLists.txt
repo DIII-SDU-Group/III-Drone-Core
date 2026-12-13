@@ -450,6 +450,12 @@ if (BUILD_TESTING)
     test/test_logging_lint.py
   )
 
+  # Only the flight recorder spins rclcpp's EventsExecutor (N96;
+  # docs/runtime-launch-and-node-graph.md section 5).
+  ament_add_pytest_test(iii_drone_core_executor_rules_test
+    test/test_executor_rules.py
+  )
+
   # Lifecycle publishers are checked with is_activated() before publishing.
   ament_add_pytest_test(iii_drone_core_lifecycle_publish_guard_test
     test/test_lifecycle_publish_guard.py
@@ -507,6 +513,12 @@ if (BUILD_TESTING)
   iii_drone_core_add_isolated_gtest(iii_drone_core_multi_threaded_executor_test
     test/utils/multi_threaded_executor_test.cpp
     TIMEOUT 120
+  )
+  # Entities created from a thread other than the one waiting in the executor
+  # (N96): serviced in every interleaving, for every executor the stack spins.
+  iii_drone_core_add_isolated_gtest(iii_drone_core_executor_entity_wakeup_test
+    test/utils/executor_entity_wakeup_test.cpp
+    TIMEOUT 300
   )
 
   iii_drone_core_add_isolated_gtest(iii_drone_core_opti_track_pose_relay_test
@@ -694,6 +706,10 @@ if (BUILD_TESTING)
   if(TARGET iii_drone_core_multi_threaded_executor_test)
     target_include_directories(iii_drone_core_multi_threaded_executor_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     ament_target_dependencies(iii_drone_core_multi_threaded_executor_test rclcpp rclcpp_lifecycle std_msgs)
+  endif()
+  if(TARGET iii_drone_core_executor_entity_wakeup_test)
+    target_include_directories(iii_drone_core_executor_entity_wakeup_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
+    ament_target_dependencies(iii_drone_core_executor_entity_wakeup_test rclcpp std_msgs std_srvs)
   endif()
   if(TARGET iii_drone_core_history_test)
     target_include_directories(iii_drone_core_history_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
