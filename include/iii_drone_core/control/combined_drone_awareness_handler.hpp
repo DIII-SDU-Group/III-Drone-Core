@@ -716,7 +716,9 @@ namespace control {
          * @brief Set by the first update that determines a location (on the
          * ground, on the cable or in flight; a disarmed vehicle off the cable
          * counts as on the ground) and kept; cleared only by Start() and
-         * Stop(). The ground estimator samples only once it is set.
+         * Stop(). No decision reads it since the ground estimator stopped
+         * gating its samples on it (2026-12-13); it records that a location
+         * has been determined since the handler started.
          */
         iii_drone::utils::Atomic<bool> has_found_initial_location_ = false;
 
