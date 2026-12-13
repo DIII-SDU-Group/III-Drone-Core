@@ -44,6 +44,18 @@ size_t ThreadCount() {
     return count;
 }
 
+// The thread count once at most `expected` remain, or after 3 s: a thread
+// just joined can still be listed while the kernel finishes its exit.
+size_t SettledThreadCount(size_t expected) {
+    size_t count = ThreadCount();
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (count > expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(20ms);
+        count = ThreadCount();
+    }
+    return count;
+}
+
 class CpuStress {
 public:
     CpuStress() {
@@ -150,7 +162,7 @@ TEST_F(ExecutorThreadTest, StopRightAfterStartAlwaysEndsTheThreadUnderLoad) {
         ASSERT_EQ(finished.wait_for(300s), std::future_status::ready) << "an ExecutorThread::Stop() hung";
         runner.join();
     }
-    EXPECT_EQ(ThreadCount(), baseline);
+    EXPECT_EQ(SettledThreadCount(baseline), baseline);
     // Informational: how often the first cancel was lost (the old hang).
     RecordProperty("stops_needing_a_resent_cancel", multi_cancel_stops);
 }
@@ -197,7 +209,7 @@ TEST_F(ExecutorThreadTest, RepeatedCallsAndDestructionAreSafe) {
         EXPECT_TRUE(receive());
         // ~ExecutorThread stops it; the group stays added to a dead executor.
     }
-    EXPECT_EQ(ThreadCount(), baseline);
+    EXPECT_EQ(SettledThreadCount(baseline), baseline);
 }
 
 // A callback that does not return holds Stop(): it waits (and WARNs after
