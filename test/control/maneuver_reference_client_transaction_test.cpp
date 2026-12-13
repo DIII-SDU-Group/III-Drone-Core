@@ -132,6 +132,15 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/cable_landing_gripper_v_gate_reference_z", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_gripper_v_gate_half_width_at_reference_z", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_gripper_capture_z", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_gripper_v_gate_violation_grace_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_zone_radius", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_margin_max_xy_position_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_margin_max_xy_velocity", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_margin_max_yaw_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_margin_max_yaw_rate", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_margin_max_negative_vertical_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_margin_cone_slope", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_safety_margin_cone_tolerance", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_line_pid_along_kp", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_line_pid_along_ki", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_line_pid_along_kd", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -238,6 +247,25 @@ Configuration::SharedPtr makeConfiguration(
             if (name == "/tf/cable_gripper_frame_id") return rclcpp::Parameter(name, "gripper");
             if (name == "/control/maneuver_controller/cable_landing_gripper_capture_z") {
                 return rclcpp::Parameter(name, 0.03);
+            }
+            // The real and sim tracked defaults.
+            if (name == "/control/maneuver_controller/cable_landing_safety_zone_radius") {
+                return rclcpp::Parameter(name, 0.5);
+            }
+            if (name == "/control/maneuver_controller/cable_landing_safety_margin_max_xy_velocity") {
+                return rclcpp::Parameter(name, 0.5);
+            }
+            if (name == "/control/maneuver_controller/cable_landing_safety_margin_max_yaw_error") {
+                return rclcpp::Parameter(name, 0.314159265);
+            }
+            if (name == "/control/maneuver_controller/cable_landing_safety_margin_max_yaw_rate") {
+                return rclcpp::Parameter(name, 1.570796327);
+            }
+            if (name == "/control/maneuver_controller/cable_landing_safety_margin_max_negative_vertical_distance") {
+                return rclcpp::Parameter(name, 0.05);
+            }
+            if (name.find("/control/maneuver_controller/cable_landing_safety_margin_") == 0) {
+                return rclcpp::Parameter(name, 0.1);
             }
             if (name.find("/cable_landing_line_pid_") != std::string::npos ||
                 name.find("/cable_landing_gripper_v_gate_") != std::string::npos) {
@@ -11045,7 +11073,16 @@ TEST(CableLandingLatchFailure, AfterAConfirmedLatchTheConductorOutOfViewDoesNotF
         iii_drone::control::maneuver::CableLatchPush::Config push;
         landing.latch_push_sequence_.Start(now, push);
     }
-    EXPECT_TRUE(landing.hasFailed(maneuver)) << "pushing without a latch: the unseen target still fails it";
+    // Pushing without a latch the unseen target still ends the landing, but
+    // through the push's ramp-down and the CLOSED re-check (routed), never
+    // directly with the push still commanded.
+    EXPECT_FALSE(landing.hasFailed(maneuver));
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        ASSERT_TRUE(landing.routed_failure_.has_value()) << "pushing without a latch: the unseen target is routed";
+        EXPECT_NE(landing.routed_failure_->find("not known"), std::string::npos) << *landing.routed_failure_;
+        landing.routed_failure_.reset();
+    }
 
     {
         std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
@@ -11461,4 +11498,169 @@ TEST(TerminalTrackingHoldClearance, ATargetInsideTheNumericMarginHoldsWithoutCor
     EXPECT_NE(hold->phase(), iii_drone::control::maneuver::TerminalTrackingHold::Phase::Tracking);
     EXPECT_NE(hold->failureReason().find("measured 2.0005 m, target 2.0005 m, required 2.0010 m"),
         std::string::npos) << hold->failureReason();
+}
+
+
+namespace {
+
+/** The board frames as received (seconds relative to at), CLOSED or OPEN; the gripper armed. */
+void boardFrames(CableLandingLockHarness & harness, std::chrono::steady_clock::time_point at,
+                 const std::vector<std::pair<double, bool>> & frames) {
+    iii_drone::control::GripperEvidence evidence;
+    evidence.OnCommanded(iii_drone::control::GripperEvidence::kCommandClose, at - std::chrono::milliseconds(500));
+    evidence.OnCommanded(iii_drone::control::GripperEvidence::kCommandClose, at);
+    for (const auto & [t, closed] : frames) {
+        evidence.OnStatus(closed, at + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(t)));
+    }
+    std::lock_guard<std::mutex> lock(harness.fixture.awareness->gripper_evidence_mutex_);
+    harness.fixture.awareness->gripper_evidence_ = evidence;
+}
+
+std::chrono::steady_clock::time_point After(std::chrono::steady_clock::time_point at, double seconds) {
+    return at + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
+}
+
+/**
+ * A landing pushing against its conductor (the latch phase since contact,
+ * 0.605 s before at, pushing at 2.9 m/s^2) whose frozen conductor estimate
+ * lies 0.30 m beside the gripper: the V gate fails it.
+ */
+void pushOutsideTheVGate(CableLandingLockHarness & harness, iii_drone::control::maneuver::Maneuver & maneuver,
+                         std::chrono::steady_clock::time_point at) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    auto & landing = *harness.landing;
+    harness.armGripper();
+    landing.startExecution(maneuver);
+    *harness.fixture.awareness->combined_drone_awareness_adapter_ = harness.unseenTargetAwareness();
+    harness.fixture.awareness->target_adapter_->Store(landing.target_adapter_.Load());
+    geometry_msgs::msg::TransformStamped world_to_gripper;
+    world_to_gripper.header.frame_id = "world";
+    world_to_gripper.child_frame_id = "gripper";
+    world_to_gripper.transform.rotation.w = 1.0;
+    ASSERT_TRUE(harness.fixture.awareness->tf_buffer()->setTransform(world_to_gripper, "v_gate_test", true));
+    geometry_msgs::msg::TransformStamped world_to_drone = world_to_gripper;
+    world_to_drone.child_frame_id = "drone";
+    world_to_drone.transform.translation.z = -0.4;
+    ASSERT_TRUE(harness.fixture.awareness->tf_buffer()->setTransform(world_to_drone, "v_gate_test", true));
+    landing.line_pid_last_cable_pose_world_.position = point_t(0.0F, 0.30F, 0.0F);
+    landing.line_pid_last_cable_pose_world_.orientation =
+        iii_drone::math::eulToQuat(iii_drone::types::euler_angles_t::Zero());
+    landing.line_pid_has_last_cable_pose_ = true;
+    landing.conductor_estimate_frozen_ = true;
+    // The approach computed its target reference already (not the first iteration).
+    landing.first_iteration_ = false;
+    landing.has_failed_ = false;
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    landing.landing_hover_thrust_ = 0.5;
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kPush;
+    landing.latch_push_started_at_ = After(at, -0.605);
+    landing.latch_push_cause_ = "the gripper reached capture height";
+    landing.latch_push_acceleration_ = 2.9;
+    iii_drone::control::maneuver::CableLatchPush::Config push;
+    landing.latch_push_sequence_.Start(landing.latch_push_started_at_, push);
+}
+
+}  // namespace
+
+// A V gate failure in the middle of the push, with S018's frame timing: the
+// last board frame (OPEN) 0.76 s before the failure predates contact. The
+// failure is routed to the latch phase (hasFailed does not end the landing
+// with the push commanded), the push ramps down to hover while the re-check
+// waits for the board's next frame, and that frame (CLOSED, 0.239 s later)
+// sends the landing back into the hold check.
+TEST(CableLandingLatchFailure, AVGateFailureMidPushRampsDownAndWaitsForTheBoardsNextFrame) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    ScopedLogCapture logs;
+    CableLandingLockHarness harness("v_gate_mid_push");
+    auto & landing = *harness.landing;
+    auto maneuver = harness.acceptGoal(kRequestA);
+    const auto now = std::chrono::steady_clock::now();
+    pushOutsideTheVGate(harness, maneuver, now);
+    boardFrames(harness, now, {{-2.761, false}, {-1.761, false}, {-0.761, false}});
+    const iii_drone::control::State state(
+        point_t(0.0F, 0.0F, -0.4F), vector_t::Zero(), 0.0, vector_t::Zero(), rclcpp::Time(0));
+
+    EXPECT_FALSE(landing.hasFailed(maneuver)) << "no direct failure with the push commanded";
+    EXPECT_GE(logs.count(RCUTILS_LOG_SEVERITY_WARN, "Gripper V gate violated"), 1U);
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        ASSERT_TRUE(landing.routed_failure_.has_value());
+        EXPECT_NE(landing.routed_failure_->find("the V gate"), std::string::npos) << *landing.routed_failure_;
+        const auto reference = landing.latchPhaseReference(state, iii_drone::control::Reference(), now);
+        EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
+        EXPECT_FALSE(landing.routed_failure_.has_value());
+        EXPECT_NEAR(reference.acceleration()(2), 2.9, 0.15) << "the ramp down starts from the push";
+        double previous = reference.acceleration()(2);
+        for (int tick = 1; tick <= 4; ++tick) {
+            const auto r = landing.latchPhaseReference(
+                state, iii_drone::control::Reference(), After(now, 0.05 * tick));
+            EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
+            EXPECT_LT(r.acceleration()(2), previous) << "ramping down to hover";
+            previous = r.acceleration()(2);
+        }
+    }
+    EXPECT_FALSE(landing.hasFailed(maneuver)) << "the re-check waits; the V gate is not judged again";
+
+    boardFrames(harness, now, {{-1.761, false}, {-0.761, false}, {0.239, true}});
+    px4Follows(harness, 2.0, After(now, 0.24));
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        landing.latchPhaseReference(state, iii_drone::control::Reference(), After(now, 0.25));
+        EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kHoldCheck);
+        EXPECT_EQ(landing.hold_check_reentries_.used(), 1);
+        EXPECT_TRUE(landing.hold_check_settling_) << "from the ramp, down to hover first";
+        landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
+    }
+}
+
+// The same failure with a board that stays silent: after 1.5 board periods
+// the gripper is not known to be CLOSED; the landing fails through the push's
+// ramp-down, never with a re-entry into the hold check.
+TEST(CableLandingLatchFailure, AVGateFailureMidPushWithASilentBoardFailsAfterTheWait) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("v_gate_mid_push_silent");
+    auto & landing = *harness.landing;
+    auto maneuver = harness.acceptGoal(kRequestA);
+    const auto now = std::chrono::steady_clock::now();
+    pushOutsideTheVGate(harness, maneuver, now);
+    boardFrames(harness, now, {{-1.761, false}, {-0.761, false}});
+    const iii_drone::control::State state(
+        point_t(0.0F, 0.0F, -0.4F), vector_t::Zero(), 0.0, vector_t::Zero(), rclcpp::Time(0));
+
+    EXPECT_FALSE(landing.hasFailed(maneuver));
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    landing.latchPhaseReference(state, iii_drone::control::Reference(), now);
+    ASSERT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
+    landing.latchPhaseReference(state, iii_drone::control::Reference(), After(now, 1.4));
+    EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
+    landing.latchPhaseReference(state, iii_drone::control::Reference(), After(now, 1.55));
+    EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kFailed);
+    EXPECT_EQ(landing.hold_check_reentries_.used(), 0);
+    EXPECT_NE(landing.latch_phase_failure_.find("silent board"), std::string::npos) << landing.latch_phase_failure_;
+    EXPECT_NE(landing.latch_phase_failure_.find("does not report CLOSED"), std::string::npos)
+        << landing.latch_phase_failure_;
+    EXPECT_TRUE(landing.latch_failure_ramping_) << "the ramp down to hover continues before the position hold";
+    landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
+}
+
+// In the approach a V gate failure still ends the landing at once.
+TEST(CableLandingLatchFailure, AVGateFailureInTheApproachFailsAtOnce) {
+    using iii_drone::control::maneuver::CableLandingManeuverServer;
+    RclcppContext context;
+    CableLandingLockHarness harness("v_gate_approach");
+    auto & landing = *harness.landing;
+    auto maneuver = harness.acceptGoal(kRequestA);
+    const auto now = std::chrono::steady_clock::now();
+    pushOutsideTheVGate(harness, maneuver, now);
+    boardFrames(harness, now, {{-0.761, false}});
+    {
+        std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+        landing.latch_phase_ = CableLandingManeuverServer::LatchPhase::kApproach;
+    }
+    EXPECT_TRUE(landing.hasFailed(maneuver));
+    std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
+    EXPECT_FALSE(landing.routed_failure_.has_value());
 }

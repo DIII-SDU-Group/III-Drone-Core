@@ -126,6 +126,28 @@ Reference CableLandingManeuverServer::latchPhaseReference(
 
     auto cda_handler = awareness_handler();
 
+    // A failure hasFailed found from contact on (the V gate, the target
+    // lost, the gripper no longer commanded CLOSE) ends the push through the
+    // latch phase's own path: ramped down to hover, then the CLOSED re-check.
+    if (routed_failure_) {
+        const std::string reason = *routed_failure_;
+        const std::string code = routed_failure_code_;
+        const bool recheck = routed_failure_recheck_;
+        routed_failure_.reset();
+        switch (latch_phase_) {
+            case LatchPhase::kPush:
+            case LatchPhase::kHoldCheck:
+            case LatchPhase::kPassed:
+                if (!recheck) {
+                    failLatchPhase(state, reason, code);
+                    return failureReference(state, now);
+                }
+                return recheckOrFail(state, now, latchPhaseAcceleration(), reason, code);
+            default:
+                break;  // a re-check under way, or failed already: it decides
+        }
+    }
+
     switch (latch_phase_) {
         case LatchPhase::kApproach: {
             // Any fresh CLOSED frame, anywhere, starts the push (no distance
@@ -142,6 +164,8 @@ Reference CableLandingManeuverServer::latchPhaseReference(
         }
         case LatchPhase::kPush:
             return latchPushReference(state, now);
+        case LatchPhase::kRecheckWait:
+            return recheckWaitReference(state, now);
         case LatchPhase::kHoldCheck:
         case LatchPhase::kPassed:
             return holdCheckReference(state, now);
@@ -345,11 +369,78 @@ Reference CableLandingManeuverServer::recheckOrFail(
     const State & state,
     std::chrono::steady_clock::time_point now,
     double from_acceleration,
-    const std::string & reason
+    const std::string & reason,
+    const std::string & code
+) {
+
+    // The board reports at 1 Hz: a last frame from before contact says
+    // nothing about a latch since. Wait (the push ramped down to hover) for
+    // the next one before judging the gripper (soak-4b S018).
+    const auto evidence = awareness_handler()->gripper_evidence();
+    const auto last_frame = evidence.LastStatusAt();
+    const bool frame_since_contact = last_frame && *last_frame > latch_push_started_at_;
+    if (latch_phase_ != LatchPhase::kApproach &&
+        detail::RecheckAwaitsFreshFrame(frame_since_contact, evidence.ClosedFrameFresh(now))) {
+        recheck_wait_reason_ = reason;
+        recheck_wait_code_ = code;
+        recheck_wait_since_ = now;
+        recheck_wait_ramp_.Reset(std::isfinite(from_acceleration) ? from_acceleration : 0.0, now,
+            landingParams().continuity_ramp_jerk_m_s3);
+        latch_phase_ = LatchPhase::kRecheckWait;
+        RCLCPP_WARN(
+            node()->get_logger(),
+            "CableLandingManeuverServer: %s; the board has sent no frame since contact %.2f s ago (%s): ramping the "
+            "push down to hover and waiting up to %.1f s for its next frame before the CLOSED re-check.",
+            reason.c_str(), SecondsSince(latch_push_started_at_, now), evidence.DescribeStatus(now).c_str(),
+            detail::kRecheckFreshFrameWaitS
+        );
+        return recheckWaitReference(state, now);
+    }
+    return decideRecheck(state, now, from_acceleration, reason, code);
+
+}
+
+Reference CableLandingManeuverServer::recheckWaitReference(
+    const State & state,
+    std::chrono::steady_clock::time_point now
 ) {
 
     const auto evidence = awareness_handler()->gripper_evidence();
-    const bool closed = evidence.ClosedFrameFresh(now);
+    const auto last_frame = evidence.LastStatusAt();
+    const bool frame_since_contact = last_frame && *last_frame > latch_push_started_at_;
+    const double waited = SecondsSince(recheck_wait_since_, now);
+    const double acceleration = recheck_wait_ramp_.Step(0.0, now);
+    char text[160];
+    switch (detail::RecheckWaitDecision(frame_since_contact, waited, detail::kRecheckFreshFrameWaitS)) {
+        case detail::RecheckWait::kDecide:
+            std::snprintf(text, sizeof(text), "; the board's next frame came %.2f s later", waited);
+            return decideRecheck(state, now, acceleration, recheck_wait_reason_ + text, recheck_wait_code_);
+        case detail::RecheckWait::kBoardSilent:
+            std::snprintf(text, sizeof(text), "; no board frame since contact within %.1f s (a silent board)",
+                detail::kRecheckFreshFrameWaitS);
+            // A routed failure keeps its own code; otherwise the gripper's
+            // state is unknown: GRIPPER_NOT_READY.
+            return decideRecheck(state, now, acceleration, recheck_wait_reason_ + text,
+                recheck_wait_code_.empty() ? std::string(iii_drone::control::maneuver::ReasonCode::GRIPPER_NOT_READY)
+                                           : recheck_wait_code_);
+        case detail::RecheckWait::kWait:
+        default:
+            return AccelerationReference(acceleration);
+    }
+
+}
+
+Reference CableLandingManeuverServer::decideRecheck(
+    const State & state,
+    std::chrono::steady_clock::time_point now,
+    double from_acceleration,
+    const std::string & reason,
+    const std::string & code
+) {
+
+    const auto evidence = awareness_handler()->gripper_evidence();
+    // A gripper no longer commanded CLOSE never goes back into the hold check.
+    const bool closed = evidence.ClosedFrameFresh(now) && !evidence.CommandedNotClose(now);
     if (hold_check_reentries_.TryReenter(closed)) {
         RCLCPP_WARN(
             node()->get_logger(),
@@ -369,16 +460,19 @@ Reference CableLandingManeuverServer::recheckOrFail(
         std::snprintf(suffix, sizeof(suffix),
             "; the gripper still reports CLOSED, but the hold check was restarted %d time(s) already",
             hold_check_reentries_.used());
+    } else if (evidence.CommandedNotClose(now)) {
+        std::snprintf(suffix, sizeof(suffix), "; the gripper is no longer commanded CLOSE");
     } else {
         std::snprintf(suffix, sizeof(suffix), "; the gripper does not report CLOSED");
     }
-    failLatchPhase(state, reason + suffix + " (" + evidence.DescribeStatus(now) + ")");
+    failLatchPhase(state, reason + suffix + " (" + evidence.DescribeStatus(now) + ")", code);
     return failureReference(state, now);
 
 }
 
 double CableLandingManeuverServer::latchPhaseAcceleration() const {
     if (latch_phase_ == LatchPhase::kPush) return latch_push_acceleration_;
+    if (latch_phase_ == LatchPhase::kRecheckWait) return recheck_wait_ramp_.value();
     if (latch_phase_ == LatchPhase::kHoldCheck || latch_phase_ == LatchPhase::kPassed) {
         return hold_check_ramp_.value();
     }
@@ -463,9 +557,12 @@ Reference CableLandingManeuverServer::holdCheckReference(
 
 }
 
-void CableLandingManeuverServer::failLatchPhase(const State & state, const std::string & reason) {
+void CableLandingManeuverServer::failLatchPhase(
+    const State & state, const std::string & reason, const std::string & code) {
 
     if (latch_phase_ == LatchPhase::kFailed) return;
+    latch_phase_failure_code_ = code.empty()
+        ? std::string(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED) : code;
     // A push up against the conductor ramps down to hover first (the
     // continuity envelope admits no acceleration step). A reduced thrust of
     // the hold check (negative) returns to the position hold at once: the
