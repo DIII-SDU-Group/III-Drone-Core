@@ -123,6 +123,7 @@ inline std::vector<iii_drone::configuration::configuration_entry_t> CableLanding
         configuration_entry_t("/control/maneuver_controller/cable_latch_confirm_min_frames", int_t),
         configuration_entry_t("/control/maneuver_controller/cable_latch_confirm_min_duration_s", double_t),
         configuration_entry_t("/control/maneuver_controller/cable_latch_min_push_s", double_t),
+        configuration_entry_t("/control/maneuver_controller/cable_landing_board_fresh_frame_wait_s", double_t),
         configuration_entry_t("/control/maneuver_controller/cable_landing_stall_min_commanded_ascent", double_t),
         configuration_entry_t("/control/maneuver_controller/cable_landing_stall_velocity_fraction", double_t),
         configuration_entry_t("/control/maneuver_controller/cable_landing_stall_hold_s", double_t),

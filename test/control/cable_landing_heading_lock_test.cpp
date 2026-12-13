@@ -449,7 +449,7 @@ TEST(CableLandingRecheck, S018FrameTimingWaitsForTheFrameAfterContactAndReenters
   using iii_drone::control::maneuver::detail::RecheckAwaitsFreshFrame;
   using iii_drone::control::maneuver::detail::RecheckWait;
   using iii_drone::control::maneuver::detail::RecheckWaitDecision;
-  using iii_drone::control::maneuver::detail::kRecheckFreshFrameWaitS;
+  constexpr double kRecheckFreshFrameWaitS = 1.5;  // cable_landing_board_fresh_frame_wait_s, the tracked default
   using Clock = GripperEvidence::Clock;
   const Clock::time_point t0{std::chrono::hours(1)};
   const auto at = [&t0](double s) {
@@ -480,10 +480,11 @@ TEST(CableLandingRecheck, ASilentBoardIsNotKnownClosedAfterTheWait)
   using iii_drone::control::maneuver::detail::RecheckAwaitsFreshFrame;
   using iii_drone::control::maneuver::detail::RecheckWait;
   using iii_drone::control::maneuver::detail::RecheckWaitDecision;
-  using iii_drone::control::maneuver::detail::kRecheckFreshFrameWaitS;
-  EXPECT_DOUBLE_EQ(kRecheckFreshFrameWaitS, 1.5);
-  EXPECT_EQ(RecheckWaitDecision(false, 1.49, kRecheckFreshFrameWaitS), RecheckWait::kWait);
-  EXPECT_EQ(RecheckWaitDecision(false, 1.5, kRecheckFreshFrameWaitS), RecheckWait::kBoardSilent);
+  // cable_landing_board_fresh_frame_wait_s: the tracked default 1.5 s, and a runtime edit to 2.5 s.
+  EXPECT_EQ(RecheckWaitDecision(false, 1.49, 1.5), RecheckWait::kWait);
+  EXPECT_EQ(RecheckWaitDecision(false, 1.5, 1.5), RecheckWait::kBoardSilent);
+  EXPECT_EQ(RecheckWaitDecision(false, 2.0, 2.5), RecheckWait::kWait);
+  EXPECT_EQ(RecheckWaitDecision(false, 2.5, 2.5), RecheckWait::kBoardSilent);
   // A frame since contact, or a fresh CLOSED frame (the push began on it):
   // no wait, the re-check decides at once.
   EXPECT_FALSE(RecheckAwaitsFreshFrame(true, false));

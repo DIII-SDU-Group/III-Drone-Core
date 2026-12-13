@@ -112,6 +112,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_latch_confirm_min_duration_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_latch_push_timeout_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_latch_min_push_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_landing_board_fresh_frame_wait_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_hold_check_max_reentries", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_stall_min_commanded_ascent", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_landing_stall_velocity_fraction", double_t);

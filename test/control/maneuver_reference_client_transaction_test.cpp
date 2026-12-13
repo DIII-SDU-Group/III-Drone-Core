@@ -72,6 +72,10 @@ private:
     bool initialized_here_;
 };
 
+// /control/maneuver_controller/cable_landing_board_fresh_frame_wait_s, read
+// at use: a test edits it here (the tracked default 1.5 s).
+std::atomic<double> g_board_fresh_frame_wait_s{1.5};
+
 Configuration::SharedPtr makeConfiguration(
     int wait_for_maneuver_start_timeout_ms = 10000,
     double reference_continuity_velocity_tolerance_m_s = 1.0,
@@ -133,6 +137,7 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/cable_landing_gripper_v_gate_half_width_at_reference_z", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_gripper_capture_z", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_gripper_v_gate_violation_grace_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_landing_board_fresh_frame_wait_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_safety_zone_radius", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_safety_margin_max_xy_position_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_safety_margin_max_xy_velocity", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -249,6 +254,9 @@ Configuration::SharedPtr makeConfiguration(
                 return rclcpp::Parameter(name, 0.03);
             }
             // The real and sim tracked defaults.
+            if (name == "/control/maneuver_controller/cable_landing_board_fresh_frame_wait_s") {
+                return rclcpp::Parameter(name, g_board_fresh_frame_wait_s.load());
+            }
             if (name == "/control/maneuver_controller/cable_landing_safety_zone_radius") {
                 return rclcpp::Parameter(name, 0.5);
             }
@@ -11619,6 +11627,12 @@ TEST(CableLandingLatchFailure, AVGateFailureMidPushWithASilentBoardFailsAfterThe
     std::lock_guard<std::mutex> lock(landing.latch_phase_mutex_);
     landing.latchPhaseReference(state, iii_drone::control::Reference(), now);
     ASSERT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
+    // cable_landing_board_fresh_frame_wait_s is read at use: an edit to 2.0 s
+    // during the wait applies to it, and back to 1.5 s.
+    g_board_fresh_frame_wait_s = 2.0;
+    landing.latchPhaseReference(state, iii_drone::control::Reference(), After(now, 1.55));
+    EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
+    g_board_fresh_frame_wait_s = 1.5;
     landing.latchPhaseReference(state, iii_drone::control::Reference(), After(now, 1.4));
     EXPECT_EQ(landing.latch_phase_, CableLandingManeuverServer::LatchPhase::kRecheckWait);
     landing.latchPhaseReference(state, iii_drone::control::Reference(), After(now, 1.55));

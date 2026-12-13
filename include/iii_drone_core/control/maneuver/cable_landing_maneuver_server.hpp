@@ -444,13 +444,6 @@ namespace maneuver {
         }
 
         /**
-         * How long the pre-failure CLOSED re-check waits for a board frame
-         * received after contact (1.5 board periods; the board reports at
-         * 1 Hz), holding the push ramped down to hover meanwhile.
-         */
-        constexpr double kRecheckFreshFrameWaitS = 1.5;
-
-        /**
          * @brief Whether the pre-failure CLOSED re-check must wait for the
          * board's next frame before it judges the gripper: no frame has
          * arrived since contact and the last one is not a fresh CLOSED. That
@@ -467,7 +460,8 @@ namespace maneuver {
 
         /**
          * @brief The waiting re-check: decide once a frame has arrived since
-         * contact; after wait_s without one the board is silent and the
+         * contact; after wait_s (cable_landing_board_fresh_frame_wait_s, 1.5
+         * board periods by default, read at use) without one the board is silent and the
          * gripper is not known to be CLOSED (the landing fails, never Lands).
          */
         inline RecheckWait RecheckWaitDecision(bool frame_since_contact, double waited_s, double wait_s) {

@@ -34,6 +34,9 @@ constexpr double kSettleTargetAllowanceM_s2 = 1.0;
 /** hasFailed waits for the ramp after a failure this long past its duration. */
 constexpr double kFailureRampMarginS = 1.0;
 
+/** How long the CLOSED re-check waits for a board frame after contact (read at use). */
+constexpr const char * kBoardFreshFrameWaitParameter = "/control/maneuver_controller/cable_landing_board_fresh_frame_wait_s";
+
 double SecondsSince(std::chrono::steady_clock::time_point then, std::chrono::steady_clock::time_point now) {
     return std::chrono::duration<double>(now - then).count();
 }
@@ -389,7 +392,7 @@ Reference CableLandingManeuverServer::recheckOrFail(
             "CableLandingManeuverServer: %s; the board has sent no frame since contact %.2f s ago (%s): ramping the "
             "push down to hover and waiting up to %.1f s for its next frame before the CLOSED re-check.",
             reason.c_str(), SecondsSince(latch_push_started_at_, now), evidence.DescribeStatus(now).c_str(),
-            detail::kRecheckFreshFrameWaitS
+            configuration_->GetParameter(kBoardFreshFrameWaitParameter).as_double()
         );
         return recheckWaitReference(state, now);
     }
@@ -407,14 +410,16 @@ Reference CableLandingManeuverServer::recheckWaitReference(
     const bool frame_since_contact = last_frame && *last_frame > latch_push_started_at_;
     const double waited = SecondsSince(recheck_wait_since_, now);
     const double acceleration = recheck_wait_ramp_.Step(0.0, now);
+    // Read at use, every tick of the wait.
+    const double wait_s = configuration_->GetParameter(kBoardFreshFrameWaitParameter).as_double();
     char text[160];
-    switch (detail::RecheckWaitDecision(frame_since_contact, waited, detail::kRecheckFreshFrameWaitS)) {
+    switch (detail::RecheckWaitDecision(frame_since_contact, waited, wait_s)) {
         case detail::RecheckWait::kDecide:
             std::snprintf(text, sizeof(text), "; the board's next frame came %.2f s later", waited);
             return decideRecheck(state, now, acceleration, recheck_wait_reason_ + text);
         case detail::RecheckWait::kBoardSilent:
             std::snprintf(text, sizeof(text), "; no board frame since contact within %.1f s (a silent board)",
-                detail::kRecheckFreshFrameWaitS);
+                wait_s);
             return decideRecheck(state, now, acceleration, recheck_wait_reason_ + text);
         case detail::RecheckWait::kWait:
         default:
