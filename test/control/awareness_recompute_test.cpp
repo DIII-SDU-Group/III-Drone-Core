@@ -218,6 +218,10 @@ TEST(AwarenessRecompute, ARestOnAConductorAfterAFlightIsNotLearnedAsGround) {
     };
     publish_for(1500ms, false, 0.0);
     EXPECT_NEAR(grounded.awareness().adapter().ground_altitude_estimate(), 0.0, 1e-6);
+    // Armed on the ground first, as PX4 does before it climbs: a jump to 6 m
+    // in the arming cycle let an odometry sample at 6 m meet a status still
+    // disarmed (separate executors), which then counted as a rest.
+    publish_for(300ms, true, 0.0);
     publish_for(500ms, true, 6.0);
     publish_for(2000ms, false, 2.3);
     const auto adapter = grounded.awareness().adapter();
