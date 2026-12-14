@@ -299,13 +299,13 @@ void CombinedDroneAwarenessHandler::Start() {
             // thrust: never measured there.
             const bool free_flight = px4_airborne(now) && !on_cable() &&
                 !gripper_evidence().ClosedFrameFresh(now) && !cable_contact_.load();
-            // iii-parameter-snapshot: /control/maneuver_controller/hover_thrust_meter_* read at every sample; the meter applies them to this sample only
             HoverThrustMeter::Limits limits;
             limits.max_speed = configuration_->GetParameter("/control/maneuver_controller/hover_thrust_meter_max_speed").as_double();
             limits.max_vertical_speed = configuration_->GetParameter("/control/maneuver_controller/hover_thrust_meter_max_vertical_speed").as_double();
             limits.min_steady = std::chrono::milliseconds(static_cast<int64_t>(std::llround(1000.0 *
                 configuration_->GetParameter("/control/maneuver_controller/hover_thrust_meter_min_steady_s").as_double())));
             std::lock_guard<std::mutex> lock(hover_thrust_meter_mutex_);
+            // iii-parameter-snapshot: /control/maneuver_controller/hover_thrust_meter_* read at every sample above; the meter applies them to this sample only
             hover_thrust_meter_.SetLimits(limits);
             hover_thrust_meter_.Add(now, thrust_up, speed, vertical_speed, free_flight);
             // PX4's own hover thrust in free flight, smoothed (time constant
