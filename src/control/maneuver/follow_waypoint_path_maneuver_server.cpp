@@ -2,6 +2,10 @@
 #include <iii_drone_core/utils/vehicle_clock.hpp>
 
 #include <algorithm>
+#include <memory>
+#include <future>
+#include <thread>
+#include <limits>
 #include <cmath>
 #include <stdexcept>
 
@@ -40,19 +44,29 @@ double shortestYawError(double current_yaw, double target_yaw) {
 }  // namespace
 
 std::string iii_drone::control::maneuver::DescribeWaypointPathRests(
-    const std::vector<WaypointPathWaypoint> & waypoints, bool repeat
+    const std::vector<WaypointPathWaypoint> & waypoints, bool repeat, bool start_waypoint_skipped
 ) {
     // The reference comes to rest at every Stop waypoint before the last
     // (a non-repeating path also ends at rest at its last waypoint).
     std::string indices;
     const std::size_t inner = repeat ? waypoints.size() : (waypoints.empty() ? 0 : waypoints.size() - 1);
-    for (std::size_t index = 0; index < inner; ++index) {
+    for (std::size_t index = start_waypoint_skipped ? 1 : 0; index < inner; ++index) {
         if (waypoints[index].transition != WaypointTransition::Stop) continue;
         indices += (indices.empty() ? "" : ", ") + std::to_string(index);
     }
-    if (indices.empty()) return "no rest before the end (every corner blended)";
+    const std::string skipped = start_waypoint_skipped
+        ? "; no stop at waypoint 0 (the path starts at it)" : "";
+    if (indices.empty()) return "no rest before the end (every corner blended)" + skipped;
     return "rests at waypoint(s) " + indices + " of " + std::to_string(waypoints.size()) +
-        " (Stop transitions requested by the goal)";
+        " (Stop transitions requested by the goal)" + skipped;
+}
+
+bool iii_drone::control::maneuver::MissionEndArrivalReached(
+    double position_error_m, double speed_m_s, double yaw_error_rad,
+    double distance_m, double max_speed_m_s, double yaw_threshold_rad
+) {
+    return std::isfinite(position_error_m) && std::isfinite(speed_m_s) && std::isfinite(yaw_error_rad) &&
+        position_error_m < distance_m && speed_m_s < max_speed_m_s && yaw_error_rad < yaw_threshold_rad;
 }
 
 void WaypointPathTerminalStopProof::reset() {
@@ -118,6 +132,45 @@ void FollowWaypointPathManeuverServer::RegisterAppliedRestReferenceCallback(
     std::function<bool(const std::string &, const Reference &)> callback
 ) {
     applied_rest_reference_ = std::move(callback);
+}
+
+void FollowWaypointPathManeuverServer::PrePlan(
+    const Reference & start,
+    const follow_waypoint_path_maneuver_params_t & route
+) {
+    if (route.waypoints.empty() || route.repeat) {
+        pre_plan_.Clear();
+        return;
+    }
+    try {
+        // The route and the limits as they are now; the path start compares
+        // them with its own and plans again on any difference.
+        auto waypoints = transformWaypoints(route);
+        const auto constraints = resolveConstraints();
+        const Reference rest(start.position(), start.yaw());
+        auto promise = std::make_shared<std::promise<WaypointPathPlan>>();
+        // iii-parameter-snapshot: /control/trajectory_interpolator/interpolation_* the pre-plan keeps the limits it was planned with; Take() compares them with the current ones at the path start and plans again on any difference
+        // iii-parameter-snapshot: /control/maneuver_controller/waypoint_path_start_tolerance_m kept with the pre-plan and compared at the path start like the limits
+        pre_plan_.Offer(rest, waypoints, constraints, promise->get_future().share(), std::chrono::steady_clock::now());
+        // The planner is stateless; the thread owns its copies of everything.
+        // iii-parameter-snapshot: /control/trajectory_interpolator/interpolation_* the background plan uses the limits of the pre-plan it fulfils
+        // iii-parameter-snapshot: /control/maneuver_controller/waypoint_path_start_tolerance_m the background plan uses the skip distance of the pre-plan it fulfils
+        std::thread([promise, planner = planner_, rest, waypoints = std::move(waypoints), constraints]() {
+            try {
+                promise->set_value(planner.plan(rest, waypoints, false, 0, constraints));
+            } catch (...) {
+                promise->set_exception(std::current_exception());
+            }
+        }).detach();
+        RCLCPP_INFO(node()->get_logger(),
+            "FollowWaypointPath: pre-planning the %zu-waypoint route that follows from [%.3f, %.3f, %.3f]",
+            route.waypoints.size(), start.position().x(), start.position().y(), start.position().z());
+    } catch (const std::exception & error) {
+        pre_plan_.Clear();
+        RCLCPP_WARN(node()->get_logger(),
+            "FollowWaypointPath: the route that follows could not be pre-planned (%s); it is planned when it starts",
+            error.what());
+    }
 }
 
 std::shared_ptr<TerminalTrackingHold> FollowWaypointPathManeuverServer::createTerminalHold(
@@ -196,8 +249,14 @@ bool FollowWaypointPathManeuverServer::CanExecuteManeuver(
         return true;
     }
     std::string skipped_reason;
+    // The entry leg ends at waypoint 1 when the path skips a stop at a
+    // waypoint 0 it starts at (WaypointPathConstraints::start_stop_skip_distance_m).
+    const double skip_m = configuration_->GetParameter(
+        "/control/maneuver_controller/waypoint_path_start_tolerance_m").as_double();
+    const auto & entry_target = SkipsStartStop(awareness.state().position(), waypoints, params.repeat, skip_m)
+        ? waypoints[1].position : waypoints.front().position;
     const auto rejection = stored_powerline_overview_->CheckStraightLeg(
-        awareness.state().position(), waypoints.front().position, guard_m, skipped_reason);
+        awareness.state().position(), entry_target, guard_m, skipped_reason);
     if (!rejection) {
         if (!skipped_reason.empty()) {
             RCLCPP_DEBUG(node()->get_logger(),
@@ -249,8 +308,16 @@ void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
     try {
         const auto waypoints = transformWaypoints(params);
         const auto constraints = resolveConstraints();
-        WaypointPathPlan new_plan = planner_.plan(
-            terminal_seed.value_or(Reference(state)),
+        const Reference start = terminal_seed.value_or(Reference(state));
+        // A route pre-planned during the take-off from (near) this start is
+        // used as it is; else, and for any other path, plan now.
+        std::string pre_plan_note;
+        auto pre_planned = pre_plan_.Take(
+            start, waypoints, params.repeat, constraints,
+            configuration_->GetParameter("/control/maneuver_controller/waypoint_path_start_tolerance_m").as_double(),
+            std::chrono::steady_clock::now(), pre_plan_note);
+        WaypointPathPlan new_plan = pre_planned ? std::move(*pre_planned) : planner_.plan(
+            start,
             waypoints,
             params.repeat,
             params.repeat_from_index,
@@ -268,11 +335,14 @@ void FollowWaypointPathManeuverServer::startExecution(Maneuver & maneuver) {
         // the flight record (a dip to zero speed there is planned).
         RCLCPP_INFO(
             node()->get_logger(),
-            "FollowWaypointPath: planned prefix %.2fs, loop %.2fs, repeat=%s; %s",
+            "FollowWaypointPath: planned prefix %.2fs, loop %.2fs, repeat=%s; %s%s%s%s",
             plan_.prefixDurationS(),
             plan_.loopDurationS(),
             params.repeat ? "true" : "false",
-            DescribeWaypointPathRests(active_waypoints_, active_repeat_).c_str()
+            DescribeWaypointPathRests(active_waypoints_, active_repeat_, plan_.start_waypoint_skipped).c_str(),
+            pre_plan_note.empty() ? "" : "; ",
+            pre_plan_note.c_str(),
+            params.mission_end_arrival ? "; mission-end arrival" : ""
         );
     } catch (const std::exception & error) {
         has_failed_ = true;
@@ -500,6 +570,29 @@ bool FollowWaypointPathManeuverServer::hasSucceeded(Maneuver & maneuver) {
     const Reference target = plan_.prefix.references.back();
     const double position_error = (state.position() - target.position()).norm();
     const double yaw_error = std::abs(shortestYawError(state.yaw(), target.yaw()));
+    if (params.mission_end_arrival) {
+        // The mission's final maneuver: PX4 Hold takes over at the end, so
+        // near the endpoint and slow is enough (no precise settle).
+        const double speed = state.velocity().allFinite() ? state.velocity().norm()
+            : std::numeric_limits<double>::infinity();
+        if (MissionEndArrivalReached(
+                position_error, speed, yaw_error,
+                configuration_->GetParameter(
+                    "/control/maneuver_controller/mission_end_arrival_distance_m").as_double(),
+                configuration_->GetParameter(
+                    "/control/maneuver_controller/mission_end_arrival_max_speed_m_s").as_double(),
+                configuration_->GetParameter(
+                    "/control/maneuver_controller/reached_yaw_error_threshold").as_double())) {
+            RCLCPP_INFO(node()->get_logger(),
+                "FollowWaypointPath completed (mission-end arrival) %.2f s after the planned end "
+                "(position error %.3f m, speed %.3f m/s, yaw error %.3f rad)",
+                elapsed_s - plan_.prefixDurationS(), position_error, speed, yaw_error);
+            terminal_stop_proof_.reset();
+            terminal_blocked_since_.reset();
+            return true;
+        }
+        return terminalBlocked("mission-end arrival: not yet near and slow", position_error, yaw_error);
+    }
     if (!terminal_hold_ && target.velocity().allFinite() &&
         target.acceleration().allFinite() &&
         target.velocity().norm() <= 1.0e-5 &&
@@ -787,6 +880,9 @@ WaypointPathConstraints FollowWaypointPathManeuverServer::resolveConstraints() c
     ).as_double();
     result.max_yaw_rate_rad_s = configuration_->GetParameter(
         "/control/trajectory_interpolator/interpolation_max_yaw_rate_rad_s"
+    ).as_double();
+    result.start_stop_skip_distance_m = configuration_->GetParameter(
+        "/control/maneuver_controller/waypoint_path_start_tolerance_m"
     ).as_double();
     if (
         result.nominal_speed_m_s <= 0.0 ||

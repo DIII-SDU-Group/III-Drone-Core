@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <future>
 #include <string>
+#include <vector>
 
 #include <iii_drone_core/control/waypoint_path_planner.hpp>
 #include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
@@ -353,4 +355,156 @@ TEST(WaypointPathPlannerTest, ClimbAndDescentLimitsSlowOnlyTheVerticalLegs) {
     EXPECT_LE(peak_down, 1.0 * 1.01 + 1.0e-6);
     EXPECT_GT(peak_up, 1.2);
     EXPECT_GT(peak_level, 1.8);  // The level leg still flies near 2.1 m/s.
+}
+
+namespace {
+
+using iii_drone::control::WaypointPathPlan;
+using iii_drone::control::WaypointPathPrePlan;
+
+// Leave Cable's return route (field 2026-12-14 10:37): waypoint 0 below the
+// conductor where the take-off ends (a Stop), then out of the corridor and
+// back to the initial position.
+std::vector<WaypointPathWaypoint> returnRoute() {
+    return {
+        {point_t(0.0, 0.0, 17.4), 0.0, WaypointTransition::Stop, 1.0, 0.0},
+        {point_t(6.0, 0.0, 17.4), 0.0, WaypointTransition::Blend, 1.0, 0.0},
+        {point_t(6.0, 0.0, 10.0), 0.0, WaypointTransition::Stop, 1.0, 0.0},
+    };
+}
+
+WaypointPathConstraints returnConstraints(double skip_m) {
+    WaypointPathConstraints value{1.5, 0.8, 1.5, 0.02};
+    value.start_stop_skip_distance_m = skip_m;
+    return value;
+}
+
+bool restsBeforeEnd(const WaypointPathPlan & plan) {
+    // A reference at rest strictly between the start and the end.
+    const auto & refs = plan.prefix.references;
+    for (std::size_t index = 1; index + 1 < refs.size(); ++index) {
+        if (refs[index].velocity().norm() < 1.0e-4 &&
+            (refs[index].position() - refs.front().position()).norm() > 0.05 &&
+            (refs[index].position() - refs.back().position()).norm() > 0.05) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::shared_future<WaypointPathPlan> ready(WaypointPathPlan plan) {
+    std::promise<WaypointPathPlan> promise;
+    promise.set_value(std::move(plan));
+    return promise.get_future().share();
+}
+
+}  // namespace
+
+// Item 6 (field 2026-12-14): a path that starts within the tolerance of its
+// first waypoint, a Stop, does not stop there; the indices stay the goal's.
+TEST(WaypointPathPlannerTest, ReturnRouteStartingAtWaypointZeroDoesNotRestThere) {
+    const Reference start(point_t(0.12, 0.05, 17.35), 0.0);
+    const auto skipped = WaypointPathPlanner().plan(start, returnRoute(), false, 0, returnConstraints(0.3));
+    const auto stopped = WaypointPathPlanner().plan(start, returnRoute(), false, 0, returnConstraints(0.0));
+
+    EXPECT_TRUE(skipped.start_waypoint_skipped);
+    EXPECT_FALSE(stopped.start_waypoint_skipped);
+    EXPECT_FALSE(restsBeforeEnd(skipped));
+    EXPECT_TRUE(restsBeforeEnd(stopped));
+    EXPECT_LT(skipped.prefixDurationS(), stopped.prefixDurationS());
+    // Feedback indices are the caller's: the first is waypoint 1.
+    EXPECT_EQ(skipped.prefix.waypoint_indices.front(), 1U);
+    EXPECT_EQ(skipped.prefix.waypoint_indices.back(), 2U);
+    EXPECT_LT((skipped.prefix.references.back().position() - point_t(6.0, 0.0, 10.0)).norm(), 1.0e-6);
+}
+
+// Farther than the tolerance, waypoint 0 is a real stop; and a Stop later on
+// the route (a corridor stop) always stays.
+TEST(WaypointPathPlannerTest, StopsAwayFromTheStartStay) {
+    const auto far = WaypointPathPlanner().plan(
+        Reference(point_t(0.5, 0.0, 17.4), 0.0), returnRoute(), false, 0, returnConstraints(0.3));
+    EXPECT_FALSE(far.start_waypoint_skipped);
+    EXPECT_TRUE(restsBeforeEnd(far));
+
+    auto route = returnRoute();
+    route[1].transition = WaypointTransition::Stop;  // a corridor stop
+    const auto corridor = WaypointPathPlanner().plan(
+        Reference(point_t(0.1, 0.0, 17.4), 0.0), route, false, 0, returnConstraints(0.3));
+    EXPECT_TRUE(corridor.start_waypoint_skipped);
+    EXPECT_TRUE(restsBeforeEnd(corridor));
+    EXPECT_FALSE(iii_drone::control::SkipsStartStop(point_t(0.1, 0.0, 17.4), route, true, 0.3));
+}
+
+// The route pre-planned from the take-off's frozen target is used when the
+// path starts near it at rest: the start offset is blended out continuously.
+TEST(WaypointPathPlannerTest, PrePlannedRouteIsUsedNearItsStart) {
+    const Reference frozen(point_t(0.0, 0.0, 17.4), 0.1);
+    const auto constraints = returnConstraints(0.3);
+    const auto planned = WaypointPathPlanner().plan(frozen, returnRoute(), false, 0, constraints);
+    WaypointPathPrePlan pre_plan;
+    const auto now = WaypointPathPrePlan::Clock::now();
+    pre_plan.Offer(frozen, returnRoute(), constraints, ready(planned), now);
+
+    // The terminal hold's last command, 0.2 m off the frozen target.
+    const Reference start(point_t(0.12, -0.16, 17.4), 0.12);
+    std::string note;
+    const auto used = pre_plan.Take(start, returnRoute(), false, constraints, 0.3, now, note);
+    ASSERT_TRUE(used.has_value()) << note;
+    EXPECT_NE(note.find("pre-planned during the take-off (start offset 0.20 m)"), std::string::npos) << note;
+    EXPECT_FALSE(pre_plan.Pending());  // taken once
+
+    // Starts where the vehicle's command is, continuous to the planned path.
+    const auto first = used->sample(0.0).reference;
+    EXPECT_LT((first.position() - start.position()).norm(), 1.0e-9);
+    EXPECT_NEAR(first.yaw(), start.yaw(), 1.0e-9);
+    EXPECT_LT(first.velocity().norm(), 1.0e-9);
+    const double blend_s = std::min(WaypointPathPrePlan::kStartOffsetBlendS, planned.prefixDurationS());
+    for (double t = 0.0; t < blend_s; t += 0.01) {
+        const auto a = used->sample(t).reference;
+        const auto b = used->sample(t + 0.01).reference;
+        EXPECT_LT((b.position() - a.position()).norm(), 0.03) << t;
+    }
+    const double after = blend_s + 0.5;
+    EXPECT_LT((used->sample(after).reference.position() - planned.sample(after).reference.position()).norm(), 1.0e-9);
+    EXPECT_DOUBLE_EQ(used->prefixDurationS(), planned.prefixDurationS());
+}
+
+// Too far off the frozen target, another route, other limits, moving, or no
+// pre-plan: plan again (and say why).
+TEST(WaypointPathPlannerTest, PrePlannedRouteIsReplannedWhenItDoesNotFit) {
+    const Reference frozen(point_t(0.0, 0.0, 17.4), 0.0);
+    const auto constraints = returnConstraints(0.3);
+    const auto planned = WaypointPathPlanner().plan(frozen, returnRoute(), false, 0, constraints);
+    const auto now = WaypointPathPrePlan::Clock::now();
+    WaypointPathPrePlan pre_plan;
+    std::string note;
+
+    EXPECT_FALSE(pre_plan.Take(frozen, returnRoute(), false, constraints, 0.3, now, note).has_value());
+    EXPECT_TRUE(note.empty());
+
+    pre_plan.Offer(frozen, returnRoute(), constraints, ready(planned), now);
+    EXPECT_FALSE(pre_plan.Take(Reference(point_t(0.4, 0.0, 17.4), 0.0), returnRoute(), false, constraints, 0.3, now, note));
+    EXPECT_NE(note.find("starts 0.40 m from the pre-planned start"), std::string::npos) << note;
+
+    auto other = returnRoute();
+    other[2].position.z() = 11.0;
+    pre_plan.Offer(frozen, returnRoute(), constraints, ready(planned), now);
+    EXPECT_FALSE(pre_plan.Take(frozen, other, false, constraints, 0.3, now, note));
+    EXPECT_NE(note.find("differ"), std::string::npos) << note;
+
+    auto faster = constraints;
+    faster.nominal_speed_m_s = 2.0;
+    pre_plan.Offer(frozen, returnRoute(), constraints, ready(planned), now);
+    EXPECT_FALSE(pre_plan.Take(frozen, returnRoute(), false, faster, 0.3, now, note));
+
+    const Reference moving(point_t(0.0, 0.0, 17.4), 0.0, iii_drone::types::vector_t(0.3, 0.0, 0.0), 0.0,
+        iii_drone::types::vector_t::Zero(), 0.0);
+    pre_plan.Offer(frozen, returnRoute(), constraints, ready(planned), now);
+    EXPECT_FALSE(pre_plan.Take(moving, returnRoute(), false, constraints, 0.3, now, note));
+    EXPECT_NE(note.find("rest"), std::string::npos) << note;
+
+    pre_plan.Offer(frozen, returnRoute(), constraints, ready(planned), now);
+    EXPECT_FALSE(pre_plan.Take(frozen, returnRoute(), false, constraints, 0.3,
+        now + WaypointPathPrePlan::kMaxAge + std::chrono::seconds(1), note));
+    EXPECT_NE(note.find("expired"), std::string::npos) << note;
 }

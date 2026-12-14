@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/maneuver/cable_takeoff_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/follow_waypoint_path_maneuver_server.hpp>
 
 #include <iii_drone_core/control/cable_clearance.hpp>
 
@@ -322,6 +323,20 @@ void CableTakeoffManeuverServer::startExecution(Maneuver & maneuver) {
         execution_departure_target_ = DepartureTarget{
             target_reference_.Load(), cable_takeoff_maneuver_params.target_cable_id,
             cable_takeoff_maneuver_params.target_cable_distance, {}};
+    }
+    // Leave Cable's return route starts where this take-off ends: plan it
+    // from the frozen target while the vehicle descends (field 2026-12-14:
+    // 1.2 s of planning after the take-off).
+    if (!cable_takeoff_maneuver_params.return_route_waypoints.empty()) {
+        const auto registered = registered_maneuvers();
+        const auto follower = registered.find(MANEUVER_TYPE_FOLLOW_WAYPOINT_PATH);
+        if (follower != registered.end() && follower->second) {
+            follow_waypoint_path_maneuver_params_t route;
+            route.frame_id = cable_takeoff_maneuver_params.return_route_frame_id;
+            route.waypoints = cable_takeoff_maneuver_params.return_route_waypoints;
+            std::static_pointer_cast<FollowWaypointPathManeuverServer>(follower->second)->PrePlan(
+                target_reference_.Load(), route);
+        }
     }
     if (resumed_target) {
         RCLCPP_INFO(

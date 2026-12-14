@@ -132,6 +132,8 @@ cable_takeoff_maneuver_params_t::cable_takeoff_maneuver_params_t(std::shared_ptr
     cable_takeoff_maneuver_params_t * params_ptr = static_cast<cable_takeoff_maneuver_params_t *>(params.get());
     target_cable_id = params_ptr->target_cable_id;
     target_cable_distance = params_ptr->target_cable_distance;
+    return_route_frame_id = params_ptr->return_route_frame_id;
+    return_route_waypoints = params_ptr->return_route_waypoints;
 }
 
 transform_matrix_t cable_takeoff_maneuver_params_t::get_target_transform() const {

@@ -120,6 +120,9 @@ struct Fixture {
         parameters->set(kMaxUp, 1.0);
         parameters->set(kMaxDown, 1.0);
         parameters->set(kMaxYawRate, 0.5);
+        parameters->set("/control/maneuver_controller/waypoint_path_start_tolerance_m", 0.3);
+        parameters->set("/control/maneuver_controller/mission_end_arrival_distance_m", 0.3);
+        parameters->set("/control/maneuver_controller/mission_end_arrival_max_speed_m_s", 0.2);
         parameters->set(kMaxEucDist, 0.25);
         parameters->set(kMinimumAltitude, 0.0);
         parameters->set(kMinStandoff, 0.5);
@@ -285,6 +288,10 @@ TEST(ParameterFreshness, WaypointPathReplanUsesTheCurrentInterpolatorLimits) {
     EXPECT_DOUBLE_EQ(resolved.max_down_velocity_m_s, 1.0);
     EXPECT_DOUBLE_EQ(resolved.max_acceleration_m_s2, 1.0);
     EXPECT_DOUBLE_EQ(resolved.max_jerk_m_s3, 1.0);
+    EXPECT_DOUBLE_EQ(resolved.start_stop_skip_distance_m, 0.3);
+    // The waypoint-0 tolerance is read at every path start too.
+    fixture.parameters->set("/control/maneuver_controller/waypoint_path_start_tolerance_m", 0.0);
+    EXPECT_DOUBLE_EQ(path->resolveConstraints().start_stop_skip_distance_m, 0.0);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

@@ -87,6 +87,7 @@ void Maneuver::SetFromGoal(const std::shared_ptr<const typename ActionT::Goal> g
         params->repeat_from_index = goal->repeat_from_index;
         params->use_final_yaw = goal->use_final_yaw;
         params->final_yaw = goal->final_yaw;
+        params->mission_end_arrival = goal->mission_end_arrival;
         maneuver_params_ = params;
     } else if constexpr (std::is_same<ActionT, iii_drone_interfaces::action::FlyToPosition>::value
         || std::is_same<ActionT, iii_drone_interfaces::action::CableAwareFlyToPosition>::value) {
@@ -173,6 +174,8 @@ void Maneuver::SetFromGoal(const std::shared_ptr<const typename ActionT::Goal> g
             goal->target_cable_id,
             goal->target_cable_distance
         );
+        p->return_route_frame_id = goal->return_route_frame_id;
+        p->return_route_waypoints = goal->return_route_waypoints;
 
     } else if constexpr (std::is_same<ActionT, iii_drone_interfaces::action::Hover>::value) {
 

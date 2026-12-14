@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <vector>
+
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -414,4 +417,32 @@ TEST(FollowWaypointPathRestsTest, PlanningLineNamesEveryMidRouteRest) {
     EXPECT_EQ(DescribeWaypointPathRests({boundary_blend, end}, true),
               "rests at waypoint(s) 1 of 2 (Stop transitions requested by the goal)");
     EXPECT_EQ(DescribeWaypointPathRests({}, false), "no rest before the end (every corner blended)");
+}
+
+// Item 6 (field 2026-12-14: the return to the initial position settled 2.4 s
+// after its planned end): the mission's final maneuver completes near the
+// endpoint and slow; PX4 Hold takes over.
+TEST(FollowWaypointPathMissionEndArrival, CompletesNearTheEndpointAndSlow) {
+    using iii_drone::control::maneuver::MissionEndArrivalReached;
+    // Field 10:37 at the planned end + 1.1 s: 0.286 m, 0.124 m/s.
+    EXPECT_TRUE(MissionEndArrivalReached(0.286, 0.124, 0.033, 0.3, 0.2, 0.1));
+    EXPECT_FALSE(MissionEndArrivalReached(0.354, 0.124, 0.033, 0.3, 0.2, 0.1));
+    EXPECT_FALSE(MissionEndArrivalReached(0.2, 0.35, 0.033, 0.3, 0.2, 0.1));
+    EXPECT_FALSE(MissionEndArrivalReached(0.2, 0.1, 0.2, 0.3, 0.2, 0.1));
+    EXPECT_FALSE(MissionEndArrivalReached(std::nan(""), 0.1, 0.0, 0.3, 0.2, 0.1));
+}
+
+TEST(FollowWaypointPathMissionEndArrival, TheLogSaysWaypointZeroIsNotStoppedAt) {
+    using iii_drone::control::WaypointPathWaypoint;
+    using iii_drone::control::WaypointTransition;
+    using iii_drone::types::point_t;
+    const std::vector<WaypointPathWaypoint> route = {
+        {point_t(0.0, 0.0, 17.4), 0.0, WaypointTransition::Stop, 1.0, 0.0},
+        {point_t(6.0, 0.0, 17.4), 0.0, WaypointTransition::Blend, 1.0, 0.0},
+        {point_t(6.0, 0.0, 10.0), 0.0, WaypointTransition::Stop, 1.0, 0.0},
+    };
+    EXPECT_EQ(iii_drone::control::maneuver::DescribeWaypointPathRests(route, false),
+        "rests at waypoint(s) 0 of 3 (Stop transitions requested by the goal)");
+    EXPECT_EQ(iii_drone::control::maneuver::DescribeWaypointPathRests(route, false, true),
+        "no rest before the end (every corner blended); no stop at waypoint 0 (the path starts at it)");
 }

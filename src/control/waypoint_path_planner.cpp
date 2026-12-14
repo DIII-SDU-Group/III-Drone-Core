@@ -1,5 +1,8 @@
 #include <iii_drone_core/control/waypoint_path_planner.hpp>
 
+#include <cstdio>
+#include <future>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -620,7 +623,26 @@ double WaypointPathPlan::loopDurationS() const {
 
 WaypointPathSample WaypointPathPlan::sample(double elapsed_s) const {
     if (!repeating || loop.empty() || elapsed_s <= prefix.duration_s()) {
-        return sampleSection(prefix, elapsed_s);
+        WaypointPathSample result = sampleSection(prefix, elapsed_s);
+        if (start_offset_duration_s_ > 0.0 && elapsed_s < start_offset_duration_s_) {
+            // Quintic smoothstep s(u) from 1 (full offset) to 0: zero
+            // velocity and acceleration of the blend at both ends.
+            const double duration = start_offset_duration_s_;
+            const double u = std::clamp(elapsed_s / duration, 0.0, 1.0);
+            const double weight = 1.0 - (10.0 * u * u * u - 15.0 * u * u * u * u + 6.0 * u * u * u * u * u);
+            const double rate = -(30.0 * u * u - 60.0 * u * u * u + 30.0 * u * u * u * u) / duration;
+            const double curvature = -(60.0 * u - 180.0 * u * u + 120.0 * u * u * u) / (duration * duration);
+            const Reference & base = result.reference;
+            result.reference = Reference(
+                base.position() + weight * start_offset_,
+                base.yaw() + weight * start_yaw_offset_,
+                base.velocity() + rate * start_offset_,
+                base.yaw_rate() + rate * start_yaw_offset_,
+                base.acceleration() + curvature * start_offset_,
+                base.yaw_acceleration() + curvature * start_yaw_offset_
+            );
+        }
+        return result;
     }
     const double loop_time = std::fmod(
         std::max(0.0, elapsed_s - prefix.duration_s()),
@@ -637,16 +659,151 @@ std::vector<Reference> WaypointPathPlan::previewReferences() const {
     return result;
 }
 
+bool SkipsStartStop(
+    const point_t & start,
+    const std::vector<WaypointPathWaypoint> & waypoints,
+    bool repeat,
+    double skip_distance_m
+) {
+    return !repeat && skip_distance_m > 0.0 && waypoints.size() >= 2 &&
+        waypoints.front().transition == WaypointTransition::Stop &&
+        start.allFinite() && waypoints.front().position.allFinite() &&
+        (start - waypoints.front().position).norm() <= skip_distance_m;
+}
+
+void WaypointPathPlan::BlendStartOffset(const vector_t & position_offset, double yaw_offset, double duration_s) {
+    if (!position_offset.allFinite() || !std::isfinite(yaw_offset) || !(duration_s > 0.0)) {
+        start_offset_.setZero();
+        start_yaw_offset_ = 0.0;
+        start_offset_duration_s_ = 0.0;
+        return;
+    }
+    start_offset_ = position_offset;
+    start_yaw_offset_ = yaw_offset;
+    start_offset_duration_s_ = duration_s;
+}
+
+void WaypointPathPrePlan::Offer(
+    const Reference & start,
+    std::vector<WaypointPathWaypoint> waypoints,
+    const WaypointPathConstraints & constraints,
+    std::shared_future<WaypointPathPlan> plan,
+    Clock::time_point now
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entry_ = Entry{start, std::move(waypoints), constraints, std::move(plan), now};
+}
+
+bool WaypointPathPrePlan::Pending() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entry_.has_value();
+}
+
+void WaypointPathPrePlan::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entry_.reset();
+}
+
+namespace {
+
+bool sameWaypoints(const std::vector<WaypointPathWaypoint> & a, const std::vector<WaypointPathWaypoint> & b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t index = 0; index < a.size(); ++index) {
+        if (a[index].position != b[index].position || a[index].yaw != b[index].yaw ||
+            a[index].transition != b[index].transition || a[index].blend_radius_m != b[index].blend_radius_m ||
+            a[index].speed_limit_m_s != b[index].speed_limit_m_s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sameConstraints(const WaypointPathConstraints & a, const WaypointPathConstraints & b) {
+    return a.nominal_speed_m_s == b.nominal_speed_m_s && a.max_acceleration_m_s2 == b.max_acceleration_m_s2 &&
+        a.max_jerk_m_s3 == b.max_jerk_m_s3 && a.geometry_sample_spacing_m == b.geometry_sample_spacing_m &&
+        a.max_yaw_rate_rad_s == b.max_yaw_rate_rad_s && a.max_up_velocity_m_s == b.max_up_velocity_m_s &&
+        a.max_down_velocity_m_s == b.max_down_velocity_m_s &&
+        a.start_stop_skip_distance_m == b.start_stop_skip_distance_m;
+}
+
+std::string formatMeters(double value) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.2f m", value);
+    return text;
+}
+
+}  // namespace
+
+std::optional<WaypointPathPlan> WaypointPathPrePlan::Take(
+    const Reference & start,
+    const std::vector<WaypointPathWaypoint> & waypoints,
+    bool repeat,
+    const WaypointPathConstraints & constraints,
+    double tolerance_m,
+    Clock::time_point now,
+    std::string & note
+) {
+    std::optional<Entry> entry;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entry.swap(entry_);
+    }
+    note.clear();
+    if (!entry) return std::nullopt;
+    if (now - entry->offered_at > kMaxAge) {
+        note = "the pre-planned route expired; planned again";
+        return std::nullopt;
+    }
+    if (repeat || !sameWaypoints(entry->waypoints, waypoints) || !sameConstraints(entry->constraints, constraints)) {
+        note = "the route or the limits differ from the pre-planned route; planned again";
+        return std::nullopt;
+    }
+    const vector_t offset = start.position() - entry->start.position();
+    if (!offset.allFinite() || !(offset.norm() <= tolerance_m)) {
+        note = "the path starts " + formatMeters(offset.norm()) + " from the pre-planned start (more than " +
+            formatMeters(tolerance_m) + "); planned again";
+        return std::nullopt;
+    }
+    if (!start.velocity().allFinite() || start.velocity().norm() > kMaxStartSpeedMS) {
+        note = "the path does not start at rest; planned again";
+        return std::nullopt;
+    }
+    WaypointPathPlan plan;
+    try {
+        plan = entry->plan.get();
+    } catch (const std::exception & error) {
+        note = std::string("the pre-planning failed (") + error.what() + "); planned again";
+        return std::nullopt;
+    }
+    if (plan.prefix.empty()) {
+        note = "the pre-planned route is empty; planned again";
+        return std::nullopt;
+    }
+    const double yaw_offset = std::atan2(
+        std::sin(start.yaw() - entry->start.yaw()), std::cos(start.yaw() - entry->start.yaw()));
+    plan.BlendStartOffset(offset, std::isfinite(yaw_offset) ? yaw_offset : 0.0,
+        std::min(kStartOffsetBlendS, plan.prefixDurationS()));
+    note = "pre-planned during the take-off (start offset " + formatMeters(offset.norm()) + ")";
+    return plan;
+}
+
 WaypointPathPlan WaypointPathPlanner::plan(
     const Reference & start_reference,
-    const std::vector<WaypointPathWaypoint> & waypoints,
+    const std::vector<WaypointPathWaypoint> & requested_waypoints,
     bool repeat,
     uint32_t repeat_from_index,
     const WaypointPathConstraints & constraints
 ) const {
-    if (waypoints.empty()) {
+    if (requested_waypoints.empty()) {
         throw std::invalid_argument("Waypoint path requires at least one waypoint");
     }
+    // A Stop at a first waypoint the path already starts at is a zero-length
+    // rest: fly on from the start instead (indices stay the caller's).
+    const bool skip_start = SkipsStartStop(
+        start_reference.position(), requested_waypoints, repeat, constraints.start_stop_skip_distance_m);
+    const std::vector<WaypointPathWaypoint> waypoints = skip_start
+        ? std::vector<WaypointPathWaypoint>(requested_waypoints.begin() + 1, requested_waypoints.end())
+        : requested_waypoints;
     if (
         constraints.nominal_speed_m_s <= 0.0 ||
         constraints.max_acceleration_m_s2 <= 0.0 ||
@@ -711,6 +868,11 @@ WaypointPathPlan WaypointPathPlanner::plan(
         constraints.nominal_speed_m_s,
         constraints.geometry_sample_spacing_m
     );
+    if (skip_start) {
+        for (auto & sample : prefix_geometry) {
+            ++sample.waypoint_index;
+        }
+    }
     if (repeat) {
         // prefix_route contains one synthetic copy of the loop-start waypoint
         // to generate a continuous seam. Feedback must still reference the
@@ -753,6 +915,7 @@ WaypointPathPlan WaypointPathPlanner::plan(
     WaypointPathPlan result;
     result.prefix = applyTimeScale(prefix_base, time_scale);
     result.repeating = repeat;
+    result.start_waypoint_skipped = skip_start;
     if (repeat) {
         result.loop = applyTimeScale(loop_base, time_scale);
     }

@@ -26,7 +26,18 @@ namespace iii_drone::control::maneuver {
  * non-repeating path's last waypoint is its end, not listed.
  */
 std::string DescribeWaypointPathRests(
-    const std::vector<WaypointPathWaypoint> & waypoints, bool repeat);
+    const std::vector<WaypointPathWaypoint> & waypoints, bool repeat, bool start_waypoint_skipped = false);
+
+/**
+ * The mission's final maneuver (FollowWaypointPath mission_end_arrival):
+ * complete once the path was streamed to its end and the vehicle is within
+ * `distance_m` of the endpoint, slower than `max_speed_m_s` and within the
+ * yaw threshold. PX4 Hold takes over; the precise arrival and settle of a
+ * stop near the line is not needed there (field 2026-12-14: 2.4 s).
+ */
+bool MissionEndArrivalReached(
+    double position_error_m, double speed_m_s, double yaw_error_rad,
+    double distance_m, double max_speed_m_s, double yaw_threshold_rad);
 
 // Tracks a settled terminal arrival across completion polls in the vehicle's
 // time (utils::VehicleNow: simulation time under use_sim_time, else steady):
@@ -78,6 +89,15 @@ public:
     void RegisterAppliedRestReferenceCallback(
         std::function<bool(const std::string &, const Reference &)> callback);
 
+    /**
+     * Plan `route` (a FollowWaypointPath goal's route) from `start` at rest
+     * in the background: CableTakeoff offers Leave Cable's return route from
+     * its frozen target while it descends. The next path start uses it when
+     * it is the same route and starts within
+     * waypoint_path_start_tolerance_m of `start` (WaypointPathPrePlan).
+     */
+    void PrePlan(const Reference & start, const follow_waypoint_path_maneuver_params_t & route);
+
 private:
     maneuver_type_t maneuver_type() const override;
     void startExecution(Maneuver & maneuver) override;
@@ -116,6 +136,7 @@ private:
     // from the mission's clearance-aware waypoint provider.
     std::shared_ptr<StoredPowerlineOverviewReader> stored_powerline_overview_;
     WaypointPathPlanner planner_;
+    WaypointPathPrePlan pre_plan_;
 
     mutable std::mutex plan_mutex_;
     WaypointPathPlan plan_;

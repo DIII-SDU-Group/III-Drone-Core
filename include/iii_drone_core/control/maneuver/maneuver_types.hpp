@@ -106,6 +106,11 @@ namespace maneuver {
 		// A non-repeating path ends at final_yaw (frame_id) when set.
 		bool use_final_yaw = false;
 		float final_yaw = 0.0F;
+		// The mission's final maneuver: completes within
+		// mission_end_arrival_distance_m and below
+		// mission_end_arrival_max_speed_m_s (PX4 Hold takes over) instead
+		// of the precise arrival and settle.
+		bool mission_end_arrival = false;
 
 		follow_waypoint_path_maneuver_params_t() = default;
 		follow_waypoint_path_maneuver_params_t(std::shared_ptr<void> params);
@@ -128,6 +133,10 @@ namespace maneuver {
 	struct cable_takeoff_maneuver_params_t {
 		int target_cable_id;
 		float target_cable_distance;
+		// Optional: the route flown after the take-off, pre-planned from
+		// the frozen target (FollowWaypointPathManeuverServer::PrePlan).
+		std::string return_route_frame_id;
+		std::vector<iii_drone_interfaces::msg::Waypoint> return_route_waypoints;
 
 		cable_takeoff_maneuver_params_t();
 		cable_takeoff_maneuver_params_t(
