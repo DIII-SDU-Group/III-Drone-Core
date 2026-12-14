@@ -506,7 +506,10 @@ bool CableTakeoffManeuverServer::hasSucceeded(Maneuver &) {
     }
 
     const auto stable_duration = now - in_flight_since_.value();
-    if (stable_duration < std::chrono::milliseconds(1500)) {
+    // iii-parameter-snapshot: /control/maneuver_controller/cable_takeoff_reached_hold_s read at every evaluation
+    const double reached_hold_s = configuration_->GetParameter(
+        "/control/maneuver_controller/cable_takeoff_reached_hold_s").as_double();
+    if (stable_duration < std::chrono::duration<double>(reached_hold_s)) {
         return false;
     }
 

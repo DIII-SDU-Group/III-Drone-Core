@@ -126,6 +126,8 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_max_initial_distance_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/cable_takeoff_reached_hold_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/hover_on_cable_push_thrust_over_hover", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_min_target_cable_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_max_target_cable_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_max_initial_yaw_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -214,6 +216,8 @@ Configuration::SharedPtr makeConfiguration(
                 return rclcpp::Parameter(name, false);
             }
             if (name == "/control/maneuver_controller/cable_push_thrust_over_hover") return rclcpp::Parameter(name, 1.3);
+            if (name == "/control/maneuver_controller/hover_on_cable_push_thrust_over_hover") return rclcpp::Parameter(name, 1.3);
+            if (name == "/control/maneuver_controller/cable_takeoff_reached_hold_s") return rclcpp::Parameter(name, 1.5);
             if (name == "/control/maneuver_controller/cable_push_max_thrust") return rclcpp::Parameter(name, 0.95);
             if (name == "/control/maneuver_controller/cable_push_takeoff_request_acceleration") return rclcpp::Parameter(name, 0.2);
             if (name == "/control/maneuver_controller/cable_push_jerk") return rclcpp::Parameter(name, 1.0);

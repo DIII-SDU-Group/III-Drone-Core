@@ -610,6 +610,14 @@ namespace control {
         std::optional<HoverThrustMeter::Estimate> measured_hover_thrust() const;
 
         /**
+         * @brief PX4's own hover thrust (its estimator's, read back as
+         * thrust / (1 + a/g)), smoothed over about 1 s of the latest free
+         * flight (not on the cable, no contact). Kept while disarmed: PX4
+         * itself restores MPC_THR_HOVER on every disarm.
+         */
+        std::optional<HoverThrustMeter::Estimate> px4_free_flight_hover_thrust() const;
+
+        /**
          * @brief Returns the tf buffer shared ptr.
          * 
          * @return The tf buffer shared ptr.
@@ -747,6 +755,7 @@ namespace control {
 		rclcpp::Subscription<px4_msgs::msg::VehicleLocalPositionSetpoint>::SharedPtr vehicle_local_position_setpoint_sub_;
 		iii_drone::utils::Atomic<std::optional<Px4ThrustSetpoint>> px4_thrust_setpoint_;
 		HoverThrustMeter hover_thrust_meter_;
+		std::optional<HoverThrustMeter::Estimate> px4_free_flight_hover_;
 		std::atomic<bool> cable_contact_{false};
 		mutable std::mutex hover_thrust_meter_mutex_;
 

@@ -299,8 +299,32 @@ void CombinedDroneAwarenessHandler::Start() {
             // thrust: never measured there.
             const bool free_flight = px4_airborne(now) && !on_cable() &&
                 !gripper_evidence().ClosedFrameFresh(now) && !cable_contact_.load();
+            // iii-parameter-snapshot: /control/maneuver_controller/hover_thrust_meter_* read at every sample; the meter applies them to this sample only
+            HoverThrustMeter::Limits limits;
+            limits.max_speed = configuration_->GetParameter("/control/maneuver_controller/hover_thrust_meter_max_speed").as_double();
+            limits.max_vertical_speed = configuration_->GetParameter("/control/maneuver_controller/hover_thrust_meter_max_vertical_speed").as_double();
+            limits.min_steady = std::chrono::milliseconds(static_cast<int64_t>(std::llround(1000.0 *
+                configuration_->GetParameter("/control/maneuver_controller/hover_thrust_meter_min_steady_s").as_double())));
             std::lock_guard<std::mutex> lock(hover_thrust_meter_mutex_);
+            hover_thrust_meter_.SetLimits(limits);
             hover_thrust_meter_.Add(now, thrust_up, speed, vertical_speed, free_flight);
+            // PX4's own hover thrust in free flight, smoothed (time constant
+            // 1 s); a gap over 0.5 s restarts it from the sample.
+            const double denominator = 1.0 - static_cast<double>(msg->acceleration[2]) / 9.80665;
+            const double px4_hover = denominator > 0.05 ? thrust_up / denominator : NAN;
+            if (free_flight && std::isfinite(px4_hover) && px4_hover > 0.05 && px4_hover < 1.0 &&
+                thrust_up >= HoverThrustMeter::kMinThrust) {
+                if (!px4_free_flight_hover_ ||
+                    now - px4_free_flight_hover_->measured_at > std::chrono::milliseconds(500)) {
+                    px4_free_flight_hover_ = HoverThrustMeter::Estimate{px4_hover, now};
+                } else {
+                    const double dt = std::chrono::duration<double>(now - px4_free_flight_hover_->measured_at).count();
+                    const double alpha = dt / (1.0 + dt);
+                    px4_free_flight_hover_ = HoverThrustMeter::Estimate{
+                        px4_free_flight_hover_->hover_thrust + alpha * (px4_hover - px4_free_flight_hover_->hover_thrust),
+                        now};
+                }
+            }
         }
     );
 
@@ -1523,6 +1547,11 @@ bool CombinedDroneAwarenessHandler::flying_on_own_thrust(std::chrono::steady_clo
 std::optional<HoverThrustMeter::Estimate> CombinedDroneAwarenessHandler::measured_hover_thrust() const {
     std::lock_guard<std::mutex> lock(hover_thrust_meter_mutex_);
     return hover_thrust_meter_.estimate();
+}
+
+std::optional<HoverThrustMeter::Estimate> CombinedDroneAwarenessHandler::px4_free_flight_hover_thrust() const {
+    std::lock_guard<std::mutex> lock(hover_thrust_meter_mutex_);
+    return px4_free_flight_hover_;
 }
 
 std::optional<CombinedDroneAwarenessHandler::Px4ThrustSetpoint> CombinedDroneAwarenessHandler::px4_thrust_setpoint(

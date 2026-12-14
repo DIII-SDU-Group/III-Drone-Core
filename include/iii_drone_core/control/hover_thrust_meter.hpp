@@ -37,6 +37,15 @@ namespace control {
         /** A longer gap between samples ends a steady run. */
         static constexpr std::chrono::milliseconds kMaxGap{500};
 
+        /** Steadiness limits; the defaults are the constants above. */
+        struct Limits {
+            double max_speed = kMaxSpeed;
+            double max_vertical_speed = kMaxVerticalSpeed;
+            std::chrono::milliseconds min_steady = kMinSteady;
+        };
+
+        void SetLimits(const Limits & limits) { limits_ = limits; }
+
         struct Estimate {
             double hover_thrust;
             Clock::time_point measured_at;
@@ -55,8 +64,8 @@ namespace control {
             bool free_flight
         ) {
             const bool steady = free_flight && std::isfinite(thrust_up) && thrust_up >= kMinThrust &&
-                std::isfinite(speed) && speed <= kMaxSpeed &&
-                std::isfinite(vertical_speed) && std::abs(vertical_speed) <= kMaxVerticalSpeed;
+                std::isfinite(speed) && speed <= limits_.max_speed &&
+                std::isfinite(vertical_speed) && std::abs(vertical_speed) <= limits_.max_vertical_speed;
             if (!steady || !last_ || now - *last_ > kMaxGap) {
                 run_start_.reset();
                 thrust_sum_ = 0.0;
@@ -67,7 +76,7 @@ namespace control {
             if (!run_start_) run_start_ = now;
             thrust_sum_ += thrust_up;
             ++samples_;
-            if (now - *run_start_ >= kMinSteady) {
+            if (now - *run_start_ >= limits_.min_steady) {
                 estimate_ = Estimate{thrust_sum_ / samples_, now};
             }
         }
@@ -79,6 +88,7 @@ namespace control {
         std::optional<Estimate> estimate() const { return estimate_; }
 
     private:
+        Limits limits_;
         std::optional<Clock::time_point> last_;
         std::optional<Clock::time_point> run_start_;
         double thrust_sum_ = 0.0;

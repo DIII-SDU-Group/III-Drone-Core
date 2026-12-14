@@ -376,19 +376,34 @@ void HoverOnCableManeuverServer::calibratePush(std::chrono::steady_clock::time_p
     // the hover thrust it assumes (MPC_THR_HOVER after a disarm).
     constexpr double g = 9.80665;
     const double px4_hover_thrust = setpoint->thrust_up / (1.0 + setpoint->acceleration_up / g);
-    const auto measured = awareness_handler()->measured_hover_thrust();
-    if (!measured || !(px4_hover_thrust > 0.0)) {
+    if (!(px4_hover_thrust > 0.0)) {
         RCLCPP_WARN(
             node()->get_logger(),
-            "HoverOnCableManeuverServer::calibratePush(): no hover thrust measured in free flight; pushing at the "
-            "configured %.2f m/s^2, whose force relies on PX4's hover thrust %.3f.",
-            push_->target(), px4_hover_thrust
+            "HoverOnCableManeuverServer::calibratePush(): PX4's hover thrust is unreadable; pushing at the "
+            "configured %.2f m/s^2.",
+            push_->target()
         );
         return;
     }
+    // Field 2026-12-14: PX4's own hover thrust from the free flight before
+    // the landing (PX4 restored MPC_THR_HOVER at the disarm on the cable),
+    // else the steady-flight meter, else PX4's current value.
+    auto measured = awareness_handler()->px4_free_flight_hover_thrust();
+    if (!measured) measured = awareness_handler()->measured_hover_thrust();
+    if (!measured) {
+        // Nothing measured in steady free flight (wind): size the push from
+        // the hover thrust PX4 assumes.
+        RCLCPP_WARN(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::calibratePush(): no hover thrust measured in free flight; sizing the push "
+            "from PX4's hover thrust %.3f.",
+            px4_hover_thrust
+        );
+        measured = HoverThrustMeter::Estimate{px4_hover_thrust, now};
+    }
 
     const double ratio = configuration_->GetParameter(
-        "/control/maneuver_controller/cable_push_thrust_over_hover").as_double();
+        "/control/maneuver_controller/hover_on_cable_push_thrust_over_hover").as_double();
     const double max_thrust = configuration_->GetParameter(
         "/control/maneuver_controller/cable_push_max_thrust").as_double();
     const double acceleration = CablePushProfile::CalibratedAcceleration(
@@ -398,7 +413,7 @@ void HoverOnCableManeuverServer::calibratePush(std::chrono::steady_clock::time_p
     push_->SetTarget(acceleration);
     RCLCPP_INFO(
         node()->get_logger(),
-        "HoverOnCableManeuverServer::calibratePush(): measured hover thrust %.3f (%.0f s ago), PX4 assumes %.3f: "
+        "HoverOnCableManeuverServer::calibratePush(): free-flight hover thrust %.3f (%.0f s ago), PX4 assumes %.3f: "
         "pushing at %.2f m/s^2 for thrust %.3f (%.2f x hover, cap %.2f).",
         measured->hover_thrust,
         std::chrono::duration<double>(now - measured->measured_at).count(),

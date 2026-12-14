@@ -545,9 +545,35 @@ void CableLandingManeuverServer::startExecution(Maneuver & maneuver) {
         // The hold check refers its thrust stages to the hover thrust of the
         // free flight before the landing (PX4's estimate drifts against the
         // conductor, and nothing is measured while pressed against it).
+        // Field 2026-12-14: PX4's own hover thrust (its estimator handles
+        // wind; the steady-flight meter often measures nothing outdoors),
+        // from the free flight before the landing; the meter is logged for
+        // comparison.
         const auto measured = cda_handler->measured_hover_thrust();
-        landing_hover_thrust_ = measured
-            ? std::optional<double>(measured->hover_thrust) : std::nullopt;
+        const auto px4_free = cda_handler->px4_free_flight_hover_thrust();
+        landing_hover_thrust_.reset();
+        const char * source = "none";
+        if (px4_free) {
+            landing_hover_thrust_ = px4_free->hover_thrust;
+            source = "PX4's free-flight hover thrust";
+        } else if (const auto setpoint = cda_handler->px4_thrust_setpoint()) {
+            const double denominator = 1.0 + setpoint->acceleration_up / 9.80665;
+            const double px4_hover = denominator > 0.05 ? setpoint->thrust_up / denominator : std::nan("");
+            if (std::isfinite(px4_hover) && px4_hover > 0.05 && px4_hover < 1.0) {
+                landing_hover_thrust_ = px4_hover;
+                source = "PX4's current hover thrust";
+            }
+        }
+        if (!landing_hover_thrust_ && measured) {
+            landing_hover_thrust_ = measured->hover_thrust;
+            source = "the steady-flight meter";
+        }
+        RCLCPP_INFO(
+            node()->get_logger(),
+            "CableLandingManeuverServer: landing hover thrust %s from %s (PX4 free flight %s, steady-flight meter %s).",
+            landing_hover_thrust_ ? std::to_string(*landing_hover_thrust_).c_str() : "unknown", source,
+            px4_free ? std::to_string(px4_free->hover_thrust).c_str() : "none",
+            measured ? std::to_string(measured->hover_thrust).c_str() : "none");
     }
     cda_handler->SetCableContact(false);
 

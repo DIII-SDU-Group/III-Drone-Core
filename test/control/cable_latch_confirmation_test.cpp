@@ -238,7 +238,8 @@ TEST(CableLatchConfirmation, ReleaseNeedsTwoOpenFrames) {
     for (int i = 0; i < 5; ++i) Feed(evidence, {static_cast<double>(i), true});
     Feed(evidence, {5.0, false});
     EXPECT_TRUE(evidence.FreshOpen(At(5.0)));
-    EXPECT_FALSE(evidence.ReleaseConfirmed(At(5.0)));
+    // Field 2026-12-14: the first fresh OPEN frame confirms the release.
+    EXPECT_TRUE(evidence.ReleaseConfirmed(At(5.0)));
     Feed(evidence, {6.0, false});
     EXPECT_TRUE(evidence.ReleaseConfirmed(At(6.0)));
     EXPECT_FALSE(evidence.ReleaseConfirmed(At(8.6)));

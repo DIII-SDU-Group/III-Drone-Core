@@ -98,8 +98,8 @@ namespace control {
         static constexpr std::uint64_t kMinCommandedSamples = 2;
 
         /** A release (the board reports OPEN) needs two frames over one board period. */
-        static constexpr int kReleaseMinFrames = 2;
-        static constexpr std::chrono::milliseconds kReleaseMinSpan{900};
+        static constexpr int kReleaseMinFrames = 1;  // field 2026-12-14: the first OPEN frame
+        static constexpr std::chrono::milliseconds kReleaseMinSpan{0};
 
         /** GripperCommandState.command values. */
         static constexpr std::uint8_t kCommandUnknown = 0;

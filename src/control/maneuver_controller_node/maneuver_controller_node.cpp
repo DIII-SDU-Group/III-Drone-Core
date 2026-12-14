@@ -34,6 +34,9 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_window_size", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_update_period_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/ground_estimate_max_rise_m", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/hover_thrust_meter_max_speed", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/hover_thrust_meter_max_vertical_speed", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/hover_thrust_meter_min_steady_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/landed_altitude_threshold", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/on_cable_max_euc_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/combined_drone_awareness_pub_period_ms", int_t);
@@ -53,6 +56,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_push_jerk", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_push_start_timeout_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_push_thrust_over_hover", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/hover_on_cable_push_thrust_over_hover", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_push_max_thrust", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_wait_for_execute_poll_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_evaluate_done_poll_ms", int_t);
@@ -130,6 +134,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_min_target_cable_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_max_target_cable_distance", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/cable_takeoff_reached_hold_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_low_pass_time_constant_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/fly_to_object_target_loss_grace_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/object_min_standoff_m", double_t);
@@ -158,6 +163,9 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/ground_estimate_window_size", int_t),
         ConfigurationEntry("/control/maneuver_controller/ground_estimate_update_period_ms", int_t),
         ConfigurationEntry("/control/maneuver_controller/ground_estimate_max_rise_m", double_t),
+        ConfigurationEntry("/control/maneuver_controller/hover_thrust_meter_max_speed", double_t),
+        ConfigurationEntry("/control/maneuver_controller/hover_thrust_meter_max_vertical_speed", double_t),
+        ConfigurationEntry("/control/maneuver_controller/hover_thrust_meter_min_steady_s", double_t),
         ConfigurationEntry("/control/maneuver_controller/landed_altitude_threshold", double_t),
         ConfigurationEntry("/control/maneuver_controller/on_cable_max_euc_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_landing_reached_position_euclidean_distance_threshold", double_t),
@@ -247,6 +255,7 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
         ConfigurationEntry("/control/maneuver_controller/cable_takeoff_min_target_cable_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_takeoff_max_target_cable_distance", double_t),
         ConfigurationEntry("/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", double_t),
+        ConfigurationEntry("/control/maneuver_controller/cable_takeoff_reached_hold_s", double_t),
         ConfigurationEntry("/tf/drone_frame_id", string_t),
         ConfigurationEntry("/tf/world_frame_id", string_t),
         ConfigurationEntry("/tf/cable_gripper_frame_id", string_t),
