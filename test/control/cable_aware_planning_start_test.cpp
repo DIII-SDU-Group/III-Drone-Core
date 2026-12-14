@@ -142,6 +142,10 @@ public:
             }, rclcpp::ServicesQoS(), group_);
         executor_.add_node(node_.get_node_base_interface());
         spinner_ = std::thread([this] { executor_.spin(); });
+        // cancel() before spin() has begun is lost (spin() sets the flag again) and the
+        // destructor's join() then waits forever: a short test on a loaded host hung so
+        // (W7 n1216b/c 1.3). Wait until it spins.
+        for (int i = 0; i < 5000 && !executor_.is_spinning(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     ~SlowCableAwareGenerator() {
@@ -229,6 +233,10 @@ struct PlanningStartFixture {
             &node, awareness, "cable_aware_fly_to_position_planning_start", 1, 1, config, client);
         executor.add_node(node.get_node_base_interface());
         spinner = std::thread([this] { executor.spin(); });
+        // cancel() before spin() has begun is lost (spin() sets the flag again) and the
+        // destructor's join() then waits forever: a short test on a loaded host hung so
+        // (W7 n1216b/c 1.3). Wait until it spins.
+        for (int i = 0; i < 5000 && !executor.is_spinning(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     ~PlanningStartFixture() {

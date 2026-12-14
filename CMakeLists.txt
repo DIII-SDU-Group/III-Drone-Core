@@ -851,6 +851,21 @@ if (BUILD_TESTING)
       set_property(TEST ${timing_test} APPEND PROPERTY LABELS timing)
     endif()
   endforeach()
+  # The timing stage runs its tests with ctest -j: the two that load every CPU
+  # run serially, so the others are not starved beside them (W7 n1216b/c: the
+  # transaction test, 28 s alone, passed 60 s beside them).
+  foreach(cpu_loading_test
+      iii_drone_core_lifecycle_restart_test
+      iii_drone_core_executor_thread_test)
+    if(TEST ${cpu_loading_test})
+      set_property(TEST ${cpu_loading_test} PROPERTY RUN_SERIAL TRUE)
+    endif()
+  endforeach()
+  # About 170 tests in one binary (28 s on an idle host): its ctest limit
+  # bounds a hang, not the per-test deadlines inside.
+  if(TEST iii_drone_core_maneuver_reference_client_transaction_test)
+    set_property(TEST iii_drone_core_maneuver_reference_client_transaction_test PROPERTY TIMEOUT 180)
+  endif()
   if(TARGET iii_drone_core_drone_location_rest_test)
     target_include_directories(iii_drone_core_drone_location_rest_test PRIVATE ${III_DRONE_INCLUDE_DIRS})
     target_link_libraries(iii_drone_core_drone_location_rest_test iii_drone_lib)

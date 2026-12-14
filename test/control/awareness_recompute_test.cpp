@@ -74,6 +74,10 @@ public:
             rclcpp::ExecutorOptions(), 2);
         executor_->add_node(node_->get_node_base_interface());
         spinner_ = std::thread([this]() { executor_->spin(); });
+        // cancel() before spin() has begun is lost (spin() sets the flag again) and the
+        // destructor's join() then waits forever: a short test on a loaded host hung so
+        // (W7 n1216b/c 1.3). Wait until it spins.
+        for (int i = 0; i < 5000 && !executor_->is_spinning(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
         publisher_node_ = std::make_shared<rclcpp::Node>(name + "_px4");
         rclcpp::QoS px4_qos(rclcpp::KeepLast(1));

@@ -10490,6 +10490,10 @@ struct FreshRunFixture {
             });
         consumer.executor.add_node(producer);
         spinner = std::thread([this] { consumer.executor.spin(); });
+        // cancel() before spin() has begun is lost (spin() sets the flag again) and the
+        // destructor's join() then waits forever: a short test on a loaded host hung so
+        // (W7 n1216b/c 1.3). Wait until it spins.
+        for (int i = 0; i < 5000 && !consumer.executor.is_spinning(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         for (int attempt = 0; attempt < 100 &&
              (!consumer.client.release_consumer_control_client_->service_is_ready() ||
               !consumer.client.terminal_hold_transfer_client_->service_is_ready()); ++attempt) {
