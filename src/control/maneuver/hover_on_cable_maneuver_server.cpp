@@ -3,6 +3,9 @@
 /*****************************************************************************/
 
 #include <iii_drone_core/control/maneuver/hover_on_cable_maneuver_server.hpp>
+#include <iii_drone_core/control/maneuver/maneuver_reference_safety_guard.hpp>
+
+#include <algorithm>
 
 using namespace iii_drone::control::maneuver;
 using namespace iii_drone::control;
@@ -54,6 +57,16 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): target_z_velocity must be non-negative."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "target_z_velocity must be non-negative");
+        return false;
+    }
+
+    if (!std::isfinite(params.push_upwards_acceleration) || params.push_upwards_acceleration < 0.0) {
+        RCLCPP_WARN(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::CanExecuteManeuver(): push_upwards_acceleration must be finite and non-negative."
+        );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "push_upwards_acceleration must be finite and non-negative");
         return false;
     }
 
@@ -62,6 +75,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): target_type must be TARGET_TYPE_CABLE."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::TARGET_INVALID, "target_type must be TARGET_TYPE_CABLE");
         return false;
     }
 
@@ -70,6 +84,7 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
             node()->get_logger(),
             "HoverOnCableManeuverServer::CanExecuteManeuver(): reference_frame_id must be gripper_frame_id."
         );
+        iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::INVALID_PARAMETERS, "reference_frame_id must be gripper_frame_id");
         return false;
     }
 
@@ -95,10 +110,10 @@ bool HoverOnCableManeuverServer::CanExecuteManeuver(
                 params.target_cable_id
             );
         } else {
-            RCLCPP_WARN(
-                node()->get_logger(),
-                "HoverOnCableManeuverServer::CanExecuteManeuver(): validateAwareness failed."
-            );
+            // One decision, one line: handleGoal logs the rejection with this reason.
+            iii_drone::control::maneuver::NoteGoalRejectionReason(iii_drone::control::maneuver::ReasonCode::VEHICLE_NOT_READY,
+                "the drone is not on target cable %d (awareness target %d)",
+                params.target_cable_id, drone_awareness.target_adapter().target_id());
             return false;
         }
     }
@@ -184,6 +199,58 @@ bool HoverOnCableManeuverServer::Update(
         return false;
     }
 
+    if (!updateTarget(target_cable_id)) {
+        return false;
+    }
+
+    target_z_velocity_ = target_z_velocity;
+    target_yaw_rate_ = target_yaw_rate;
+    use_default_rates_ = false;
+
+    return true;
+
+}
+
+bool HoverOnCableManeuverServer::UpdateWithDefaultRates(int target_cable_id) {
+
+    if (configuration_->GetParameter(
+            "/control/maneuver_controller/hover_on_cable_default_z_velocity").as_double() < 0.0) {
+        return false;
+    }
+
+    if (!updateTarget(target_cable_id)) {
+        return false;
+    }
+
+    use_default_rates_ = true;
+
+    return true;
+
+}
+
+void HoverOnCableManeuverServer::currentRates(double & z_velocity, double & yaw_rate) const {
+
+    if (!use_default_rates_) {
+        z_velocity = target_z_velocity_;
+        yaw_rate = target_yaw_rate_;
+        return;
+    }
+
+    z_velocity = configuration_->GetParameter(
+        "/control/maneuver_controller/hover_on_cable_default_z_velocity").as_double();
+    yaw_rate = configuration_->GetParameter(
+        "/control/maneuver_controller/hover_on_cable_default_yaw_rate").as_double();
+    if (!std::isfinite(z_velocity) || z_velocity < 0.0) {
+        z_velocity = 0.0;
+    }
+    if (!std::isfinite(yaw_rate)) {
+        yaw_rate = 0.0;
+    }
+
+}
+
+bool HoverOnCableManeuverServer::updateTarget(int target_cable_id) {
+
     auto current_awareness = awareness_handler()->adapter();
     int effective_target_cable_id = target_cable_id;
 
@@ -215,28 +282,162 @@ bool HoverOnCableManeuverServer::Update(
     awareness_handler()->SetTarget(target_adapter);
     
     target_cable_id_ = effective_target_cable_id;
-    target_z_velocity_ = target_z_velocity;
-    target_yaw_rate_ = target_yaw_rate;
+    {
+        std::lock_guard<std::mutex> lock(push_mutex_);
+        push_.reset();
+    }
 
     return true;
 
 }
 
-Reference HoverOnCableManeuverServer::GetReference(const State &) {
-    
-    if (!validateAwareness(awareness_handler()->adapter(), target_cable_id_)) {
+Reference HoverOnCableManeuverServer::GetReference(const State & state) {
+
+    double target_z_velocity = 0.0;
+    double target_yaw_rate = 0.0;
+    currentRates(target_z_velocity, target_yaw_rate);
+
+    // Only an executing HoverOnCable goal owns the on-cable failure check. A
+    // callback retained after completion (or installed by CableLanding) has
+    // no active hover to fail, and the scheduler ignores such stale failures.
+    if (current_maneuver().Load().maneuver_type() == MANEUVER_TYPE_HOVER_ON_CABLE &&
+        !validateAwareness(awareness_handler()->adapter(), target_cable_id_)) {
 
         on_fail_callback_();
 
     }
 
+    {
+        std::lock_guard<std::mutex> lock(push_mutex_);
+        if (push_) {
+            const auto now = vehicle_now();
+            // Nothing holds the vehicle down once the gripper has opened (or
+            // it slipped off the conductor): a rise trips the guard and the
+            // push becomes a zero vertical velocity hold, so the vehicle never
+            // accelerates upward without bound before CableTakeoff takes over.
+            if (push_rise_guard_.Update(now, state.position()(2), state.velocity()(2))) {
+                if (!push_rise_guard_logged_) {
+                    push_rise_guard_logged_ = true;
+                    RCLCPP_ERROR(
+                        node()->get_logger(),
+                        "HoverOnCableManeuverServer::GetReference(): the vehicle rose during the cable push "
+                        "(vertical velocity %.2f m/s, %.2f m above the push start): nothing holds it at the "
+                        "conductor; holding zero vertical velocity instead of pushing.",
+                        push_rise_guard_.trip_vz(),
+                        push_rise_guard_.trip_rise()
+                    );
+                }
+                return Reference(
+                    {NAN,NAN,NAN},
+                    NAN,
+                    vector_t(0.0, 0.0, 0.0),
+                    target_yaw_rate,
+                    {NAN,NAN,NAN},
+                    NAN
+                );
+            }
+            // Against the cable a vertical velocity setpoint would wind PX4's
+            // integrator up to maximum thrust; an acceleration setpoint sets
+            // the push force (thrust = hover thrust * (1 + a/g)).
+            const auto px4 = px4Push(now);
+            if (px4 == CablePushProfile::Px4::kPushing && !push_calibrated_) {
+                calibratePush(now);
+            }
+            const double acceleration = push_->Update(now, px4);
+            return Reference(
+                {NAN,NAN,NAN},
+                NAN,
+                vector_t(0.0, 0.0, NAN),
+                target_yaw_rate,
+                vector_t(NAN, NAN, acceleration),
+                NAN
+            );
+        }
+    }
+
     return Reference(
         {NAN,NAN,NAN},
         NAN,
-        vector_t(0.0, 0.0, target_z_velocity_),
-        target_yaw_rate_,
+        vector_t(0.0, 0.0, target_z_velocity),
+        target_yaw_rate,
         {NAN,NAN,NAN},
         NAN
+    );
+
+}
+
+void HoverOnCableManeuverServer::calibratePush(std::chrono::steady_clock::time_point now) {
+
+    const auto setpoint = awareness_handler()->px4_thrust_setpoint(now);
+    if (!setpoint) return;
+    push_calibrated_ = true;
+
+    // PX4 realizes an acceleration setpoint as hover thrust * (1 + a/g) with
+    // the hover thrust it assumes (MPC_THR_HOVER after a disarm).
+    constexpr double g = 9.80665;
+    const double px4_hover_thrust = setpoint->thrust_up / (1.0 + setpoint->acceleration_up / g);
+    if (!(px4_hover_thrust > 0.0)) {
+        RCLCPP_WARN(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::calibratePush(): PX4's hover thrust is unreadable; pushing at the "
+            "configured %.2f m/s^2.",
+            push_->target()
+        );
+        return;
+    }
+    // Field 2026-12-14: PX4's own hover thrust from the free flight before
+    // the landing (PX4 restored MPC_THR_HOVER at the disarm on the cable),
+    // else the steady-flight meter, else PX4's current value.
+    auto measured = awareness_handler()->px4_free_flight_hover_thrust();
+    if (!measured) measured = awareness_handler()->measured_hover_thrust();
+    if (!measured) {
+        // Nothing measured in steady free flight (wind): size the push from
+        // the hover thrust PX4 assumes.
+        RCLCPP_WARN(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::calibratePush(): no hover thrust measured in free flight; sizing the push "
+            "from PX4's hover thrust %.3f.",
+            px4_hover_thrust
+        );
+        measured = HoverThrustMeter::Estimate{px4_hover_thrust, now};
+    }
+
+    const double ratio = configuration_->GetParameter(
+        "/control/maneuver_controller/hover_on_cable_push_thrust_over_hover").as_double();
+    const double max_thrust = configuration_->GetParameter(
+        "/control/maneuver_controller/cable_push_max_thrust").as_double();
+    const double acceleration = CablePushProfile::CalibratedAcceleration(
+        ratio, measured->hover_thrust, px4_hover_thrust, max_thrust,
+        configuration_->GetParameter(
+            "/control/maneuver_controller/cable_push_takeoff_request_acceleration").as_double());
+    push_->SetTarget(acceleration);
+    RCLCPP_INFO(
+        node()->get_logger(),
+        "HoverOnCableManeuverServer::calibratePush(): free-flight hover thrust %.3f (%.0f s ago), PX4 assumes %.3f: "
+        "pushing at %.2f m/s^2 for thrust %.3f (%.2f x hover, cap %.2f).",
+        measured->hover_thrust,
+        std::chrono::duration<double>(now - measured->measured_at).count(),
+        px4_hover_thrust,
+        acceleration,
+        px4_hover_thrust * (1.0 + acceleration / g),
+        px4_hover_thrust * (1.0 + acceleration / g) / measured->hover_thrust,
+        max_thrust
+    );
+
+}
+
+CablePushProfile::Px4 HoverOnCableManeuverServer::px4Push(
+    std::chrono::steady_clock::time_point now
+) const {
+
+    const auto land = awareness_handler()->px4_land_state();
+    const auto setpoint = awareness_handler()->px4_thrust_setpoint(now);
+    const bool fresh = land && setpoint &&
+        now - land->received_at <= CombinedDroneAwarenessHandler::kPx4LandStateMaxAge;
+    return CablePushProfile::Classify(
+        fresh,
+        fresh && !land->landed && !land->maybe_landed && !land->ground_contact,
+        setpoint ? setpoint->thrust_up : 0.0
     );
 
 }
@@ -277,6 +478,33 @@ void HoverOnCableManeuverServer::startExecution(Maneuver &maneuver) {
 
     hover_start_time_ = rclcpp::Clock().now();
 
+    if (params.push_upwards_acceleration > 0.0) {
+        CablePushProfile::Limits limits;
+        limits.takeoff_request_acceleration_m_s2 = configuration_->GetParameter(
+            "/control/maneuver_controller/cable_push_takeoff_request_acceleration").as_double();
+        // Never faster than the mission executor's reference continuity
+        // envelope admits at its setpoint period (ReferenceContinuityRamp).
+        limits.jerk_m_s3 = std::min(
+            configuration_->GetParameter("/control/maneuver_controller/cable_push_jerk").as_double(),
+            ReferenceContinuityRamp::MaxAccelerationJerk(*configuration_));
+        limits.start_timeout = std::chrono::duration<double>(configuration_->GetParameter(
+            "/control/maneuver_controller/cable_push_start_timeout_s").as_double());
+        std::lock_guard<std::mutex> lock(push_mutex_);
+        // iii-parameter-snapshot: /control/maneuver_controller/cable_push_* the limits of this push, read at its start
+        push_.emplace(params.push_upwards_acceleration, limits, vehicle_now());
+        push_calibrated_ = false;
+        push_rise_guard_ = CablePushRiseGuard();
+        push_rise_guard_logged_ = false;
+        RCLCPP_INFO(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::startExecution(): pushing up at %.2f m/s^2 once PX4 applies thrust "
+            "(takeoff request %.2f m/s^2, jerk %.2f m/s^3).",
+            params.push_upwards_acceleration,
+            limits.takeoff_request_acceleration_m_s2,
+            limits.jerk_m_s3
+        );
+    }
+
 }
 
 bool HoverOnCableManeuverServer::canCancel() {
@@ -297,6 +525,32 @@ bool HoverOnCableManeuverServer::hasSucceeded(Maneuver &) {
         return true;
     }
 
+    {
+        // A sustained push succeeds once it holds the cable: PX4 airborne
+        // and the push ramped to its target.
+        std::lock_guard<std::mutex> lock(push_mutex_);
+        if (push_) {
+            if (push_->established()) {
+                // PX4 realizes an acceleration setpoint as hover thrust *
+                // (1 + a/g), so its commanded thrust shows the hover thrust
+                // it assumes (MPC_THR_HOVER until its estimator converges in
+                // flight): the push force is only right if that is.
+                const auto setpoint = awareness_handler()->px4_thrust_setpoint();
+                const double thrust = setpoint ? setpoint->thrust_up : NAN;
+                const double px4_acceleration = setpoint ? setpoint->acceleration_up : NAN;
+                RCLCPP_INFO(
+                    node()->get_logger(),
+                    "HoverOnCableManeuverServer::hasSucceeded(): push established: commanded %.2f m/s^2, PX4 "
+                    "acceleration setpoint %.2f m/s^2, thrust %.3f, i.e. PX4 hover thrust %.3f.",
+                    push_->acceleration(), px4_acceleration, thrust,
+                    thrust / (1.0 + px4_acceleration / 9.80665)
+                );
+                return true;
+            }
+            return false;
+        }
+    }
+
     if (rclcpp::Clock().now() - hover_start_time_ >= rclcpp::Duration::from_seconds(hover_duration_s_)) {
         return true;
     }
@@ -306,6 +560,45 @@ bool HoverOnCableManeuverServer::hasSucceeded(Maneuver &) {
 }
 
 bool HoverOnCableManeuverServer::hasFailed(Maneuver &) {
+
+    std::lock_guard<std::mutex> lock(push_mutex_);
+    if (push_ && !push_->established() && push_rise_guard_.tripped()) {
+        noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED,
+            "push failed: the vehicle rose before the push was established (nothing holds it at the conductor)");
+        RCLCPP_ERROR(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::hasFailed(): push failed: the vehicle rose before the push was "
+            "established (nothing holds it at the conductor)."
+        );
+        return true;
+    }
+    const auto now = vehicle_now();
+    if (push_ && push_->failed(now)) {
+        // The record must show why PX4 did not push (soak-5 S014): its land
+        // detector and its position controller's output at the failure.
+        const auto land = awareness_handler()->px4_land_state();
+        const auto setpoint = awareness_handler()->px4_thrust_setpoint(now);
+        const std::string px4 = CablePushProfile::DescribePx4(
+            land ? std::chrono::duration<double>(now - land->received_at).count() : -1.0,
+            land && land->landed, land && land->maybe_landed, land && land->ground_contact,
+            setpoint ? std::chrono::duration<double>(now - setpoint->received_at).count() : -1.0,
+            setpoint ? setpoint->thrust_up : 0.0,
+            setpoint ? setpoint->acceleration_up : 0.0);
+        noteFailure(iii_drone::control::maneuver::ReasonCode::MANEUVER_FAILED, std::string("push failed: ") + (push_->pushingLost()
+            ? "PX4 stopped applying it (landed, maybe landed, ground contact or no thrust); "
+            : "PX4 did not apply it (airborne with thrust) within the timeout; ") + px4);
+        RCLCPP_ERROR(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::hasFailed(): push failed: %s (acceleration %.2f of %.2f m/s^2); %s.",
+            push_->pushingLost()
+                ? "PX4 stopped applying it (landed, maybe landed, ground contact or no thrust)"
+                : "PX4 did not apply it (airborne with thrust) within the timeout",
+            push_->acceleration(),
+            push_->target(),
+            px4.c_str()
+        );
+        return true;
+    }
 
     return false;
 
@@ -318,6 +611,8 @@ void HoverOnCableManeuverServer::publishResultAndFinalize(
 
     auto goal_handle = std::static_pointer_cast<rclcpp_action::ServerGoalHandle<HoverOnCable>>(maneuver.goal_handle());
     auto result = std::make_shared<HoverOnCable::Result>();
+    // Why it did not succeed: the stable code and message (empty on success).
+    fillResultReason(*result);
 
     switch (maneuver_result_type){
 
@@ -354,7 +649,7 @@ bool HoverOnCableManeuverServer::validateAwareness(
 ) const {
 
     if (!drone_awareness.offboard()) {
-        RCLCPP_WARN(node()->get_logger(), "HoverOnCableManeuverServer::validateAwareness(): Drone is not offboard.");
+        logNotOffboard("HoverOnCableManeuverServer::validateAwareness(): Drone is not offboard.");
         return false;
     }
 

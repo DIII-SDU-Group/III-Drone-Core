@@ -1,5 +1,8 @@
 #include <iii_drone_core/control/waypoint_path_planner.hpp>
 
+#include <cstdio>
+#include <future>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -38,6 +41,15 @@ double interpolateYaw(double from, double to, double fraction) {
     return from + (error - M_PI) * fraction;
 }
 
+// A yaw change along a straight segment follows a quintic smoothstep of the
+// arc-length fraction: the yaw rate is zero where the segment begins and ends,
+// so a turn folded into a segment (for example a final yaw) starts and ends
+// without a yaw-rate step at the neighbouring constant-yaw primitives.
+double smoothYawFraction(double u) {
+    const double clamped = std::clamp(u, 0.0, 1.0);
+    return clamped * clamped * clamped * (10.0 + clamped * (-15.0 + 6.0 * clamped));
+}
+
 point_t quinticBezier(const std::array<point_t, 6> & controls, double u) {
     const double v = 1.0 - u;
     return
@@ -69,7 +81,7 @@ void appendLine(
         const double u = static_cast<double>(step) / static_cast<double>(steps);
         output.push_back({
             from + u * (to - from),
-            interpolateYaw(from_yaw, to_yaw, u),
+            interpolateYaw(from_yaw, to_yaw, smoothYawFraction(u)),
             speed_limit,
             waypoint_index,
             primitive_index,
@@ -256,7 +268,9 @@ BaseTimedPath parameterize(
     const WaypointPathConstraints & constraints,
     double start_speed,
     double end_speed,
-    bool periodic = false
+    bool periodic = false,
+    bool fixed_start_rest = false,
+    bool fixed_end_rest = false
 ) {
     if (geometry.size() < 2) {
         throw std::invalid_argument("Waypoint path geometry must contain at least two samples");
@@ -283,6 +297,33 @@ BaseTimedPath parameterize(
                     curvature
                 )
             );
+        }
+        {
+            // Vertical speed limits along the local tangent.
+            const point_t & before = geometry[index > 0 ? index - 1 : index].position;
+            const point_t & after = geometry[index + 1 < count ? index + 1 : index].position;
+            const vector_t tangent = after - before;
+            if (tangent.norm() > kEpsilon) {
+                const double vertical = tangent.z() / tangent.norm();
+                if (constraints.max_up_velocity_m_s > 0.0 && vertical > kEpsilon) {
+                    speed[index] = std::min(speed[index], constraints.max_up_velocity_m_s / vertical);
+                }
+                if (constraints.max_down_velocity_m_s > 0.0 && vertical < -kEpsilon) {
+                    speed[index] = std::min(speed[index], constraints.max_down_velocity_m_s / -vertical);
+                }
+            }
+        }
+        if (constraints.max_yaw_rate_rad_s > 0.0 && index > 0 && index + 1 < count) {
+            // Yaw rate = speed * dyaw/ds: cap the speed where the yaw turns.
+            const double arc = (geometry[index + 1].position - geometry[index].position).norm() +
+                (geometry[index].position - geometry[index - 1].position).norm();
+            const double yaw_change = std::abs(
+                interpolateYaw(geometry[index - 1].yaw, geometry[index + 1].yaw, 1.0) -
+                geometry[index - 1].yaw);
+            if (arc > kEpsilon && yaw_change > kEpsilon) {
+                speed[index] = std::min(
+                    speed[index], constraints.max_yaw_rate_rad_s * arc / yaw_change);
+            }
         }
         if (geometry[index].stop) {
             speed[index] = 0.0;
@@ -413,6 +454,13 @@ BaseTimedPath parameterize(
     }
     if (periodic) {
         result.accelerations.back() = result.accelerations.front();
+    } else {
+        // A finite stationary command is the planner's initial boundary; a
+        // final Stop is its terminal boundary. Keep those rest derivatives
+        // fixed during jerk projection so a successor/terminal hold receives
+        // the exact command it was promised at the boundary.
+        if (fixed_start_rest) result.accelerations.front().setZero();
+        if (fixed_end_rest) result.accelerations.back().setZero();
     }
 
     // Acceleration is a feed-forward term. Project it onto the configured jerk
@@ -424,9 +472,18 @@ BaseTimedPath parameterize(
         if (delta.norm() <= limit) {
             return;
         }
-        const vector_t correction = 0.5 * (1.0 - limit / delta.norm()) * delta;
-        result.accelerations[from] += correction;
-        result.accelerations[to] -= correction;
+        const bool from_fixed = !periodic &&
+            ((from == 0 && fixed_start_rest) || (from + 1 == count && fixed_end_rest));
+        const bool to_fixed = !periodic &&
+            ((to == 0 && fixed_start_rest) || (to + 1 == count && fixed_end_rest));
+        const vector_t excess = (1.0 - limit / delta.norm()) * delta;
+        if (from_fixed && to_fixed) return;  // Time scaling proves this edge.
+        if (from_fixed) result.accelerations[to] -= excess;
+        else if (to_fixed) result.accelerations[from] += excess;
+        else {
+            result.accelerations[from] += 0.5 * excess;
+            result.accelerations[to] -= 0.5 * excess;
+        }
     };
     for (int iteration = 0; iteration < 64; ++iteration) {
         for (std::size_t index = 0; index + 1 < unique_count; ++index) {
@@ -458,7 +515,13 @@ BaseTimedPath parameterize(
     double observed_velocity = 0.0;
     double observed_acceleration = 0.0;
     double observed_jerk = 0.0;
+    double observed_yaw_rate = 0.0;
+    double observed_up = 0.0;
+    double observed_down = 0.0;
     for (std::size_t index = 0; index < count; ++index) {
+        observed_up = std::max(observed_up, static_cast<double>(result.velocities[index].z()));
+        observed_down = std::max(observed_down, static_cast<double>(-result.velocities[index].z()));
+        observed_yaw_rate = std::max(observed_yaw_rate, std::abs(result.yaw_rates[index]));
         observed_velocity = std::max(observed_velocity, static_cast<double>(result.velocities[index].norm()));
         observed_acceleration = std::max(observed_acceleration, static_cast<double>(result.accelerations[index].norm()));
         if (index > 0) {
@@ -475,6 +538,12 @@ BaseTimedPath parameterize(
         observed_velocity / constraints.nominal_speed_m_s,
         std::sqrt(observed_acceleration / constraints.max_acceleration_m_s2),
         std::cbrt(observed_jerk / constraints.max_jerk_m_s3),
+        constraints.max_yaw_rate_rad_s > 0.0
+            ? observed_yaw_rate / constraints.max_yaw_rate_rad_s : 1.0,
+        constraints.max_up_velocity_m_s > 0.0
+            ? observed_up / constraints.max_up_velocity_m_s : 1.0,
+        constraints.max_down_velocity_m_s > 0.0
+            ? observed_down / constraints.max_down_velocity_m_s : 1.0,
     });
     return result;
 }
@@ -554,7 +623,26 @@ double WaypointPathPlan::loopDurationS() const {
 
 WaypointPathSample WaypointPathPlan::sample(double elapsed_s) const {
     if (!repeating || loop.empty() || elapsed_s <= prefix.duration_s()) {
-        return sampleSection(prefix, elapsed_s);
+        WaypointPathSample result = sampleSection(prefix, elapsed_s);
+        if (start_offset_duration_s_ > 0.0 && elapsed_s < start_offset_duration_s_) {
+            // Quintic smoothstep s(u) from 1 (full offset) to 0: zero
+            // velocity and acceleration of the blend at both ends.
+            const double duration = start_offset_duration_s_;
+            const double u = std::clamp(elapsed_s / duration, 0.0, 1.0);
+            const double weight = 1.0 - (10.0 * u * u * u - 15.0 * u * u * u * u + 6.0 * u * u * u * u * u);
+            const double rate = -(30.0 * u * u - 60.0 * u * u * u + 30.0 * u * u * u * u) / duration;
+            const double curvature = -(60.0 * u - 180.0 * u * u + 120.0 * u * u * u) / (duration * duration);
+            const Reference & base = result.reference;
+            result.reference = Reference(
+                base.position() + weight * start_offset_,
+                base.yaw() + weight * start_yaw_offset_,
+                base.velocity() + rate * start_offset_,
+                base.yaw_rate() + rate * start_yaw_offset_,
+                base.acceleration() + curvature * start_offset_,
+                base.yaw_acceleration() + curvature * start_yaw_offset_
+            );
+        }
+        return result;
     }
     const double loop_time = std::fmod(
         std::max(0.0, elapsed_s - prefix.duration_s()),
@@ -571,20 +659,158 @@ std::vector<Reference> WaypointPathPlan::previewReferences() const {
     return result;
 }
 
+bool SkipsStartStop(
+    const point_t & start,
+    const std::vector<WaypointPathWaypoint> & waypoints,
+    bool repeat,
+    double skip_distance_m
+) {
+    return !repeat && skip_distance_m > 0.0 && waypoints.size() >= 2 &&
+        waypoints.front().transition == WaypointTransition::Stop &&
+        start.allFinite() && waypoints.front().position.allFinite() &&
+        (start - waypoints.front().position).norm() <= skip_distance_m;
+}
+
+void WaypointPathPlan::BlendStartOffset(const vector_t & position_offset, double yaw_offset, double duration_s) {
+    if (!position_offset.allFinite() || !std::isfinite(yaw_offset) || !(duration_s > 0.0)) {
+        start_offset_.setZero();
+        start_yaw_offset_ = 0.0;
+        start_offset_duration_s_ = 0.0;
+        return;
+    }
+    start_offset_ = position_offset;
+    start_yaw_offset_ = yaw_offset;
+    start_offset_duration_s_ = duration_s;
+}
+
+void WaypointPathPrePlan::Offer(
+    const Reference & start,
+    std::vector<WaypointPathWaypoint> waypoints,
+    const WaypointPathConstraints & constraints,
+    std::shared_future<WaypointPathPlan> plan,
+    Clock::time_point now
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entry_ = Entry{start, std::move(waypoints), constraints, std::move(plan), now};
+}
+
+bool WaypointPathPrePlan::Pending() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entry_.has_value();
+}
+
+void WaypointPathPrePlan::Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entry_.reset();
+}
+
+namespace {
+
+bool sameWaypoints(const std::vector<WaypointPathWaypoint> & a, const std::vector<WaypointPathWaypoint> & b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t index = 0; index < a.size(); ++index) {
+        if (a[index].position != b[index].position || a[index].yaw != b[index].yaw ||
+            a[index].transition != b[index].transition || a[index].blend_radius_m != b[index].blend_radius_m ||
+            a[index].speed_limit_m_s != b[index].speed_limit_m_s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sameConstraints(const WaypointPathConstraints & a, const WaypointPathConstraints & b) {
+    return a.nominal_speed_m_s == b.nominal_speed_m_s && a.max_acceleration_m_s2 == b.max_acceleration_m_s2 &&
+        a.max_jerk_m_s3 == b.max_jerk_m_s3 && a.geometry_sample_spacing_m == b.geometry_sample_spacing_m &&
+        a.max_yaw_rate_rad_s == b.max_yaw_rate_rad_s && a.max_up_velocity_m_s == b.max_up_velocity_m_s &&
+        a.max_down_velocity_m_s == b.max_down_velocity_m_s &&
+        a.start_stop_skip_distance_m == b.start_stop_skip_distance_m;
+}
+
+std::string formatMeters(double value) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.2f m", value);
+    return text;
+}
+
+}  // namespace
+
+std::optional<WaypointPathPlan> WaypointPathPrePlan::Take(
+    const Reference & start,
+    const std::vector<WaypointPathWaypoint> & waypoints,
+    bool repeat,
+    const WaypointPathConstraints & constraints,
+    double tolerance_m,
+    Clock::time_point now,
+    std::string & note
+) {
+    std::optional<Entry> entry;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entry.swap(entry_);
+    }
+    note.clear();
+    if (!entry) return std::nullopt;
+    if (now - entry->offered_at > kMaxAge) {
+        note = "the pre-planned route expired; planned again";
+        return std::nullopt;
+    }
+    if (repeat || !sameWaypoints(entry->waypoints, waypoints) || !sameConstraints(entry->constraints, constraints)) {
+        note = "the route or the limits differ from the pre-planned route; planned again";
+        return std::nullopt;
+    }
+    const vector_t offset = start.position() - entry->start.position();
+    if (!offset.allFinite() || !(offset.norm() <= tolerance_m)) {
+        note = "the path starts " + formatMeters(offset.norm()) + " from the pre-planned start (more than " +
+            formatMeters(tolerance_m) + "); planned again";
+        return std::nullopt;
+    }
+    if (!start.velocity().allFinite() || start.velocity().norm() > kMaxStartSpeedMS) {
+        note = "the path does not start at rest; planned again";
+        return std::nullopt;
+    }
+    WaypointPathPlan plan;
+    try {
+        plan = entry->plan.get();
+    } catch (const std::exception & error) {
+        note = std::string("the pre-planning failed (") + error.what() + "); planned again";
+        return std::nullopt;
+    }
+    if (plan.prefix.empty()) {
+        note = "the pre-planned route is empty; planned again";
+        return std::nullopt;
+    }
+    const double yaw_offset = std::atan2(
+        std::sin(start.yaw() - entry->start.yaw()), std::cos(start.yaw() - entry->start.yaw()));
+    plan.BlendStartOffset(offset, std::isfinite(yaw_offset) ? yaw_offset : 0.0,
+        std::min(kStartOffsetBlendS, plan.prefixDurationS()));
+    note = "pre-planned during the take-off (start offset " + formatMeters(offset.norm()) + ")";
+    return plan;
+}
+
 WaypointPathPlan WaypointPathPlanner::plan(
     const Reference & start_reference,
-    const std::vector<WaypointPathWaypoint> & waypoints,
+    const std::vector<WaypointPathWaypoint> & requested_waypoints,
     bool repeat,
     uint32_t repeat_from_index,
     const WaypointPathConstraints & constraints
 ) const {
-    if (waypoints.empty()) {
+    if (requested_waypoints.empty()) {
         throw std::invalid_argument("Waypoint path requires at least one waypoint");
     }
+    // A Stop at a first waypoint the path already starts at is a zero-length
+    // rest: fly on from the start instead (indices stay the caller's).
+    const bool skip_start = SkipsStartStop(
+        start_reference.position(), requested_waypoints, repeat, constraints.start_stop_skip_distance_m);
+    const std::vector<WaypointPathWaypoint> waypoints = skip_start
+        ? std::vector<WaypointPathWaypoint>(requested_waypoints.begin() + 1, requested_waypoints.end())
+        : requested_waypoints;
     if (
         constraints.nominal_speed_m_s <= 0.0 ||
         constraints.max_acceleration_m_s2 <= 0.0 ||
         constraints.max_jerk_m_s3 <= 0.0 ||
+        !std::isfinite(constraints.max_yaw_rate_rad_s) ||
+        !std::isfinite(constraints.max_up_velocity_m_s) ||
+        !std::isfinite(constraints.max_down_velocity_m_s) ||
         constraints.geometry_sample_spacing_m <= 0.0
     ) {
         throw std::invalid_argument("Waypoint path constraints must be positive");
@@ -642,6 +868,11 @@ WaypointPathPlan WaypointPathPlanner::plan(
         constraints.nominal_speed_m_s,
         constraints.geometry_sample_spacing_m
     );
+    if (skip_start) {
+        for (auto & sample : prefix_geometry) {
+            ++sample.waypoint_index;
+        }
+    }
     if (repeat) {
         // prefix_route contains one synthetic copy of the loop-start waypoint
         // to generate a continuous seam. Feedback must still reference the
@@ -664,7 +895,17 @@ WaypointPathPlan WaypointPathPlanner::plan(
         prefix_geometry,
         constraints,
         std::max(0.0, static_cast<double>(start_reference.velocity().norm())),
-        repeat ? seam_speed : 0.0
+        repeat ? seam_speed : 0.0,
+        false,
+        start_reference.velocity().allFinite() &&
+            start_reference.acceleration().allFinite() &&
+            std::isfinite(start_reference.yaw_rate()) &&
+            std::isfinite(start_reference.yaw_acceleration()) &&
+            start_reference.velocity().norm() <= 1.0e-5 &&
+            start_reference.acceleration().norm() <= 1.0e-5 &&
+            std::abs(start_reference.yaw_rate()) <= 1.0e-5 &&
+            std::abs(start_reference.yaw_acceleration()) <= 1.0e-5,
+        !repeat  // Every nonrepeating path is already forced to end at zero speed.
     );
 
     const double time_scale = repeat
@@ -674,6 +915,7 @@ WaypointPathPlan WaypointPathPlanner::plan(
     WaypointPathPlan result;
     result.prefix = applyTimeScale(prefix_base, time_scale);
     result.repeating = repeat;
+    result.start_waypoint_skipped = skip_start;
     if (repeat) {
         result.loop = applyTimeScale(loop_base, time_scale);
     }

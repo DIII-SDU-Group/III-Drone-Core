@@ -21,7 +21,7 @@ follow_waypoint_path_maneuver_params_t::follow_waypoint_path_maneuver_params_t(s
 
 fly_to_position_maneuver_params_t::fly_to_position_maneuver_params_t() {
     frame_id = "";
-    target_position = point_t();
+    target_position = point_t::Zero();
     target_yaw = 0.0;
     blend_to_next = false;
     ignore_altitude = false;
@@ -132,6 +132,8 @@ cable_takeoff_maneuver_params_t::cable_takeoff_maneuver_params_t(std::shared_ptr
     cable_takeoff_maneuver_params_t * params_ptr = static_cast<cable_takeoff_maneuver_params_t *>(params.get());
     target_cable_id = params_ptr->target_cable_id;
     target_cable_distance = params_ptr->target_cable_distance;
+    return_route_frame_id = params_ptr->return_route_frame_id;
+    return_route_waypoints = params_ptr->return_route_waypoints;
 }
 
 transform_matrix_t cable_takeoff_maneuver_params_t::get_target_transform() const {
@@ -195,6 +197,9 @@ hover_on_cable_maneuver_params_t::hover_on_cable_maneuver_params_t() {
     target_cable_id = -1;
     target_z_velocity = 0.0;
     target_yaw_rate = 0.0;
+    duration_s = 0.0;
+    sustain_action = false;
+    push_upwards_acceleration = 0.0;
 }
 
 hover_on_cable_maneuver_params_t::hover_on_cable_maneuver_params_t(
@@ -202,13 +207,15 @@ hover_on_cable_maneuver_params_t::hover_on_cable_maneuver_params_t(
     double target_z_velocity,
     double target_yaw_rate,
     double duration_s,
-    bool sustain_action
+    bool sustain_action,
+    double push_upwards_acceleration
 ) {
     this->target_cable_id = target_cable_id;
     this->target_z_velocity = target_z_velocity;
     this->target_yaw_rate = target_yaw_rate;
     this->duration_s = duration_s;
     this->sustain_action = sustain_action;
+    this->push_upwards_acceleration = push_upwards_acceleration;
 }
 
 hover_on_cable_maneuver_params_t::hover_on_cable_maneuver_params_t(std::shared_ptr<void> params) {
@@ -218,4 +225,5 @@ hover_on_cable_maneuver_params_t::hover_on_cable_maneuver_params_t(std::shared_p
     target_yaw_rate = params_ptr->target_yaw_rate;
     duration_s = params_ptr->duration_s;
     sustain_action = params_ptr->sustain_action;
+    push_upwards_acceleration = params_ptr->push_upwards_acceleration;
 }

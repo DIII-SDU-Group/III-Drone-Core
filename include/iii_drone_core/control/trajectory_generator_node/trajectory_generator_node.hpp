@@ -7,6 +7,7 @@
 /*****************************************************************************/
 // Std:
 
+#include <mutex>
 #include <thread>
 
 /*****************************************************************************/
@@ -39,7 +40,7 @@
 /*****************************************************************************/
 // III-Drone-Core:
 
-#include <iii_drone_core/control/trajectory_generator.hpp>
+#include <iii_drone_core/control/trajectory_mode.hpp>
 #include <iii_drone_core/control/trajectory_interpolator.hpp>
 #include <iii_drone_core/control/cable_aware_trajectory_planner.hpp>
 
@@ -150,11 +151,6 @@ namespace trajectory_generator_node {
 		 */
 		iii_drone::configuration::Configurator<rclcpp_lifecycle::LifecycleNode>::SharedPtr configurator_;
 
-        /**
-         * @brief The trajectory generator object
-         */
-        TrajectoryGenerator::SharedPtr trajectory_generator_;
-
         TrajectoryInterpolator::SharedPtr trajectory_interpolator_;
 
         CableAwareTrajectoryPlanner::SharedPtr cable_aware_trajectory_planner_;
@@ -189,12 +185,25 @@ namespace trajectory_generator_node {
 
         void publishTrajectoryPath(const iii_drone::adapters::ReferenceTrajectoryAdapter & reference_trajectory_adapter);
         void publishTargetPose(const iii_drone::adapters::ReferenceAdapter & reference_adapter);
-        iii_drone::adapters::PowerlineAdapter getStoredPowerlineOverview();
+        iii_drone::adapters::PowerlineAdapter getStoredPowerlineOverview(
+            const rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr & client);
+
+        // Guards the planners and the overview client against a deactivation
+        // that runs while a request (reentrant group) reads them: requests
+        // copy them under it, on_deactivate takes them out under it.
+        std::mutex active_members_mutex_;
 
         rclcpp_lifecycle::LifecyclePublisher<iii_drone_interfaces::msg::TrajectoryComputeTime>::SharedPtr trajectory_compute_time_publisher_;
 
         rclcpp::CallbackGroup::SharedPtr powerline_overview_client_cb_group_;
         rclcpp::Client<iii_drone_interfaces::srv::GetPowerlineOverview>::SharedPtr get_powerline_overview_client_;
+
+        // The service runs in a reentrant group: a cable-aware plan (up to
+        // its planning time limit) never holds up an interpolation request
+        // of another maneuver. Each planner serves one request at a time.
+        rclcpp::CallbackGroup::SharedPtr compute_reference_trajectory_cb_group_;
+        std::mutex cable_aware_planner_mutex_;
+        std::mutex trajectory_interpolator_mutex_;
 
     };
 

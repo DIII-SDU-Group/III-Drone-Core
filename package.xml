@@ -7,7 +7,7 @@
     The III-Drone core system. This package contains the main nodes for the III-Drone system. Includes namespaces perception, control, payload, and utilities.
   </description>
   <maintainer email="ffn@sdu.dk">ffn</maintainer>
-  <license>Proprietary</license>
+  <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>
@@ -20,6 +20,8 @@
 
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>std_srvs</depend>
   <depend>std_msgs</depend>
   <depend>nav_msgs</depend>
 
@@ -30,19 +32,31 @@
   <depend>pcl_ros</depend>
   <depend>cv_bridge</depend>
   <depend>image_transport</depend>
+  <exec_depend>compressed_image_transport</exec_depend>
 
   <depend>iii_drone_interfaces</depend>
+  <depend>magnetic_charger_gripper_interfaces</depend>
   <depend>iii_drone_configuration</depend>
 
   <depend>px4_msgs</depend>
 
+  <!-- flight_recorder (Supervision's per-flight bag) -->
+  <depend>rosbag2_transport</depend>
+  <depend>rosbag2_cpp</depend>
+  <depend>ament_index_cpp</depend>
+  <depend>rcutils</depend>
+
   <exec_depend>rclpy</exec_depend>
+  <!-- The charger/gripper driver loads III's bench interlock (iii_drone_core.payload). -->
+  <exec_depend>magnetic_charger_gripper</exec_depend>
   <exec_depend>iwr6843aop_pub</exec_depend>
   <exec_depend>usb_cam</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_ros</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

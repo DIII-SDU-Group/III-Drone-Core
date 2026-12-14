@@ -22,13 +22,13 @@ GripperStatusAdapter::GripperStatusAdapter(const GripperStatusAdapter & other) {
 
 }
 
-GripperStatusAdapter::GripperStatusAdapter(const iii_drone_interfaces::msg::GripperStatus & msg) {
+GripperStatusAdapter::GripperStatusAdapter(const magnetic_charger_gripper_interfaces::msg::GripperStatus & msg) {
     
     UpdateFromMsg(msg);
 
 }
 
-void GripperStatusAdapter::UpdateFromMsg(const iii_drone_interfaces::msg::GripperStatus & msg) {
+void GripperStatusAdapter::UpdateFromMsg(const magnetic_charger_gripper_interfaces::msg::GripperStatus & msg) {
     
     open_ = msg.gripper_status == msg.GRIPPER_STATUS_OPEN;
 

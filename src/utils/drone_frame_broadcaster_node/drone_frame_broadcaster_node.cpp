@@ -3,6 +3,7 @@
 /*****************************************************************************/
 
 #include "iii_drone_core/utils/drone_frame_broadcaster_node/drone_frame_broadcaster_node.hpp"
+#include <iii_drone_core/utils/multi_threaded_executor.hpp>
 
 using namespace iii_drone::utils::drone_frame_broadcaster_node;
 using namespace iii_drone::math;
@@ -73,8 +74,17 @@ void DroneFrameBroadcasterNode::odometryCallback(const std::shared_ptr<px4_msgs:
 
     RCLCPP_DEBUG(this->get_logger(), "DroneFrameBroadcasterNode::odometryCallback(): Received odometry message");
 
+    // Every second PX4 odometry sample, 50 Hz of 100 Hz (user decision
+    // 2026-10-05; SITL samples are 8 or 16 ms apart, ~90 Hz): every TF
+    // listener receives each frame. The control state comes from odometry;
+    // latest-pose lookups (cable landing's gripper position, object tracking)
+    // see the pose at most 20 ms old instead of 10 ms (SITL: 24 ms), a few mm
+    // at approach speeds; time-stamped lookups interpolate.
+    if (!tf_decimator_.pass(msg->timestamp_sample != 0 ? msg->timestamp_sample : msg->timestamp)) {
+        return;
+    }
+
     iii_drone::adapters::px4::VehicleOdometryAdapter adapter(*msg);
-    compensateOdometryReset(adapter);
 
     geometry_msgs::msg::TransformStamped t = adapter.ToTransformStamped(
         configurator_->GetParameter("/tf/drone_frame_id").as_string(),
@@ -82,51 +92,22 @@ void DroneFrameBroadcasterNode::odometryCallback(const std::shared_ptr<px4_msgs:
     );
 
     // PX4 timestamps are boot-relative; TF needs ROS time so buffers reset correctly on sim/PX4 restarts.
-    t.header.stamp = this->get_clock()->now();
+    const rclcpp::Time now = this->get_clock()->now();
+    if (now.nanoseconds() == 0) {
+        // Under use_sim_time the clock reads 0 until the first /clock message.
+        // A transform stamped 0 is older than every one a running listener
+        // holds: each rejects it with TF_OLD_DATA (W7 2026-12-10: 47 and 175
+        // such warnings in the mission executor at a start). PX4 odometry can
+        // arrive first; the next sample after /clock is published.
+        return;
+    }
+    t.header.stamp = now;
 
     // Send the transformation
     tf_broadcaster_->sendTransform(t);
 
     // RCLCPP debug published transform
     RCLCPP_DEBUG(this->get_logger(), "Published transform: %s -> %s", t.header.frame_id.c_str(), t.child_frame_id.c_str());
-
-}
-
-void DroneFrameBroadcasterNode::compensateOdometryReset(
-    iii_drone::adapters::px4::VehicleOdometryAdapter & adapter
-) {
-
-    const point_t raw_position = adapter.position();
-    const uint8_t reset_counter = adapter.reset_counter();
-
-    if (!has_last_odometry_for_reset_compensation_) {
-        last_raw_odometry_position_ = raw_position;
-        last_odometry_reset_counter_ = reset_counter;
-        has_last_odometry_for_reset_compensation_ = true;
-        adapter.ApplyPositionOffset(odometry_position_reset_offset_);
-        return;
-    }
-
-    if (reset_counter != last_odometry_reset_counter_) {
-        const point_t previous_continuous_position =
-            last_raw_odometry_position_ + odometry_position_reset_offset_;
-        odometry_position_reset_offset_ =
-            previous_continuous_position - raw_position;
-
-        RCLCPP_WARN(
-            this->get_logger(),
-            "DroneFrameBroadcasterNode::compensateOdometryReset(): PX4 odometry reset counter changed %u -> %u; applying ROS-world continuity offset [%.3f, %.3f, %.3f]",
-            static_cast<unsigned>(last_odometry_reset_counter_),
-            static_cast<unsigned>(reset_counter),
-            odometry_position_reset_offset_(0),
-            odometry_position_reset_offset_(1),
-            odometry_position_reset_offset_(2)
-        );
-    }
-
-    last_raw_odometry_position_ = raw_position;
-    last_odometry_reset_counter_ = reset_counter;
-    adapter.ApplyPositionOffset(odometry_position_reset_offset_);
 
 }
 
@@ -143,7 +124,7 @@ int main(int argc, char * argv[]) {
 
     rclcpp::init(argc, argv);
 
-    auto multi_threaded_executor = std::make_shared<rclcpp::executors::MultiThreadedExecutor>();
+    auto multi_threaded_executor = std::make_shared<iii_drone::utils::MultiThreadedExecutor>();
     auto node = std::make_shared<DroneFrameBroadcasterNode>();
     RCLCPP_DEBUG(node->get_logger(), "DroneFrameBroadcasterNode::main(): Node created");
     multi_threaded_executor->add_node(node);

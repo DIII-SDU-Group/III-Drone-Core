@@ -4,6 +4,9 @@
 
 #include "iii_drone_core/perception/hough_transformer.hpp"
 
+#include <cmath>
+#include <limits>
+
 using namespace iii_drone::perception;
 
 /*****************************************************************************/
@@ -50,27 +53,23 @@ const std::vector<cv::Vec2f> HoughTransformer::GetHoughLines(const cv::Mat img) 
 
 }
 
-float HoughTransformer::ComputeAngle(
-    const std::vector<cv::Vec2f> lines,
+bool HoughTransformer::ComputeAngle(
+    const std::vector<cv::Vec2f> & lines,
     int rows,
-    int cols
+    int cols,
+    float & angle
 ) const {
 
-    if (lines.size() == 0) {
-        throw std::runtime_error("HoughTransformer::GetHoughLineAngle(): No lines in vector.");
+    // No usable line: nothing is selected and nothing must be published.
+    // The former code indexed lines[-1] here when every line was
+    // image-vertical (12-08 15-30-16Z, 76 % of the outputs).
+    const std::optional<std::size_t> idx = BestLineIndex(lines, rows, cols);
+    if (!idx) {
+        return false;
     }
 
-	float theta = 0.0;
-
-    int idx = getBestLineIndex(
-        lines, 
-        rows,
-        cols
-    );
-
-    theta = lines[idx][1];
-
-    return theta;
+    angle = lines[*idx][1];
+    return true;
 
 }
 
@@ -79,47 +78,55 @@ bool HoughTransformer::ComputeAngle(
 	float & angle
 ) const {
 
-	const std::vector<cv::Vec2f> lines = GetHoughLines(img);
-
-	if (lines.size() == 0) {
+	if (img.empty()) {
 		return false;
 	}
 
-	angle = ComputeAngle(
+	const std::vector<cv::Vec2f> lines = GetHoughLines(img);
+
+	return ComputeAngle(
 		lines,
 		img.rows,
-		img.cols
+		img.cols,
+		angle
 	);
-
-	return true;
 
 }
 
-int HoughTransformer::getBestLineIndex(
-    const std::vector<cv::Vec2f> lines,
+std::optional<std::size_t> HoughTransformer::BestLineIndex(
+    const std::vector<cv::Vec2f> & lines,
     int rows,
     int cols
-) const {
+) {
 
-	int best_idx = -1;
-	float best_dist = 100000.;
+	std::optional<std::size_t> best_idx;
+	double best_dist = std::numeric_limits<double>::infinity();
 
-	float x0 = cols/2;
-	float y0 = rows/2;
+	const double x0 = 0.5 * static_cast<double>(cols);
+	const double y0 = 0.5 * static_cast<double>(rows);
 
-    for( size_t i = 0; i < lines.size(); i++ ) {
-		
-		float a = -cos(lines[i][1])/sin(lines[i][1]);
-		float b = lines[i][0]/sin(lines[i][1]);
+	for (std::size_t i = 0; i < lines.size(); i++) {
 
-		float dist = abs(a*x0 - y0 + b) / sqrt(a*a+1);
+		const double rho = lines[i][0];
+		const double theta = lines[i][1];
 
-		if (dist < best_dist) {
+		if (!std::isfinite(rho) || !std::isfinite(theta)) {
+			continue;
+		}
+
+		// Normal form: the line is x cos(theta) + y sin(theta) = rho.
+		const double dist = std::fabs(x0 * std::cos(theta) + y0 * std::sin(theta) - rho);
+
+		if (!std::isfinite(dist)) {
+			continue;
+		}
+
+		if (!best_idx || dist < best_dist) {
 			best_idx = i;
 			best_dist = dist;
 		}
 	}
 
-    return best_idx;
+	return best_idx;
 
 }

@@ -83,11 +83,36 @@ namespace perception {
         const geometry_msgs::msg::QuaternionStamped ToQuaternionStampedMsg(const std::string & drone_frame_id) const;
 
         /**
+         * @brief What Update() did with one camera measurement.
+         */
+        enum class UpdateResult {
+            /** The measurement initialized the estimate. */
+            initialized,
+            /** The measurement updated the estimate. */
+            accepted,
+            /** No drone attitude yet, or no cable in view: not used. */
+            skipped,
+            /** The measurement or the drone attitude is not finite. */
+            rejected_non_finite,
+        };
+
+        /**
          * @brief Runs the Kalman Filter update step from an observed yaw angle.
+         *
+         * Every finite camera measurement is fused: the direction is not
+         * compared with a stored overview (user decision 2026-12-11).
          * 
          * @param pl_yaw The observed powerline yaw.
+         *
+         * @return What was done with the measurement.
          */
-        void Update(float pl_yaw);
+        UpdateResult Update(float pl_yaw);
+
+        /**
+         * @brief Whether the fused estimate is finite. Without an estimate:
+         * true.
+         */
+        bool FusedDirectionFinite() const;
 
         /**
          * @brief Runs the Kalman Filter predict step from a drone quaternion.
@@ -100,6 +125,15 @@ namespace perception {
          * @brief Clears retained direction and Kalman-filter state.
          */
         void Reset();
+
+        /**
+         * @brief Whether at least one camera observation has initialized the
+         * powerline direction estimate.
+         *
+         * An identity quaternion is a valid direction, so callers must not use
+         * its numeric value as an initialization sentinel.
+         */
+        bool HasEstimate() const;
 
         /**
          * @brief Updates the PowerlineAdapter object.
@@ -203,6 +237,13 @@ namespace perception {
          * @brief Kalman filter estimates
         */
         kf_est_t pl_angle_est_[3];
+
+        /**
+         * @brief The world yaw of the previous accepted measurement, which
+         * keeps the line direction continuous between measurements (was a
+         * function-static shared by every instance and never reset).
+        */
+        float world_pl_yaw_ = 0.0F;
 
         /**
          * @brief Resets the Kalman filter estimates

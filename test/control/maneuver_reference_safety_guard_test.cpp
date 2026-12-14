@@ -1,5 +1,8 @@
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -182,4 +185,189 @@ TEST(ManeuverReferenceSafetyGuard, RejectsInfiniteOrUncontrolledAxes) {
         ).decision,
         ManeuverReferenceSafetyDecision::BEGIN_STOP
     );
+}
+
+// HoverOnCable's pre-release push commands the vertical axis as an
+// acceleration (vertical velocity NaN). Its jerk-bounded ramp, sampled at the
+// reference period with the mission's continuity limits, stays accepted.
+TEST(ManeuverReferenceSafetyGuard, AcceptsTheCablePushRampWithVerticalAccelerationOnly) {
+    ManeuverReferenceSafetyConfig config;
+    config.loss_timeout = std::chrono::milliseconds(500);
+    config.max_jerk_m_s3 = 1.0;
+    config.acceleration_tolerance_m_s2 = 0.75;
+    config.velocity_tolerance_m_s = 0.5;
+    config.position_tolerance_m = 0.25;
+    ManeuverReferenceSafetyGuard guard(config);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+    double acceleration = 0.2;
+    for (int i = 0; i <= 200; ++i) {
+        if (i > 20) acceleration = std::min(3.0, acceleration + 1.0 * 0.02);
+        const Reference push(
+            point_t::Constant(nan), nan, vector_t(0.0, 0.0, nan), 0.0,
+            vector_t(nan, nan, acceleration), nan);
+        ASSERT_EQ(
+            guard.observeReference(push, start + std::chrono::milliseconds(20 * i)).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT) << "sample " << i;
+    }
+    EXPECT_DOUBLE_EQ(acceleration, 3.0);
+}
+
+TEST(ManeuverReferenceSafetyGuard, HandoverChecksTheVelocityStepNotTheAbsoluteSpeed) {
+    // Real flies 2.1 m/s against a 0.5 m/s continuity tolerance: a handover
+    // that continues the predecessor's velocity is accepted at any speed; a
+    // velocity step at the handover latches the bounded stop.
+    ManeuverReferenceSafetyConfig config;
+    config.loss_timeout = std::chrono::milliseconds(1500);
+    config.velocity_tolerance_m_s = 0.5;
+    config.max_jerk_m_s3 = 1.5;
+    const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+    const vector_t cruise(2.1, 0.0, 0.0);
+    const vector_t accelerating(0.3, 0.0, 0.0);
+
+    {
+        ManeuverReferenceSafetyGuard guard(config);
+        ASSERT_EQ(guard.observeReference(
+            makeReference(point_t::Zero(), cruise, accelerating), start).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        // Continuous: the successor starts from the predecessor's reference
+        // propagated by 0.2 s.
+        const auto successor = makeReference(
+            point_t(0.426, 0.0, 0.0), cruise + 0.2 * accelerating, accelerating);
+        EXPECT_EQ(guard.observeHandoverBaseline(
+            successor, start + std::chrono::milliseconds(200)).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        // The successor is the new baseline for its own stream.
+        EXPECT_EQ(guard.observeReference(makeReference(
+            point_t(0.86, 0.0, 0.0), cruise + 0.4 * accelerating, accelerating),
+            start + std::chrono::milliseconds(400)).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+    }
+    {
+        ManeuverReferenceSafetyGuard guard(config);
+        ASSERT_EQ(guard.observeReference(
+            makeReference(point_t::Zero(), cruise), start).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        // A successor planned from rest while the predecessor flies 2.1 m/s.
+        const auto evaluation = guard.observeHandoverBaseline(
+            makeReference(point_t(0.42, 0.0, 0.0)), start + std::chrono::milliseconds(200));
+        EXPECT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
+        EXPECT_NEAR(evaluation.velocity_error_m_s, 2.1, 1.0e-5);
+        EXPECT_TRUE(guard.faultLatched());
+    }
+    {
+        // A pose-only initialization hold between the two keeps the
+        // predecessor's planned velocity as the handover reference.
+        ManeuverReferenceSafetyGuard guard(config);
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        ASSERT_EQ(guard.observeReference(
+            makeReference(point_t::Zero(), cruise), start).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        ASSERT_EQ(guard.observeReference(Reference(
+            point_t(0.21, 0.0, 0.0), 0.0, vector_t::Constant(nan), nan,
+            vector_t::Constant(nan), nan), start + std::chrono::milliseconds(100)).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        EXPECT_EQ(guard.observeHandoverBaseline(
+            makeReference(point_t(0.42, 0.0, 0.0)), start + std::chrono::milliseconds(200)).decision,
+            ManeuverReferenceSafetyDecision::BEGIN_STOP);
+    }
+}
+
+TEST(ManeuverReferenceSafetyGuard, HandoverWithoutAPlannedPredecessorIsABaseline) {
+    ManeuverReferenceSafetyConfig config;
+    config.loss_timeout = std::chrono::milliseconds(500);
+    const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+    {
+        // First maneuver, or after a hover/reset: nothing to continue.
+        ManeuverReferenceSafetyGuard guard(config);
+        EXPECT_EQ(guard.observeHandoverBaseline(
+            makeReference(point_t(5.0, 0.0, 0.0), vector_t(1.0, 0.0, 0.0)), start).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+    }
+    {
+        // HoverOnCable's velocity-only push shape is not planned flight.
+        ManeuverReferenceSafetyGuard guard(config);
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        ASSERT_EQ(guard.observeReference(Reference(
+            point_t::Constant(nan), nan, vector_t(0.0, 0.0, 2.0), 0.0,
+            vector_t::Constant(nan), nan), start).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        EXPECT_EQ(guard.observeHandoverBaseline(
+            makeReference(point_t(1.0, 2.0, 3.0), vector_t(0.0, 0.0, -0.4)),
+            start + std::chrono::milliseconds(100)).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+    }
+    {
+        // A predecessor older than the delivery deadline no longer binds.
+        ManeuverReferenceSafetyGuard guard(config);
+        ASSERT_EQ(guard.observeReference(
+            makeReference(point_t::Zero(), vector_t(2.0, 0.0, 0.0)), start).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+        EXPECT_EQ(guard.observeHandoverBaseline(
+            makeReference(point_t::Zero()), start + std::chrono::milliseconds(600)).decision,
+            ManeuverReferenceSafetyDecision::ACCEPT);
+    }
+}
+
+// int-fix3g: the delivery deadline and the continuity extrapolation run in
+// the stream's time (the consumer's ROS clock). At 0.3x SIM speed, 1 s of wall
+// time is 0.3 s of stream time.
+TEST(ManeuverReferenceSafetyGuard, DeliveryAndContinuityUseTheStreamTimeSource) {
+    ManeuverReferenceSafetyConfig config;
+    config.loss_timeout = std::chrono::milliseconds(500);
+    auto stream_time = ManeuverReferenceSafetyGuard::Clock::time_point{} + std::chrono::seconds(100);
+    ManeuverReferenceSafetyGuard guard(
+        ManeuverReferenceSafetyGuard::ConfigSource([config] { return config; }),
+        ManeuverReferenceSafetyGuard::TimeSource([&stream_time] { return stream_time; }));
+    EXPECT_EQ(
+        guard.observeReference(makeReference(point_t::Zero(), vector_t(1.0, 0.0, 0.0))).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+
+    // Past the deadline in wall time; the slowed stream advanced 0.3 s and its
+    // next sample is 0.3 m further, as its 1 m/s plan says.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    stream_time += std::chrono::milliseconds(300);
+    EXPECT_EQ(guard.observeMiss().decision, ManeuverReferenceSafetyDecision::HOLD_LAST);
+    EXPECT_EQ(
+        guard.observeReference(makeReference(point_t(0.3, 0.0, 0.0), vector_t(1.0, 0.0, 0.0))).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+
+    // A real gap in stream time still expires the deadline.
+    stream_time += std::chrono::milliseconds(600);
+    EXPECT_EQ(guard.observeMiss().decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
+}
+
+// The flight record must show a consumer that compared non-adjacent
+// references (W7 6.4, 2026-12-11: the executor's continuity line said "after
+// 0.200 s"; that the producer had stamped the two references 0.248 s apart
+// took a bag reconstruction). The evaluation carries the producer's gap.
+TEST(ManeuverReferenceSafetyGuard, ARejectionNamesTheProducersGapBetweenTheTwoReferences) {
+    ManeuverReferenceSafetyConfig config;
+    ManeuverReferenceSafetyGuard guard(config);
+    const auto start = ManeuverReferenceSafetyGuard::Clock::time_point{};
+    const rclcpp::Time produced(1797031953, 100000000, RCL_ROS_TIME);
+    // The cable push: vertical acceleration only (CableLanding's push reference).
+    const auto push = [](double acceleration, const rclcpp::Time & stamp) {
+        return Reference({NAN, NAN, NAN}, NAN, {0.0, 0.0, NAN}, 0.0, {NAN, NAN, static_cast<float>(acceleration)}, NAN, stamp);
+    };
+    const auto pushing = push(2.947, produced);
+    const auto later = push(1.955, produced + rclcpp::Duration::from_seconds(0.248));
+
+    ASSERT_EQ(guard.observeReference(pushing, start).decision, ManeuverReferenceSafetyDecision::ACCEPT);
+    const auto evaluation = guard.observeReference(later, start + std::chrono::milliseconds(200));
+    ASSERT_EQ(evaluation.decision, ManeuverReferenceSafetyDecision::BEGIN_STOP);
+    EXPECT_NEAR(evaluation.reference_age_s, 0.200, 1e-9);
+    EXPECT_NEAR(evaluation.producer_gap_s, 0.248, 1e-9);
+    EXPECT_NEAR(evaluation.acceleration_error_m_s2, 0.992, 1e-6);
+
+    // References without a stamp leave the gap unknown.
+    ManeuverReferenceSafetyGuard unstamped(config);
+    const rclcpp::Time zero(0, 0, RCL_ROS_TIME);
+    ASSERT_EQ(unstamped.observeReference(
+        Reference(point_t::Zero(), 0.0, vector_t::Zero(), 0.0, vector_t::Zero(), 0.0, zero), start).decision,
+        ManeuverReferenceSafetyDecision::ACCEPT);
+    const auto unknown = unstamped.observeReference(
+        Reference(point_t::Zero(), 0.0, vector_t::Zero(), 0.0, vector_t::Zero(), 0.0, zero),
+        start + std::chrono::milliseconds(200));
+    EXPECT_TRUE(std::isnan(unknown.producer_gap_s));
 }

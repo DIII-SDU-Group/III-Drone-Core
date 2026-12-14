@@ -4,7 +4,21 @@
 
 #include "iii_drone_core/perception/powerline_direction.hpp"
 
+#include <cmath>
+
 using namespace iii_drone::perception;
+
+namespace {
+
+double wrapPi(double angle) {
+    return std::atan2(std::sin(angle), std::cos(angle));
+}
+
+bool quaternionFinite(const iii_drone::types::quaternion_t & quat) {
+    return quat.allFinite() && quat.norm() > 1e-6F;
+}
+
+}  // namespace
 
 /*****************************************************************************/
 // Implementation
@@ -27,8 +41,15 @@ void PowerlineDirection::Reset() {
 
     drone_quat_history_.clear();
     pl_quat_history_.clear();
+    world_pl_yaw_ = 0.0F;
     resetKalmanFilter();
     stamp_.Update();
+
+}
+
+bool PowerlineDirection::HasEstimate() const {
+
+    return !pl_quat_history_.empty();
 
 }
 
@@ -81,22 +102,31 @@ const geometry_msgs::msg::QuaternionStamped PowerlineDirection::ToQuaternionStam
 
 }
 
-void PowerlineDirection::Update(float pl_yaw) {
+PowerlineDirection::UpdateResult PowerlineDirection::Update(float pl_yaw) {
 
     using namespace iii_drone::types;
     using namespace iii_drone::math;
 
     if (drone_quat_history_.empty()) {
 
-        return;
+        return UpdateResult::skipped;
 
     }
 
     quaternion_t drone_quat = drone_quat_history_[0];
 
+    if (!std::isfinite(pl_yaw) || !quaternionFinite(drone_quat)) {
+
+        return UpdateResult::rejected_non_finite;
+
+    }
+
     if (pl_quat_history_.empty()) {
 
         euler_angles_t pl_eul = computePowerlineEulerAngles(pl_yaw, drone_quat);
+        if (!pl_eul.allFinite()) {
+            return UpdateResult::rejected_non_finite;
+        }
         quaternion_t pl_quat = eulToQuat(pl_eul);
 
         pl_quat_history_ = pl_quat;
@@ -105,54 +135,57 @@ void PowerlineDirection::Update(float pl_yaw) {
 
         stamp_.Update();
 
-        return;
+        return UpdateResult::initialized;
 
     }
 
     if (!anyCableInFOV()) {
 
-        return;
+        return UpdateResult::skipped;
 
     }
 
 
     euler_angles_t D_eul_P = computePowerlineEulerAngles(pl_yaw, drone_quat);
+    if (!D_eul_P.allFinite()) {
+        return UpdateResult::rejected_non_finite;
+    }
+
+    const double kf_r = configuration_->GetParameter("/perception/pl_dir_computer/kf_r").as_double();
 
     for (int i = 0; i < 3; i++) {
 
-        float angle = false ? mapAngle2(pl_angle_est_[i].state_est, D_eul_P(i)) : D_eul_P(i);
+        // The innovation is wrapped: a state of +3.13 rad and a measurement
+        // of -3.13 rad are 0.03 rad apart, not 6.26.
+        float y_bar = static_cast<float>(wrapPi(D_eul_P(i) - pl_angle_est_[i].state_est));
+        float s = pl_angle_est_[i].var_est + kf_r;
 
-        // if (!received_angle_) {
+        float k = pl_angle_est_[i].var_est / s;
 
-        //     pl_angle_est_[i].state_est = backmapAngle(angle);
+        pl_angle_est_[i].state_est += k*y_bar;
+        pl_angle_est_[i].var_est *= 1-k;
 
-        //     if (i==2) {
-
-        //         received_angle_ = true;
-
-        //     }
-
-        // } else {
-
-            float y_bar = angle - pl_angle_est_[i].state_est;
-            float s = pl_angle_est_[i].var_est + configuration_->GetParameter("/perception/pl_dir_computer/kf_r").as_double();
-
-            float k = pl_angle_est_[i].var_est / s;
-
-            pl_angle_est_[i].state_est += k*y_bar;
-            pl_angle_est_[i].var_est *= 1-k;
-
-            pl_angle_est_[i].state_est = backmapAngle(pl_angle_est_[i].state_est);
-
-        // }
+        pl_angle_est_[i].state_est = backmapAngle(pl_angle_est_[i].state_est);
 
         D_eul_P(i) = pl_angle_est_[i].state_est;
 
-        pl_quat_history_ = eulToQuat(D_eul_P);
-
     }
 
+    pl_quat_history_ = eulToQuat(D_eul_P);
+
     stamp_.Update();
+
+    return UpdateResult::accepted;
+
+}
+
+bool PowerlineDirection::FusedDirectionFinite() const {
+
+    if (pl_quat_history_.empty()) {
+        return true;
+    }
+
+    return quaternionFinite(pl_quat_history_[0]);
 
 }
 
@@ -160,6 +193,12 @@ void PowerlineDirection::Predict(const iii_drone::types::quaternion_t & drone_qu
 
     using namespace iii_drone::types;
     using namespace iii_drone::math;
+
+    if (!quaternionFinite(drone_quat)) {
+
+        return;
+
+    }
 
     drone_quat_history_ = drone_quat;
 
@@ -254,8 +293,6 @@ const iii_drone::types::euler_angles_t PowerlineDirection::computePowerlineEuler
     using namespace iii_drone::types;
     using namespace iii_drone::math;
 
-    static float W_pl_yaw_ = 0;
-
     quaternion_t W_Q_D = drone_quat;
 
     rotation_matrix_t W_R_D = quatToMat(W_Q_D);
@@ -272,8 +309,8 @@ const iii_drone::types::euler_angles_t PowerlineDirection::computePowerlineEuler
     );
 
     float pl_angle = atan2(W_v[1], W_v[0]);
-    pl_angle = mapAngle(W_pl_yaw_, pl_angle);
-    W_pl_yaw_ = pl_angle;
+    pl_angle = mapAngle(world_pl_yaw_, pl_angle);
+    world_pl_yaw_ = pl_angle;
 
     euler_angles_t W_pl_eul(0,0,pl_angle);
     W_v = eulToMat(W_pl_eul) * unit_x;
@@ -331,11 +368,11 @@ float PowerlineDirection::mapAngle(
     }
 
     float best_angle = angle_candidates[0];
-    float best_angle_diff = abs(angle_candidates[0]-curr_angle);
+    float best_angle_diff = std::fabs(angle_candidates[0]-curr_angle);
 
     for (int i = 0; i < 5; i++) {
 
-        float diff = abs(angle_candidates[i]-curr_angle);
+        float diff = std::fabs(angle_candidates[i]-curr_angle);
         if (diff < best_angle_diff) {
             best_angle_diff = diff;
             best_angle = angle_candidates[i];
@@ -358,11 +395,11 @@ float PowerlineDirection::mapAngle2(
     angle_candidates[2] = new_angle - M_PI;
 
     float best_angle = angle_candidates[0];
-    float best_angle_diff = abs(angle_candidates[0]-curr_angle);
+    float best_angle_diff = std::fabs(angle_candidates[0]-curr_angle);
 
     for (int i = 0; i < 3; i++) {
 
-        float diff = abs(angle_candidates[i]-curr_angle);
+        float diff = std::fabs(angle_candidates[i]-curr_angle);
         if (diff < best_angle_diff) {
             best_angle_diff = diff;
             best_angle = angle_candidates[i];

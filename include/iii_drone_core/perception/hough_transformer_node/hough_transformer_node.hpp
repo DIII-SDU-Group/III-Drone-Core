@@ -14,6 +14,7 @@
 #include <rclcpp_lifecycle/lifecycle_publisher.hpp>
 
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 
 #include <std_msgs/msg/float32.hpp>
 
@@ -42,9 +43,13 @@
 /*****************************************************************************/
 // III-Drone-Core:
 
+#include <atomic>
+#include <chrono>
+
 #include <iii_drone_core/perception/hough_transformer.hpp>
 
 #include <iii_drone_core/utils/atomic.hpp>
+#include <iii_drone_core/utils/sustained_condition.hpp>
 
 /*****************************************************************************/
 // III-Drone-Interfaces:
@@ -175,6 +180,14 @@ namespace hough_transformer_node {
 		 *	@brief Subscription object for the image topic
 		 */
 		rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr camera_subscription_;
+		// Used instead when /perception/hough_transformer/image_transport is
+		// "compressed": frames cross a network link as lossless PNG and are
+		// decoded back to their original encoding here.
+		rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_camera_subscription_;
+		std::mutex camera_subscription_mutex_;
+
+		// Camera subscription only while running (START/STOP).
+		void setCameraSubscribed(bool subscribed);
 
 		/**
 		 * @brief Command service
@@ -209,6 +222,20 @@ namespace hough_transformer_node {
 		 * @param _msg Message containing the image
 		 */
 		void onCameraMsg(const sensor_msgs::msg::Image::SharedPtr _msg);
+		void onCompressedCameraMsg(const sensor_msgs::msg::CompressedImage::SharedPtr msg);
+		void processImage(const cv::Mat & img);
+
+		/**
+		 * @brief Logging (edge-triggered): camera frames that stop while
+		 * running (checked by the 1 Hz status timer) and line detection
+		 * lost for 2 s or more, and their return.
+		 */
+		void checkCameraStall();
+		std::atomic<int64_t> last_frame_steady_ns_{0};
+		int64_t running_since_steady_ns_{0};
+		bool was_running_{false};
+		bool camera_stall_reported_{false};
+		iii_drone::utils::SustainedCondition detection_lost_{std::chrono::seconds(2)};
 
 		/**
 		 * @brief Publisher object for the cable yaw angle
