@@ -4233,13 +4233,19 @@ TEST(ManeuverReferenceClientTransaction, TrackedObjectSuccessKeepsFallbackForExp
     const auto source_execution = fixture.scheduler.current_reference_execution_id_.Load();
     auto interpolator = std::make_shared<iii_drone::control::TrajectoryInterpolator>(
         fixture.config, nullptr);
+    // Staleness is not what this test checks: on a loaded host the handoff below
+    // takes longer than the 0.25 s odometry/command age limits and the fallback
+    // failed as stale (W7 n1216b 1.3, CI 12-12). Generous ages keep it on the subject.
+    iii_drone::control::maneuver::ObjectTrackingSession::Limits tracking_limits;
+    tracking_limits.maximum_odometry_age_s = 5.0;
+    tracking_limits.maximum_command_age_s = 5.0;
     auto tracking = std::make_shared<iii_drone::control::maneuver::ObjectTrackingSession>(
         [interpolator](const Reference & start, const Reference & target, bool reset) {
             return interpolator->ComputeBoundedPositionalTrajectory(
                 start, target, true, reset).references().front();
         },
         seed, kRequestB, source_execution, fixture.node.now(), 0.0,
-        iii_drone::control::maneuver::ObjectTrackingSession::Limits{});
+        tracking_limits);
     object->object_tracking_session_ = tracking;
     object->published_object_tracking_session_.Store(tracking);
     iii_drone::control::MeasuredOdometrySnapshot measured;
