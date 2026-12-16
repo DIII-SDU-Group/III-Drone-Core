@@ -128,6 +128,9 @@ Configuration::SharedPtr makeConfiguration(
         {"/control/maneuver_controller/cable_takeoff_reached_pose_norm_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_reached_hold_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/hover_on_cable_push_thrust_over_hover", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/hover_on_cable_rise_guard_contact_allowance_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_velocity_m_s", rclcpp::ParameterType::PARAMETER_DOUBLE},
+        {"/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_m", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_min_target_cable_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_takeoff_max_target_cable_distance", rclcpp::ParameterType::PARAMETER_DOUBLE},
         {"/control/maneuver_controller/cable_landing_max_initial_yaw_error", rclcpp::ParameterType::PARAMETER_DOUBLE},
@@ -220,6 +223,9 @@ Configuration::SharedPtr makeConfiguration(
             }
             if (name == "/control/maneuver_controller/cable_push_thrust_over_hover") return rclcpp::Parameter(name, 1.3);
             if (name == "/control/maneuver_controller/hover_on_cable_push_thrust_over_hover") return rclcpp::Parameter(name, 1.3);
+            if (name == "/control/maneuver_controller/hover_on_cable_rise_guard_contact_allowance_m") return rclcpp::Parameter(name, 0.0);
+            if (name == "/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_velocity_m_s") return rclcpp::Parameter(name, 0.3);
+            if (name == "/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_m") return rclcpp::Parameter(name, 0.3);
             if (name == "/control/maneuver_controller/cable_takeoff_reached_hold_s") return rclcpp::Parameter(name, 1.5);
             if (name == "/control/maneuver_controller/cable_push_max_thrust") return rclcpp::Parameter(name, 0.95);
             if (name == "/control/maneuver_controller/cable_push_takeoff_request_acceleration") return rclcpp::Parameter(name, 0.2);

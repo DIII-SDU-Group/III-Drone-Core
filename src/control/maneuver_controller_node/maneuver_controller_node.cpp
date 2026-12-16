@@ -57,6 +57,9 @@ void DeclareManagedParameters(LifecycleConfigurator & configurator)
     configurator.DeclareParameter("/control/maneuver_controller/cable_push_start_timeout_s", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_push_thrust_over_hover", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/hover_on_cable_push_thrust_over_hover", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/hover_on_cable_rise_guard_contact_allowance_m", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_velocity_m_s", double_t);
+    configurator.DeclareParameter("/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_m", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/cable_push_max_thrust", double_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_wait_for_execute_poll_ms", int_t);
     configurator.DeclareParameter("/control/maneuver_controller/maneuver_evaluate_done_poll_ms", int_t);

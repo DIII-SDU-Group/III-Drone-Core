@@ -254,6 +254,41 @@ TEST(CableLatchPush, TheRiseGuardFromItsParametersEndsThePush) {
     EXPECT_LT(t, 2.5) << "before the minimum push ends";
 }
 
+// Leave Cable's push (HoverOnCable), field 2026-12-16 12:03: armed on the
+// cable the vehicle rose 0.13 m at 0.43 m/s through the latch's play before
+// the gripper took the push. With the 0.2 m contact allowance that does not
+// trip the guard; without it (the old fixed guard) it does; a vehicle that is
+// really free still trips at max_rise.
+TEST(CablePushRiseGuard, TheLatchPlayPassesTheContactAllowance) {
+    const auto rise_through_play = [](CablePushRiseGuard & guard) {
+        double z = 18.0;
+        for (int ms = 0; ms <= 600; ms += 20) {
+            const double vz = ms <= 300 ? 0.43 : 0.0;
+            if (ms <= 300) z += vz * 0.02;  // 0.13 m in 0.3 s
+            if (guard.Update(At(ms / 1000.0), z, vz)) return true;
+        }
+        return false;
+    };
+    CablePushRiseGuard::Limits field;
+    field.contact_allowance_m = 0.2;
+    field.max_rise_velocity_m_s = 0.3;
+    field.max_rise_m = 0.3;
+    CablePushRiseGuard with_allowance(field);
+    EXPECT_FALSE(rise_through_play(with_allowance));
+    CablePushRiseGuard old_fixed;
+    EXPECT_TRUE(rise_through_play(old_fixed));
+
+    CablePushRiseGuard free_vehicle(field);
+    double z = 18.0;
+    bool tripped = false;
+    for (int ms = 0; ms <= 2000 && !tripped; ms += 20) {
+        z += 0.43 * 0.02;
+        tripped = free_vehicle.Update(At(ms / 1000.0), z, 0.43);
+    }
+    EXPECT_TRUE(tripped);
+    EXPECT_LE(z - 18.0, 0.31);
+}
+
 // No CLOSED within cable_landing_latch_push_timeout_s: re-check.
 TEST(CableLatchPush, NoClosedWithinTheTimeout) {
     Board board(std::vector<bool>(10, false));

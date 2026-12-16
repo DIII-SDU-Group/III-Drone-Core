@@ -51,6 +51,9 @@ inline std::vector<iii_drone::configuration::configuration_entry_t> HoverOnCable
         configuration_entry_t("/control/maneuver_controller/cable_push_jerk", double_t),
         configuration_entry_t("/control/maneuver_controller/cable_push_start_timeout_s", double_t),
         configuration_entry_t("/control/maneuver_controller/hover_on_cable_push_thrust_over_hover", double_t),
+        configuration_entry_t("/control/maneuver_controller/hover_on_cable_rise_guard_contact_allowance_m", double_t),
+        configuration_entry_t("/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_velocity_m_s", double_t),
+        configuration_entry_t("/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_m", double_t),
         configuration_entry_t("/control/maneuver_controller/cable_push_max_thrust", double_t),
     });
 }

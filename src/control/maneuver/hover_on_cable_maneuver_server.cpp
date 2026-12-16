@@ -493,8 +493,25 @@ void HoverOnCableManeuverServer::startExecution(Maneuver &maneuver) {
         // iii-parameter-snapshot: /control/maneuver_controller/cable_push_* the limits of this push, read at its start
         push_.emplace(params.push_upwards_acceleration, limits, vehicle_now());
         push_calibrated_ = false;
-        push_rise_guard_ = CablePushRiseGuard();
+        // The latch has vertical play (13 cm in the field, 2026-12-14 and
+        // -16): the vehicle may rise through it before the gripper takes the
+        // push, so the speed criterion applies only above the contact
+        // allowance; max_rise still applies throughout.
+        CablePushRiseGuard::Limits guard;
+        guard.contact_allowance_m = configuration_->GetParameter(
+            "/control/maneuver_controller/hover_on_cable_rise_guard_contact_allowance_m").as_double();
+        guard.max_rise_velocity_m_s = configuration_->GetParameter(
+            "/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_velocity_m_s").as_double();
+        guard.max_rise_m = configuration_->GetParameter(
+            "/control/maneuver_controller/hover_on_cable_rise_guard_max_rise_m").as_double();
+        // iii-parameter-snapshot: /control/maneuver_controller/hover_on_cable_rise_guard_* the guard of this push, read at its start
+        push_rise_guard_ = CablePushRiseGuard(guard);
         push_rise_guard_logged_ = false;
+        RCLCPP_INFO(
+            node()->get_logger(),
+            "HoverOnCableManeuverServer::startExecution(): rise guard: contact allowance %.2f m, max rise velocity "
+            "%.2f m/s, max rise %.2f m.",
+            guard.contact_allowance_m, guard.max_rise_velocity_m_s, guard.max_rise_m);
         RCLCPP_INFO(
             node()->get_logger(),
             "HoverOnCableManeuverServer::startExecution(): pushing up at %.2f m/s^2 once PX4 applies thrust "
